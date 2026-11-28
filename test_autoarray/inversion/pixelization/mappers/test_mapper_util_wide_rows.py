@@ -281,7 +281,9 @@ def test__mapper__real_delaunay_and_delaunay_nn_tables__unchanged(name, monkeypa
 def test__failed_row_kept_at_size_one__nan_reaches_signals_and_unique_weights(
     monkeypatch,
 ):
-    """A failed Sibson row carries NaN weights. At `size == 0` every consumer skipped them (the evidence came
+    """A row carrying NaN weights (failed Sibson rows did until PyAutoArray#722, which gives them the barycentric
+    fallback; this pins that the consumers still propagate a NaN they are handed). At `size == 0` every consumer
+    skipped them (the evidence came
     out finite and wrong); at `size == 1` (PyAutoArray#629) the NaN reaches the unique-mapping weights that
     build the curvature matrix, and the pixel signals that build the regularization."""
     tables = _padded_tables(**TABLES["delaunay_nn_32_wide"])

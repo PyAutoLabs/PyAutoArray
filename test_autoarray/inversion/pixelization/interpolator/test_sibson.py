@@ -172,17 +172,26 @@ def test__random_mesh__partition_of_unity_and_linear_precision():
     assert not degenerate.any()
 
 
-def test__cavity_cap__reports_overflow_instead_of_silent_approximation():
+def test__cavity_cap__reports_overflow_and_falls_back_to_barycentric():
+    """An overflowed row is flagged and takes the barycentric weights of its seed simplex (PyAutoArray#722),
+    not a truncated Sibson stencil: a finite partition of unity that reproduces the query (linear precision)
+    from the three vertices of one triangle."""
     points = np.array([[0.0, 0.0], [2.0, 0.0], [0.1, 1.8], [1.8, 2.1], [1.0, 0.7]])
     query = np.array([[0.9, 0.9]])
 
-    _, _, weights, cavity_sizes, overflow, _ = _sibson_numpy(
+    mappings, sizes, weights, cavity_sizes, overflow, _ = _sibson_numpy(
         points, query, max_cavity_triangles=1, max_neighbors=5
     )
 
     assert cavity_sizes[0] == 1
     assert overflow[0]
-    assert np.isnan(weights[0]).all()
+    assert np.isfinite(weights[0]).all()
+    assert sizes[0] == 3
+    assert (mappings[0, 3:] == -1).all() and (weights[0, 3:] == 0.0).all()
+    np.testing.assert_allclose(weights[0].sum(), 1.0, atol=1.0e-14)
+    np.testing.assert_allclose(
+        (points[mappings[0, :3]] * weights[0, :3, None]).sum(axis=0), query[0], atol=1.0e-14
+    )
 
 
 def test__precomputed_circumcircles__match_the_default_call_bit_for_bit():

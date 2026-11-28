@@ -111,7 +111,8 @@ def _delaunay_nn_mapper_from(mask, pixels=25, max_neighbors=None, seed=3):
     mesh vertices on the pixel centres, giving width-1 rows that test nothing.
 
     `max_neighbors` lowers the mesh's class-level `SIBSON_MAX_NEIGHBORS` cap on the
-    instance, which makes the wider rows overflow and carry NaN weights.
+    instance, which makes the wider rows overflow and take the barycentric fallback
+    (PyAutoArray#722).
     """
     grid = aa.Grid2D.from_mask(mask=mask, over_sample_size=1)
 
@@ -418,19 +419,20 @@ def test__factory__delaunay_nn__routes_to_numba_with_default_settings():
     )
 
 
-def test__numba_inversion__delaunay_nn_nan_weights__give_nan_evidence_like_sparse():
+def test__numba_inversion__delaunay_nn_failed_rows__finite_evidence_like_sparse():
     """
-    A Sibson row that overflows `max_neighbors` (or is degenerate) carries NaN weights,
-    so the model sample is rejected. NaN weights are deliberately not a routing condition:
-    the FFT and mapping routes turn them into a NaN evidence, and the numba route must do
-    the same rather than return a finite number -- so the factory still routes here.
+    A Sibson row that overflows `max_neighbors` (or is degenerate) takes the barycentric
+    weights of its seed simplex (PyAutoArray#722; NaN weights before). The numba, sparse and
+    mapping routes all give a finite curvature matrix and evidence, and agree.
     """
     mask, dataset, dataset_sparse = _dataset_from()
     mapper = _delaunay_nn_mapper_from(mask=mask, max_neighbors=6)
 
-    nan_rows = np.isnan(np.asarray(mapper.pix_weights_for_sub_slim_index)).any(axis=1)
+    delaunay = mapper.interpolator.delaunay
+    failed = np.asarray(delaunay.overflow | delaunay.degenerate)
 
-    assert nan_rows.any() and not nan_rows.all()
+    assert failed.any() and not failed.all()
+    assert np.isfinite(np.asarray(mapper.pix_weights_for_sub_slim_index)).all()
 
     def log_evidence_terms_from(inversion):
         return (
@@ -444,15 +446,21 @@ def test__numba_inversion__delaunay_nn_nan_weights__give_nan_evidence_like_spars
 
     assert isinstance(inversion_numba, InversionInterferometerSparseNumba)
 
-    for inversion in (
+    inversions = (
         inversion_numba,
         InversionInterferometerSparse(
             dataset=dataset_sparse, linear_obj_list=[mapper], xp=np
         ),
         aa.Inversion(dataset=dataset, linear_obj_list=[mapper]),
-    ):
-        assert np.isnan(np.asarray(inversion.curvature_matrix)).any()
-        assert np.isnan(log_evidence_terms_from(inversion))
+    )
+    terms = [log_evidence_terms_from(inversion) for inversion in inversions]
+
+    for inversion, term in zip(inversions, terms):
+        assert np.isfinite(np.asarray(inversion.curvature_matrix)).all()
+        assert np.isfinite(term)
+
+    assert terms[0] == pytest.approx(terms[1], rel=1.0e-8)
+    assert terms[0] == pytest.approx(terms[2], rel=1.0e-6)
 
 
 def test__factory__interferometer_route_forces_the_route():

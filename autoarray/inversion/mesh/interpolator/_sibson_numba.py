@@ -330,13 +330,47 @@ def _sibson_from_tables(
         )
         failed = cavity_overflow or neighbor_overflow or degenerate
         if failed:
+            # Barycentric fallback of the seed simplex (PyAutoArray#722): the same scalar expressions, in the
+            # same order and slot order, as the reference ``_sibson_single_from_tables``, so the two agree
+            # bit-for-bit. Sub-triangle (q, v_{i+1}, v_{i+2}) signed areas, sign fixed by their sum, negatives
+            # clipped, normalised by the kept sum, kept weights front-packed in vertex order.
             for k in range(max_neighbors):
-                weights[q, k] = np.nan
-            # Keep a failed row at size >= 1 so its NaN weight propagates (see the reference
-            # ``_sibson_single_from_tables``, PyAutoArray#629).
-            if size == 0 and max_neighbors > 0:
-                mappings[q, 0] = local_vertex
+                mappings[q, k] = -1
+                weights[q, k] = 0.0
+            c0 = d1x * d2y - d1y * d2x
+            c1 = d2x * d0y - d2y * d0x
+            c2 = d0x * d1y - d0y * d1x
+            sub_area_total = c0 + c1 + c2
+            sub_area_sign = -1.0 if sub_area_total < 0.0 else 1.0
+            c0 = sub_area_sign * c0
+            c1 = sub_area_sign * c1
+            c2 = sub_area_sign * c2
+            if not c0 > 0.0:
+                c0 = 0.0
+            if not c1 > 0.0:
+                c1 = 0.0
+            if not c2 > 0.0:
+                c2 = 0.0
+            clipped_total = c0 + c1 + c2
+            size = 0
+            if clipped_total > TINY:
+                bary_ids = (s0, s1, s2)
+                bary_areas = (c0, c1, c2)
+                for j in range(3):
+                    weight = bary_areas[j] / clipped_total
+                    if weight > 0.0:
+                        if size < max_neighbors:
+                            mappings[q, size] = bary_ids[j]
+                            weights[q, size] = weight
+                        size += 1
+            if size == 0:
+                # Zero-area seed simplex: its nearest vertex.
+                if max_neighbors > 0:
+                    mappings[q, 0] = local_vertex
+                    weights[q, 0] = 1.0
                 size = 1
+            if size > max_neighbors:
+                size = max_neighbors
 
         sizes[q] = size
         cavity_sizes[q] = count

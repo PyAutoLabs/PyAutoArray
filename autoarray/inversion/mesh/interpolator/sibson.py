@@ -7,8 +7,10 @@ coordinates -- circumcircles, cavity traversal, natural-neighbour areas from the
 
 ``InterpolatorDelaunayNN`` exposes the implementation through the public
 ``mesh.DelaunayNN`` mesh.  Overflow and degeneracy diagnostics remain part of
-the internal interface: a fixed-shape limit failure produces NaN weights so a
-model sample is rejected instead of silently using a truncated stencil.
+the internal interface: a row that overflows a fixed-shape cap or has a
+degenerate cavity falls back to the barycentric weights of its own seed simplex
+(PyAutoArray#722) instead of using a truncated Sibson stencil; the NumPy
+reference, the numba kernel and the JAX path apply the identical fallback.
 """
 
 import os
@@ -423,7 +425,7 @@ def _sibson_single_from_tables(
 
     # A neighbour of a cavity triangle is in the cavity exactly when the cavity walk's own circumcircle test
     # accepts it (the walk examines every neighbour), so re-evaluate that predicate rather than searching the
-    # cavity list. Only an overflowed cavity can differ, and its row is failed (NaN) either way.
+    # cavity list. Only an overflowed cavity can differ, and its row is failed (barycentric fallback) either way.
     other_in_cavity = _contains_query(
         other, query, circumcentres, circumradii_squared, circumcircle_valid, xp, elementwise=True
     )
@@ -618,18 +620,75 @@ def _sibson_single_from_tables(
     overflow = overflow | neighbor_overflow
     failed = overflow | degenerate
 
-    # A failed row whose Sibson weights were all non-positive or non-finite has no selected entry, so its
-    # size would be 0 and every consumer (which reads only the first `size` entries) would skip the NaN
-    # weights below, silently returning a finite, wrong evidence. Keep such a row at size 1, mapped to the
-    # nearest seed vertex, so its NaN weight reaches the curvature matrix and the evidence is NaN
-    # (PyAutoArray#629).
-    empty_failed = failed & (size == 0)
-    mappings = xp.where(
-        empty_failed & (xp.arange(max_neighbors) == 0), local_vertex, mappings
-    ).astype(xp.int32)
-    size = xp.where(empty_failed, 1, size).astype(xp.int32)
+    # Barycentric fallback (PyAutoArray#722). A failed row -- a cavity or neighbour table overflowed its fixed
+    # cap, or the cavity was inconsistent (degenerate) -- has no trustworthy Sibson stencil, so it takes the plain
+    # barycentric weights of the query in its own seed simplex: the triangle-local interpolant, which like Sibson
+    # is a partition of unity, exact on linear fields and interpolating at the vertices. (It replaced NaN weights,
+    # PyAutoArray#629, which reached the regularization matrix and occasionally segfaulted SciPy's SuperLU.)
+    #
+    # Vertex i's weight is the signed area of the sub-triangle (q, v_{i+1}, v_{i+2}); the signs are fixed by the
+    # sign of their sum (twice the simplex's signed area), negatives (round-off just outside) are clipped to 0,
+    # and the kept weights are normalised by their own sum. The numba kernel evaluates the identical scalar
+    # expressions in the same order, so the two bodies agree bit-for-bit (JAX to ~1 ulp: XLA may contract or
+    # reorder the arithmetic; mappings and sizes exactly). Every division is guarded with a safe
+    # denominator so neither branch of the `where` below can put a NaN into a JAX gradient.
+    seed_relative = seed_points - query[None, :]  # (3, 2), vertex order of simplices_padded[seed]
+    sub_areas = xp.stack(
+        [
+            seed_relative[1, 0] * seed_relative[2, 1] - seed_relative[1, 1] * seed_relative[2, 0],
+            seed_relative[2, 0] * seed_relative[0, 1] - seed_relative[2, 1] * seed_relative[0, 0],
+            seed_relative[0, 0] * seed_relative[1, 1] - seed_relative[0, 1] * seed_relative[1, 0],
+        ]
+    )  # (3,): twice the signed area of (q, v1, v2), (q, v2, v0), (q, v0, v1)
+    sub_area_total = sub_areas[0] + sub_areas[1] + sub_areas[2]
+    sub_area_sign = xp.where(sub_area_total < 0.0, -1.0, 1.0).astype(points.dtype)
+    signed_sub_areas = sub_area_sign * sub_areas
+    clipped_sub_areas = xp.where(signed_sub_areas > 0.0, signed_sub_areas, 0.0)
+    clipped_total = clipped_sub_areas[0] + clipped_sub_areas[1] + clipped_sub_areas[2]
+    barycentric_valid = clipped_total > xp.finfo(points.dtype).tiny
+    safe_clipped_total = xp.where(barycentric_valid, clipped_total, 1.0)
+    barycentric_weights = clipped_sub_areas / safe_clipped_total
+    barycentric_keep = barycentric_valid & (barycentric_weights > 0.0)
 
-    weights = xp.where(failed, xp.nan, weights)
+    # Kept weights front-packed in vertex order, like the Sibson selection (no -1 holes). A zero-area seed simplex
+    # (nothing kept) maps to its nearest vertex instead.
+    barycentric_mappings = xp.where(barycentric_keep, seed_vertices, -1).astype(xp.int32)
+    barycentric_weights = xp.where(barycentric_keep, barycentric_weights, 0.0)
+    if xp is np:
+        barycentric_front = np.argsort(~barycentric_keep, kind="stable")
+    else:
+        barycentric_front = xp.argsort(~barycentric_keep, stable=True)
+    barycentric_mappings = barycentric_mappings[barycentric_front]
+    barycentric_weights = barycentric_weights[barycentric_front]
+    barycentric_size = xp.sum(barycentric_keep).astype(xp.int32)
+
+    nearest_mappings = xp.stack(
+        [local_vertex.astype(xp.int32), -xp.ones((), dtype=xp.int32), -xp.ones((), dtype=xp.int32)]
+    )
+    nearest_weights = xp.stack(
+        [xp.ones((), dtype=points.dtype), xp.zeros((), dtype=points.dtype), xp.zeros((), dtype=points.dtype)]
+    )
+    barycentric_mappings = xp.where(barycentric_size > 0, barycentric_mappings, nearest_mappings)
+    barycentric_weights = xp.where(barycentric_size > 0, barycentric_weights, nearest_weights)
+    barycentric_size = xp.where(barycentric_size > 0, barycentric_size, 1).astype(xp.int32)
+
+    if max_neighbors <= 3:
+        failed_mappings = barycentric_mappings[:max_neighbors]
+        failed_weights = barycentric_weights[:max_neighbors]
+        barycentric_size = xp.minimum(barycentric_size, max_neighbors).astype(xp.int32)
+    else:
+        failed_mappings = xp.pad(barycentric_mappings, (0, max_neighbors - 3), constant_values=-1)
+        failed_weights = xp.pad(barycentric_weights, (0, max_neighbors - 3))
+
+    # Outside the hull a row cannot fail (it has no cavity), but keep its outside fallback should it ever do so.
+    failed_mappings = xp.where(inside, failed_mappings, fallback_mappings)
+    failed_weights = xp.where(inside, failed_weights, fallback_weights)
+    barycentric_size = xp.where(inside, barycentric_size, 1).astype(xp.int32)
+
+    mappings = xp.where(failed, failed_mappings, mappings).astype(xp.int32)
+    weights = xp.where(failed, failed_weights, weights)
+    size = xp.where(failed, barycentric_size, size).astype(xp.int32)
+
     return mappings, size, weights, cavity_size, overflow, degenerate
 
 
@@ -851,8 +910,11 @@ def sibson_mappings_weights_from_tables(
         Mapper-compatible arrays with at most ``max_neighbors`` unique source
         vertices per query.
     cavity_sizes, cavity_overflow, degenerate
-        Prototype diagnostics.  Overflow or a degenerate (inconsistent) cavity produces
-        NaN weights rather than silently returning an approximate stencil.
+        Diagnostics.  A row that overflows either cap or has a degenerate
+        (inconsistent) cavity is flagged here and its ``mappings``/``sizes``/
+        ``weights`` are the barycentric weights of the query in its own seed
+        simplex (positive weights only, front-packed, ``-1``/``0`` padding),
+        rather than a truncated Sibson stencil (PyAutoArray#722; NaN before).
     """
     if circumcircles is None:
         circumcircles = delaunay_circumcircles_from(points, simplices_padded, xp=xp)

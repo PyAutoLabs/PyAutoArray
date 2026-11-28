@@ -379,6 +379,58 @@ def test__log_det_sparse_spd_from__non_positive_definite_matrix__raises_lin_alg_
         np.linalg.cholesky(matrix)
 
 
+@pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize(
+    "pixels, band",
+    [
+        (300, 2),  # sparse route: large and sparse, would reach splu
+        (64, 2),  # below SPARSE_LOG_DET_MIN_PIXELS: would return None for the dense Cholesky
+        (300, 40),  # too dense: would return None for the dense Cholesky
+    ],
+    ids=["sparse-route", "below-size-floor", "too-dense"],
+)
+def test__log_det_sparse_spd_from__non_finite_matrix__raises_before_splu(
+    bad_value, pixels, band, monkeypatch
+):
+    """
+    PyAutoArray#722: SuperLU handed a NaN matrix usually raises "exactly singular" but occasionally
+    segfaults (killing RAL search workers). A non-finite matrix raises ``LinAlgError`` whatever route it
+    would take, and ``splu`` is never called.
+    """
+    matrix = _random_sparse_spd(pixels=pixels, band=band, seed=4)
+    matrix[7, 9] = matrix[9, 7] = bad_value
+
+    import scipy.sparse.linalg
+
+    def splu_must_not_run(*args, **kwargs):
+        raise AssertionError("splu was called on a non-finite matrix")
+
+    monkeypatch.setattr(scipy.sparse.linalg, "splu", splu_must_not_run)
+
+    with pytest.raises(np.linalg.LinAlgError, match="non-finite"):
+        inversion_util.log_det_sparse_spd_from(matrix=matrix)
+
+
+def test__log_det_regularization_matrix_term__nan_matrix__raises_and_test_mode_returns_zero(
+    monkeypatch,
+):
+    """The non-finite guard raises the ``LinAlgError`` the caller's test-mode guard already handles."""
+    matrix = _random_sparse_spd(pixels=300, band=2, seed=5)
+    matrix[3, 3] = np.nan
+
+    inversion = aa.m.MockInversion(
+        linear_obj_list=[aa.m.MockLinearObj(regularization=aa.m.MockRegularization())],
+        regularization_matrix=matrix,
+    )
+
+    monkeypatch.delenv("PYAUTO_TEST_MODE", raising=False)
+    with pytest.raises(np.linalg.LinAlgError):
+        inversion.log_det_regularization_matrix_term
+
+    monkeypatch.setenv("PYAUTO_TEST_MODE", "1")
+    assert inversion.log_det_regularization_matrix_term == 0.0
+
+
 def test__log_det_regularization_matrix_term__singular_matrix__test_mode_returns_zero(
     monkeypatch,
 ):

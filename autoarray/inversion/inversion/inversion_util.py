@@ -906,6 +906,11 @@ def log_det_sparse_spd_from(matrix: np.ndarray) -> Optional[float]:
     factorizes `M.T`, whose determinant is the same, so the returned value is correct either
     way.
 
+    A matrix with any non-finite (NaN or inf) entry raises `np.linalg.LinAlgError` before the
+    size check, the non-zero scan or `splu`, whichever route the matrix would take. SuperLU handed
+    NaN input usually raises "exactly singular" but occasionally segfaults, which killed search
+    worker processes on RAL (PyAutoArray#722); one `np.isfinite` pass is cheap next to the scan.
+
     Parameters
     ----------
     matrix
@@ -920,6 +925,15 @@ def log_det_sparse_spd_from(matrix: np.ndarray) -> Optional[float]:
     """
     from scipy.sparse import csc_matrix
     from scipy.sparse.linalg import splu
+
+    # Guard first, on every route: SuperLU given NaN/inf input usually raises "exactly singular" but
+    # occasionally segfaults, killing a search worker (SIGSEGV seen on RAL with NaN `AdaptSplit`
+    # matrices, PyAutoArray#722). A non-finite matrix has no log determinant, so reject it here with
+    # the same `LinAlgError` the caller's test-mode guard already handles.
+    if not np.isfinite(matrix).all():
+        raise np.linalg.LinAlgError(
+            "log_det_sparse_spd_from: matrix contains non-finite (NaN or inf) values."
+        )
 
     pixels = matrix.shape[0]
 
