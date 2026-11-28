@@ -11,11 +11,21 @@ import pytest
 
 pytest.importorskip("numba")
 
+from autoarray import numba_util
 from autoarray.inversion.mesh.interpolator import sibson
 from autoarray.inversion.mesh.interpolator.delaunay import (
     pix_indexes_delaunay_walk_from,
     scipy_delaunay_tri_only,
 )
+
+
+@pytest.fixture(autouse=True, params=["prange", "serial"])
+def numba_build(request, monkeypatch):
+    """Every parity test runs on the ``prange`` kernel and on the serial build search workers use
+    (:func:`autoarray.numba_util.parallel_kernel_allowed` picks between them)."""
+    parallel = request.param == "prange"
+    monkeypatch.setattr(numba_util, "parallel_kernel_allowed", lambda: parallel)
+    return request.param
 
 
 def _tables(points, query):
@@ -57,10 +67,9 @@ def _assert_parity(reference, numba_outputs):
         assert expected.dtype == actual.dtype, name
         assert expected.shape == actual.shape, name
         if name == "weights":
-            assert np.array_equal(np.isnan(expected), np.isnan(actual))
-            np.testing.assert_allclose(
-                actual, expected, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
-            )
+            # Failed rows take the barycentric fallback (PyAutoArray#722), not NaN: no weight is ever NaN.
+            assert np.isfinite(expected).all() and np.isfinite(actual).all()
+            np.testing.assert_allclose(actual, expected, rtol=1.0e-12, atol=1.0e-12)
         else:
             assert np.array_equal(expected, actual), name
 
@@ -191,6 +200,10 @@ def test__cavity_and_neighbour_overflow__match_reference(
 
     _assert_parity(reference, numba_outputs)
     assert reference[4].any()
+    # The barycentric fallback evaluates the same scalar expressions in both bodies: failed rows bit-for-bit.
+    failed = reference[4] | reference[5]
+    for expected, actual in zip(reference[:3], numba_outputs[:3]):
+        assert np.array_equal(expected[failed], actual[failed])
 
 
 def test__dispatch__numpy_branch_uses_kernel_or_reference(monkeypatch):

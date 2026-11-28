@@ -363,7 +363,7 @@ def _delaunay_nn_mapper_from(mask, pixels=25, max_neighbors=None, seed=3):
     A `DelaunayNN` (Sibson) mapper on a seeded irregular mesh, so the masked pixels carry
     wide, variable-width natural-neighbour rows rather than the 3-wide Delaunay ones.
     `max_neighbors` lowers the mesh's class-level cap on the instance so rows overflow
-    and carry NaN weights.
+    and take the barycentric fallback (PyAutoArray#722).
     """
     mesh = aa.mesh.DelaunayNN(pixels=pixels)
 
@@ -428,35 +428,39 @@ def test__inversion_imaging__delaunay_nn__numba_sparse_operator_matches_mapping(
     )
 
 
-def test__inversion_imaging__delaunay_nn_nan_weights__numba_gives_nan_like_mapping(
+def test__inversion_imaging__delaunay_nn_failed_rows__finite_and_numba_matches_mapping(
     masked_imaging_7x7,
 ):
     """
-    Overflowing Sibson rows carry NaN weights so the model sample is rejected. The mapping
-    route turns them into a NaN `log_det_curvature_reg_matrix_term`; the numba sparse
-    route must do the same, not silently return a finite one.
+    Overflowing Sibson rows take the barycentric weights of their seed simplex (PyAutoArray#722; they
+    carried NaN weights before). The mapping route and the numba sparse route both give a finite
+    curvature matrix and `log_det_curvature_reg_matrix_term`, and agree with each other.
     """
     pytest.importorskip("numba")
 
     mapper = _delaunay_nn_mapper_from(mask=masked_imaging_7x7.mask, max_neighbors=6)
 
-    nan_rows = np.isnan(np.asarray(mapper.pix_weights_for_sub_slim_index)).any(axis=1)
+    delaunay = mapper.interpolator.delaunay
+    failed = np.asarray(delaunay.overflow | delaunay.degenerate)
 
-    assert nan_rows.any() and not nan_rows.all()
+    assert failed.any() and not failed.all()
+    assert np.isfinite(np.asarray(mapper.pix_weights_for_sub_slim_index)).all()
 
     inversion_sparse_operator = aa.Inversion(
         dataset=masked_imaging_7x7.apply_sparse_operator_cpu(),
         linear_obj_list=[mapper],
     )
+    inversion_mapping = aa.Inversion(dataset=masked_imaging_7x7, linear_obj_list=[mapper])
 
     assert isinstance(inversion_sparse_operator, InversionImagingSparseNumba)
 
-    for inversion in (
-        inversion_sparse_operator,
-        aa.Inversion(dataset=masked_imaging_7x7, linear_obj_list=[mapper]),
-    ):
-        assert np.isnan(np.asarray(inversion.curvature_matrix)).any()
-        assert np.isnan(inversion.log_det_curvature_reg_matrix_term)
+    for inversion in (inversion_sparse_operator, inversion_mapping):
+        assert np.isfinite(np.asarray(inversion.curvature_matrix)).all()
+        assert np.isfinite(inversion.log_det_curvature_reg_matrix_term)
+
+    assert inversion_sparse_operator.log_det_curvature_reg_matrix_term == pytest.approx(
+        inversion_mapping.log_det_curvature_reg_matrix_term, rel=1.0e-10
+    )
 
 
 def test__inversion_imaging__linear_obj_func_and_non_func_give_same_terms(

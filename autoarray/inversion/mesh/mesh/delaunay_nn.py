@@ -28,9 +28,11 @@ class DelaunayNN(Delaunay):
     approaches the same value through an ordinary diagonal flip.
 
     The fixed cavity and neighbour caps make mapper shapes static for JIT
-    compilation. If either cap is exceeded, the affected weights become NaN so
-    the sample is rejected instead of using a truncated interpolation. The
-    class constants have headroom over the observed production Hilbert meshes.
+    compilation. A row that exceeds either cap (or whose cavity is degenerate)
+    takes the barycentric weights of its own Delaunay triangle instead of a
+    truncated Sibson stencil, identically on NumPy, numba and JAX, so the
+    likelihood and its gradient stay finite (PyAutoArray#722). The class
+    constants have headroom over the observed production Hilbert meshes.
 
     Parameters
     ----------
