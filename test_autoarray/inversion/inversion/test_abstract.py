@@ -1319,9 +1319,7 @@ def _delaunay_mapper(pixels, grid_length, zeroed_pixels=5):
 def _zeroed_ids(linear_obj_list):
     inversion = aa.m.MockInversion(
         linear_obj_list=linear_obj_list,
-        settings=aa.Settings(
-            use_positive_only_solver=True, use_edge_zeroed_pixels=True
-        ),
+        settings=aa.Settings(use_positive_only_solver=True, use_edge_zeroed_pixels=True),
     )
     n_total = sum(linear_obj.params for linear_obj in linear_obj_list)
     return sorted(set(range(n_total)) - set(inversion.zeroed_ids_to_keep.tolist()))
@@ -1338,13 +1336,7 @@ def test__zeroed_ids_to_keep__delaunay__ring_is_the_last_vertices_of_the_grid():
 
         light = aa.m.MockLinearObj(parameters=2, regularization=None)
 
-        assert _zeroed_ids([light, _delaunay_mapper(pixels, 25)]) == [
-            22,
-            23,
-            24,
-            25,
-            26,
-        ]
+        assert _zeroed_ids([light, _delaunay_mapper(pixels, 25)]) == [22, 23, 24, 25, 26]
 
 
 def test__zeroed_ids_to_keep__two_delaunay_mappers__every_ring_zeroed():
@@ -1357,10 +1349,7 @@ def test__zeroed_ids_to_keep__two_delaunay_mappers__every_ring_zeroed():
     expected = [20, 21, 22, 23, 24, 45, 46, 47, 48, 49]
 
     for pixels in (20, 25):
-        assert (
-            _zeroed_ids([_delaunay_mapper(pixels, 25), _delaunay_mapper(pixels, 25)])
-            == expected
-        )
+        assert _zeroed_ids([_delaunay_mapper(pixels, 25), _delaunay_mapper(pixels, 25)]) == expected
 
     assert _zeroed_ids([_delaunay_mapper(20, 25), _delaunay_mapper(25, 25)]) == expected
 
