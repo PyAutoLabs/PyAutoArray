@@ -649,3 +649,63 @@ def test__nufft__offset_origin_mask__matches_dft():
 
     assert np.unravel_index(np.argmax(dirty_dft), dirty_dft.shape) == (4, 3)
     assert np.unravel_index(np.argmax(dirty_nufft), dirty_nufft.shape) == (4, 3)
+
+
+def _max_relative_difference(result, expected):
+    result, expected = np.asarray(result), np.asarray(expected)
+    return np.max(np.abs(result - expected)) / np.max(np.abs(expected))
+
+
+@pytest.mark.parametrize("origin", [(0.0, 0.0), (0.5, -0.25)])
+def test__nufft__non_square_pixel_scales__matches_dft(origin):
+    """
+    The NUFFT scales each axis by its own pixel size: on a (10, 12) mask with non-square pixels
+    `(0.5, 0.25)` the forward transform, the mapping-matrix transform and the dirty image agree
+    with the DFT to 1e-10 relative, with and without an offset origin (PyAutoArray#728; before
+    the fix the NUFFT used `pixel_scales[0]` for both axes, ~0.65 relative error).
+    """
+    mask = aa.Mask2D.all_false(
+        shape_native=(10, 12), pixel_scales=(0.5, 0.25), origin=origin
+    )
+
+    rng = np.random.default_rng(seed=3)
+    uv_wavelengths = rng.uniform(-3.0e4, 3.0e4, size=(200, 2))
+
+    transformer_dft = aa.TransformerDFT(
+        uv_wavelengths=uv_wavelengths, real_space_mask=mask
+    )
+    transformer_nufft = aa.TransformerNUFFT(
+        uv_wavelengths=uv_wavelengths, real_space_mask=mask
+    )
+
+    image = aa.Array2D(values=rng.normal(size=(10, 12)), mask=mask)
+
+    assert (
+        _max_relative_difference(
+            transformer_nufft.visibilities_from(image=image).array,
+            transformer_dft.visibilities_from(image=image).array,
+        )
+        < 1.0e-10
+    )
+
+    mapping_matrix = rng.normal(size=(mask.pixels_in_mask, 3))
+
+    assert (
+        _max_relative_difference(
+            transformer_nufft.transform_mapping_matrix(mapping_matrix),
+            transformer_dft.transform_mapping_matrix(mapping_matrix),
+        )
+        < 1.0e-10
+    )
+
+    vis = aa.Visibilities(
+        visibilities=rng.normal(size=200) + 1j * rng.normal(size=200)
+    )
+
+    assert (
+        _max_relative_difference(
+            transformer_nufft.image_from(visibilities=vis).array,
+            transformer_dft.image_from(visibilities=vis).array,
+        )
+        < 1.0e-10
+    )

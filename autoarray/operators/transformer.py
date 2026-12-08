@@ -356,13 +356,14 @@ class TransformerNUFFT(_PrimaryBeamMixin):
         where neither is installed use `TransformerDFT` instead.
 
         Convention recipe (matches `TransformerDFT` to ~1e-13 relative across
-        odd/even/non-square image sizes):
+        odd/even/non-square image sizes and non-square pixel scales, with
+        `pixel_scales = (pixel_scale_y, pixel_scale_x)`):
 
             image_flipped = image[::-1, :]
-            x = 2 * pi * u_lambda * pixel_scale_rad
-            y = 2 * pi * v_lambda * pixel_scale_rad
-            offset_x = (0.5 if N_x is even else 0.0) + origin_x / pixel_scale
-            offset_y = (0.5 if N_y is even else 0.0) + origin_y / pixel_scale
+            x = 2 * pi * u_lambda * pixel_scale_x_rad
+            y = 2 * pi * v_lambda * pixel_scale_y_rad
+            offset_x = (0.5 if N_x is even else 0.0) + origin_x / pixel_scale_x
+            offset_y = (0.5 if N_y is even else 0.0) + origin_y / pixel_scale_y
             shift = exp(-i * (offset_x * x + offset_y * y))
             visibilities = nufftax.nufft2d2(x, y, image_flipped, eps, -1) * shift
 
@@ -433,14 +434,19 @@ class TransformerNUFFT(_PrimaryBeamMixin):
             real_space_mask.derive_indexes.native_for_slim.astype("int")
         )
 
-        pixel_scale_rad = self.grid.pixel_scales[0] * units.arcsec.to(units.rad)
+        # `pixel_scales` is `(y, x)`: each axis is scaled by its own pixel size, so
+        # non-square pixels (e.g. `(0.5, 0.25)`) give the same visibilities as the DFT.
+        pixel_scale_y_rad, pixel_scale_x_rad = (
+            float(value) * units.arcsec.to(units.rad)
+            for value in self.real_space_mask.pixel_scales
+        )
         # nufft2d2 frequency arguments:
-        #   x is paired with the column-axis mode (image x)
-        #   y is paired with the row-axis    mode (image y)
+        #   x is paired with the column-axis mode (image x), scaled by the x pixel size
+        #   y is paired with the row-axis    mode (image y), scaled by the y pixel size
         # Both must lie in [-pi, pi); the 2*pi*Δ_rad scaling makes uv_lambda
         # land in that range for any sane uv-coverage.
-        self._x = 2.0 * np.pi * self.uv_wavelengths[:, 0] * pixel_scale_rad
-        self._y = 2.0 * np.pi * self.uv_wavelengths[:, 1] * pixel_scale_rad
+        self._x = 2.0 * np.pi * self.uv_wavelengths[:, 0] * pixel_scale_x_rad
+        self._y = 2.0 * np.pi * self.uv_wavelengths[:, 1] * pixel_scale_y_rad
 
         n_y, n_x = self.real_space_mask.shape_native
         offset_x = 0.5 if n_x % 2 == 0 else 0.0
@@ -448,13 +454,13 @@ class TransformerNUFFT(_PrimaryBeamMixin):
 
         # The mask origin moves every grid coordinate by `origin` (arcsec, (y, x)); the DFT phase
         # `-2 pi (x u + y v)` then gains `exp(-2 pi i (u x_0 + v y_0))`, which in units of
-        # `pixel_scale_rad` is a further `x_0 / pixel_scale` (`y_0 / pixel_scale`) pixel offset.
+        # each axis's pixel size is a further `x_0 / pixel_scale_x` (`y_0 / pixel_scale_y`) pixel offset.
         origin_rad_y, origin_rad_x = (
             float(value) * units.arcsec.to(units.rad)
             for value in self.real_space_mask.origin
         )
-        offset_x += origin_rad_x / pixel_scale_rad
-        offset_y += origin_rad_y / pixel_scale_rad
+        offset_x += origin_rad_x / pixel_scale_x_rad
+        offset_y += origin_rad_y / pixel_scale_y_rad
 
         self._shift = np.exp(-1j * (offset_x * self._x + offset_y * self._y))
 
