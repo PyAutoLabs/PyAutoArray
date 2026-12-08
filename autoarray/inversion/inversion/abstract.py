@@ -1707,19 +1707,28 @@ class AbstractInversion:
         min_pixels: int = 3,
         total_clumps: Optional[int] = None,
         pix_indexes: Optional[List] = None,
+        scale: str = "max",
+        scale_percentile: float = 99.0,
     ) -> List[np.ndarray]:
         """
         Returns the clumps of the reconstruction, each a group of connected mesh pixels which are
-        bright relative to the reconstruction's maximum value.
+        bright relative to a scale value of the reconstruction (by default its maximum).
 
-        Mesh pixels whose reconstructed value exceeds `threshold * max(reconstruction)` are kept,
-        split into connected components over the mesh neighbour graph, filtered by `min_pixels` and
-        ordered brightest first.
+        Mesh pixels whose reconstructed value exceeds `threshold * scale_value` are kept, split into
+        connected components over the mesh neighbour graph, filtered by `min_pixels` and ordered
+        brightest first.
 
         In gravitational lensing a clump is a distinct bright structure of the source galaxy. The
         `threshold` is therefore the knob which decides what counts as a distinct structure: ~0.5
         isolates one smooth source, ~0.2 merges two nearby galaxies into one clump and ~0.8 splits
         a source into its individual star-forming knots.
+
+        The `scale` decides what `threshold` is a fraction of. `"max"` uses the reconstruction's
+        maximum. On adaptive meshes (e.g. Hilbert / Delaunay) the maximum is often a single isolated
+        mesh pixel many times brighter than its neighbours, so only that pixel clears the threshold
+        and, being fewer than `min_pixels`, no clump is found at all. `"percentile"` uses the
+        reconstruction's `scale_percentile` percentile instead, which such a spike cannot set,
+        so the broad source around it is found.
 
         Parameters
         ----------
@@ -1736,6 +1745,11 @@ class AbstractInversion:
         pix_indexes
             An explicit list of mesh pixel index groups which bypasses the clump finding entirely,
             returning them unchanged.
+        scale
+            What `threshold` is a fraction of: `"max"` (the reconstruction's maximum) or
+            `"percentile"` (its `scale_percentile` percentile).
+        scale_percentile
+            The percentile of the reconstruction used as the scale when `scale="percentile"`.
 
         Returns
         -------
@@ -1746,6 +1760,11 @@ class AbstractInversion:
 
         if pix_indexes is not None:
             return pix_index_groups_from(pix_indexes=pix_indexes)
+
+        if scale not in ("max", "percentile"):
+            raise ValueError(
+                f"source_clumps_from: scale must be 'max' or 'percentile', got {scale!r}."
+            )
 
         mapper = self.cls_list_from(cls=Mapper)[mapper_index]
 
@@ -1759,7 +1778,12 @@ class AbstractInversion:
         if max_value <= 0.0:
             return []
 
-        indexes = np.where(reconstruction > threshold * max_value)[0]
+        if scale == "percentile":
+            scale_value = float(np.percentile(reconstruction, scale_percentile))
+        else:
+            scale_value = max_value
+
+        indexes = np.where(reconstruction > threshold * scale_value)[0]
 
         if indexes.size == 0:
             return []
@@ -1794,8 +1818,8 @@ class AbstractInversion:
             A data pixel is in an image-plane region if its summed mapping weight to the clump
             exceeds this value.
         clump_kwargs
-            The `threshold`, `min_pixels`, `total_clumps` and `pix_indexes` inputs
-            of `source_clumps_from`.
+            The `threshold`, `min_pixels`, `total_clumps`, `pix_indexes`, `scale` and
+            `scale_percentile` inputs of `source_clumps_from`.
 
         Returns
         -------
