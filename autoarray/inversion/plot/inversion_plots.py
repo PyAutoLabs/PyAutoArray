@@ -388,6 +388,8 @@ def subplot_mappings(
     pix_indexes: Optional[List] = None,
     weight_threshold: float = 0.0,
     region_alpha: float = 0.25,
+    scale: Optional[str] = None,
+    scale_percentile: Optional[float] = None,
 ):
     """
     2x2 subplot showing how the brightest clumps of the source reconstruction map to the image-plane.
@@ -433,6 +435,13 @@ def subplot_mappings(
         this value.
     region_alpha
         The alpha of each drawn region's fill.
+    scale
+        What ``threshold`` is a fraction of: ``"max"`` (the reconstruction's maximum) or
+        ``"percentile"`` (its ``scale_percentile`` percentile, robust to an isolated bright mesh
+        pixel).  ``None`` reads ``mappings_scale`` from the visualize config.
+    scale_percentile
+        The percentile used as the scale when ``scale="percentile"``.  ``None`` reads
+        ``mappings_scale_percentile`` from the visualize config.
     """
     mapper = inversion.cls_list_from(cls=Mapper)[pixelization_index]
 
@@ -440,6 +449,12 @@ def subplot_mappings(
         threshold = float(_conf_mappings(key="mappings_threshold", default=0.5))
     if min_pixels is None:
         min_pixels = int(_conf_mappings(key="mappings_min_pixels", default=3))
+    if scale is None:
+        scale = str(_conf_mappings(key="mappings_scale", default="max"))
+    if scale_percentile is None:
+        scale_percentile = float(
+            _conf_mappings(key="mappings_scale_percentile", default=99.0)
+        )
     if total_clumps is None:
         total_clumps = int(
             _conf_mappings(
@@ -454,6 +469,8 @@ def subplot_mappings(
         min_pixels=min_pixels,
         total_clumps=total_clumps,
         pix_indexes=pix_indexes,
+        scale=scale,
+        scale_percentile=scale_percentile,
     )
 
     image_regions = [mapping.image_contours for mapping in mappings]

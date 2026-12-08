@@ -1171,6 +1171,112 @@ def test__source_clumps_from__non_positive_reconstruction_gives_no_clumps(
     assert inversion.source_clumps_from(min_pixels=1) == []
 
 
+def _neighbors_from(rows):
+    """A hand-built `Neighbors` from a list of neighbour lists, padded with -1."""
+    from autoarray.inversion.linear_obj.neighbors import Neighbors
+
+    width = max(len(row) for row in rows)
+    arr = -np.ones((len(rows), width), dtype=int)
+
+    for index, row in enumerate(rows):
+        arr[index, : len(row)] = row
+
+    return Neighbors(arr=arr, sizes=np.array([len(row) for row in rows], dtype=int))
+
+
+def _spiked_inversion(monkeypatch, inversion):
+    """
+    A 200-pixel mesh holding a broad faint source and one isolated spike fifty times brighter.
+
+    Pixels 0-9 are a closed ring at ~1.0 (the source), pixel 10 is the spike at 50.0 whose only
+    neighbours (11, 12) are zero, and pixels 13-199 are a zero chain. This is the shape of real
+    adaptive-mesh reconstructions, whose brightest mesh pixel is often 5-33x its brightest
+    neighbour (euclid_strong_lens_modeling_pipeline#78).
+    """
+    reconstruction = np.zeros(200)
+    reconstruction[:10] = 1.0 + 0.01 * np.arange(10)
+    reconstruction[10] = 50.0
+
+    rows = [[(index - 1) % 10, (index + 1) % 10] for index in range(10)]
+    rows += [[11, 12], [10, 12], [10, 11]]
+    rows += [
+        [index for index in (pixel - 1, pixel + 1) if 13 <= index <= 199]
+        for pixel in range(13, 200)
+    ]
+
+    inversion = _inversion_with_reconstruction(monkeypatch, inversion, reconstruction)
+
+    mapper = inversion.cls_list_from(cls=aa.Mapper)[0]
+    monkeypatch.setattr(
+        type(mapper), "neighbors", property(lambda self: _neighbors_from(rows))
+    )
+
+    return inversion
+
+
+def test__source_clumps_from__percentile_scale_finds_the_source_an_isolated_spike_hides(
+    rectangular_inversion_7x7_3x3, monkeypatch
+):
+    inversion = _spiked_inversion(monkeypatch, rectangular_inversion_7x7_3x3)
+
+    # Scaled against the maximum only the spike clears the threshold, and it is one pixel.
+    assert inversion.source_clumps_from(threshold=0.5, min_pixels=3) == []
+    assert inversion.source_clumps_from(threshold=0.5, min_pixels=3, scale="max") == []
+
+    clumps = inversion.source_clumps_from(
+        threshold=0.5, min_pixels=3, scale="percentile", scale_percentile=99.0
+    )
+
+    assert len(clumps) == 1
+    assert clumps[0].shape[0] >= 3
+    assert sorted(clumps[0].tolist()) == list(range(10))
+    assert 10 not in clumps[0]
+
+
+def test__source_clumps_from__unknown_scale_raises(
+    rectangular_inversion_7x7_3x3, monkeypatch
+):
+    inversion = _inversion_with_reconstruction(
+        monkeypatch, rectangular_inversion_7x7_3x3, np.ones(9)
+    )
+
+    with pytest.raises(ValueError, match="scale"):
+        inversion.source_clumps_from(scale="median")
+
+
+def test__mappings_from__forwards_the_scale_to_the_clump_finder(
+    rectangular_inversion_7x7_3x3, monkeypatch
+):
+    inversion = _spiked_inversion(monkeypatch, rectangular_inversion_7x7_3x3)
+
+    calls = []
+
+    def fake_mappings_from(mapper, pix_indexes, **kwargs):
+        calls.append([np.asarray(group) for group in pix_indexes])
+        return []
+
+    from autoarray.inversion.mappings import mapping as mapping_module
+
+    monkeypatch.setattr(mapping_module, "mappings_from", fake_mappings_from)
+
+    inversion.mappings_from(threshold=0.5, min_pixels=3, scale="percentile")
+
+    assert len(calls) == 1
+    assert len(calls[0]) == 1
+    assert sorted(calls[0][0].tolist()) == list(range(10))
+
+
+def test__visualize_config__inversion_block_carries_the_clump_scale_keys():
+    import yaml
+    from pathlib import Path
+
+    path = Path(aa.__file__).parent / "config" / "visualize" / "general.yaml"
+    inversion_config = yaml.safe_load(path.read_text())["inversion"]
+
+    assert inversion_config["mappings_scale"] == "max"
+    assert inversion_config["mappings_scale_percentile"] == pytest.approx(99.0)
+
+
 def test__mappings_from__pairs_each_clump_with_its_image_regions(
     rectangular_inversion_7x7_3x3, monkeypatch
 ):
@@ -1213,7 +1319,9 @@ def _delaunay_mapper(pixels, grid_length, zeroed_pixels=5):
 def _zeroed_ids(linear_obj_list):
     inversion = aa.m.MockInversion(
         linear_obj_list=linear_obj_list,
-        settings=aa.Settings(use_positive_only_solver=True, use_edge_zeroed_pixels=True),
+        settings=aa.Settings(
+            use_positive_only_solver=True, use_edge_zeroed_pixels=True
+        ),
     )
     n_total = sum(linear_obj.params for linear_obj in linear_obj_list)
     return sorted(set(range(n_total)) - set(inversion.zeroed_ids_to_keep.tolist()))
@@ -1230,7 +1338,13 @@ def test__zeroed_ids_to_keep__delaunay__ring_is_the_last_vertices_of_the_grid():
 
         light = aa.m.MockLinearObj(parameters=2, regularization=None)
 
-        assert _zeroed_ids([light, _delaunay_mapper(pixels, 25)]) == [22, 23, 24, 25, 26]
+        assert _zeroed_ids([light, _delaunay_mapper(pixels, 25)]) == [
+            22,
+            23,
+            24,
+            25,
+            26,
+        ]
 
 
 def test__zeroed_ids_to_keep__two_delaunay_mappers__every_ring_zeroed():
@@ -1243,7 +1357,10 @@ def test__zeroed_ids_to_keep__two_delaunay_mappers__every_ring_zeroed():
     expected = [20, 21, 22, 23, 24, 45, 46, 47, 48, 49]
 
     for pixels in (20, 25):
-        assert _zeroed_ids([_delaunay_mapper(pixels, 25), _delaunay_mapper(pixels, 25)]) == expected
+        assert (
+            _zeroed_ids([_delaunay_mapper(pixels, 25), _delaunay_mapper(pixels, 25)])
+            == expected
+        )
 
     assert _zeroed_ids([_delaunay_mapper(20, 25), _delaunay_mapper(25, 25)]) == expected
 
