@@ -49,7 +49,8 @@ def test__setup_with_noise(uv_wavelengths_7x2, transformer_7x7_7):
 
     dataset = simulator.via_image_from(image=image)
 
-    assert dataset.data[0] == pytest.approx(-0.005364 - 2.36682j, 1.0e-4)
+    # `uv_wavelengths` follow the MeasurementSet convention (`v` negated in the image frame, #735).
+    assert dataset.data[0] == pytest.approx(1.728611 - 2.582926j, 1.0e-4)
 
     assert (dataset.noise_map == 0.1 + 0.1j * np.ones((7,))).all()
 

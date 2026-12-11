@@ -445,15 +445,18 @@ class TransformerNUFFT(_PrimaryBeamMixin):
         #   y is paired with the row-axis    mode (image y), scaled by the y pixel size
         # Both must lie in [-pi, pi); the 2*pi*Δ_rad scaling makes uv_lambda
         # land in that range for any sane uv-coverage.
-        self._x = 2.0 * np.pi * self.uv_wavelengths[:, 0] * pixel_scale_x_rad
-        self._y = 2.0 * np.pi * self.uv_wavelengths[:, 1] * pixel_scale_y_rad
+        # `uv_wavelengths` follow the MeasurementSet convention; the NUFFT works in the image
+        # grid's frame, `(u, -v)`, converted once here (see `uv_wavelengths_sky_frame_from`).
+        uv_sky = transformer_util.uv_wavelengths_sky_frame_from(self.uv_wavelengths)
+        self._x = 2.0 * np.pi * uv_sky[:, 0] * pixel_scale_x_rad
+        self._y = 2.0 * np.pi * uv_sky[:, 1] * pixel_scale_y_rad
 
         n_y, n_x = self.real_space_mask.shape_native
         offset_x = 0.5 if n_x % 2 == 0 else 0.0
         offset_y = 0.5 if n_y % 2 == 0 else 0.0
 
         # The mask origin moves every grid coordinate by `origin` (arcsec, (y, x)); the DFT phase
-        # `-2 pi (x u + y v)` then gains `exp(-2 pi i (u x_0 + v y_0))`, which in units of
+        # `-2 pi (x u + y v)` (sky-frame `(u, v)`) then gains `exp(-2 pi i (u x_0 + v y_0))`, which in units of
         # each axis's pixel size is a further `x_0 / pixel_scale_x` (`y_0 / pixel_scale_y`) pixel offset.
         origin_rad_y, origin_rad_x = (
             float(value) * units.arcsec.to(units.rad)

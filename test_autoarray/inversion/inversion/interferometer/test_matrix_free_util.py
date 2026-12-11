@@ -47,7 +47,11 @@ def _dataset_sparse_from(seed=1, n_visibilities=40, uv_scale=1.0e4):
     dataset = aa.Interferometer(
         data=aa.Visibilities(visibilities=rng.normal(size=(n_visibilities, 2))),
         noise_map=aa.VisibilitiesNoiseMap(visibilities=np.ones((n_visibilities, 2))),
-        uv_wavelengths=rng.normal(size=(n_visibilities, 2)) * uv_scale,
+        # `v` negated so the system is the one these tests were tuned on before `uv_wavelengths`
+        # took the MeasurementSet convention (#735); their solver tolerances are draw-sensitive.
+        uv_wavelengths=rng.normal(size=(n_visibilities, 2))
+        * uv_scale
+        * np.array([1.0, -1.0]),
         real_space_mask=mask,
         transformer_class=aa.TransformerDFT,
     )

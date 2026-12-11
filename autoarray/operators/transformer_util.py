@@ -1,6 +1,45 @@
 import numpy as np
 
 
+def uv_wavelengths_sky_frame_from(uv_wavelengths: np.ndarray, xp=np) -> np.ndarray:
+    """
+    Convert `uv_wavelengths` from the MeasurementSet convention to the frame of PyAutoArray's
+    image grid, by negating `v`: returns `(u, -v)`.
+
+    `uv_wavelengths` are stored, loaded and written exactly as a radio MeasurementSet holds them
+    (CASA `UVW`), for which a point of unit flux at sky offset `(dRA, dDec)` (east and north
+    positive) has visibilities
+
+        V(u, v) = exp(+2 pi i (u dRA + v dDec)).
+
+    PyAutoArray draws images north-up and east-left, so the image grid's `x` (columns, drawn to the
+    right) is `-dRA` and its `y` (rows, drawn up) is `+dDec`, and its transforms are written as
+
+        V = sum I exp(-2 pi i (u' x + v' y)).
+
+    Matching the two needs `u' = u`, `v' = -v`. Every kernel that turns baselines into a phase
+    (DFT and its adjoint, the chunked DFT, the NUFFT, the w-tilde precision operator and the
+    sparse operator's phase-centre shift and fine grids) passes its baselines through this
+    function exactly once, so all paths agree and images come out north-up, east-left. The
+    uv-coverage plot shows the stored `(u, v)` unchanged.
+
+    The convention was settled by Hannah (HRSAstro) against CASA `tclean` on ALMA data in
+    pyuvimage (`uvdata.V_SIGN = -1`), reported in PyAutoLabs Discussion #47 (PyAutoArray #735).
+
+    Parameters
+    ----------
+    uv_wavelengths
+        `[K, 2]` `(u, v)` baselines in wavelengths, MeasurementSet convention.
+    xp
+        The array module (`numpy` or `jax.numpy`).
+
+    Returns
+    -------
+    `[K, 2]` `(u, -v)` baselines in the image grid's frame; the input is not modified.
+    """
+    return xp.stack([uv_wavelengths[:, 0], -uv_wavelengths[:, 1]], axis=1)
+
+
 def visibilities_from(
     image_1d: np.ndarray, grid_radians: np.ndarray, uv_wavelengths: np.ndarray, xp=np
 ) -> np.ndarray:
@@ -20,7 +59,8 @@ def visibilities_from(
         The angular (y, x) positions of each image pixel in radians, matching image_1d.
     uv_wavelengths
         The (u, v) spatial frequencies in units of wavelengths, for each baseline
-        of the interferometer.
+        of the interferometer, in the MeasurementSet convention (`v` is negated
+        internally by `uv_wavelengths_sky_frame_from`).
 
     Returns
     -------
@@ -28,6 +68,8 @@ def visibilities_from(
         The complex visibilities (Fourier components) corresponding to each
         (u, v) coordinate, representing the interferometer’s measurement.
     """
+
+    uv_wavelengths = uv_wavelengths_sky_frame_from(uv_wavelengths, xp=xp)
 
     # Compute the dot product for each pixel-uv pair
     phase = (
@@ -71,7 +113,8 @@ def image_direct_from(
         The angular (y, x) coordinates of each pixel in radians.
 
     uv_wavelengths
-        The (u, v) spatial frequencies in units of wavelengths for each baseline.
+        The (u, v) spatial frequencies in units of wavelengths for each baseline, in the
+        MeasurementSet convention (`v` is negated internally by `uv_wavelengths_sky_frame_from`).
     xp
         The array module (`numpy` or `jax.numpy`) the transform is computed with.
 
@@ -80,6 +123,8 @@ def image_direct_from(
     image_1d
         The reconstructed real-valued image in sky coordinates.
     """
+    uv_wavelengths = uv_wavelengths_sky_frame_from(uv_wavelengths, xp=xp)
+
     # Compute the phase term for each (pixel, visibility) pair
     phase = (
         2.0
@@ -114,6 +159,7 @@ def transformed_mapping_matrix_from(
     mapping_matrix : (n_image_pixels, n_source_pixels)
     grid_radians : (n_image_pixels, 2)
     uv_wavelengths : (n_visibilities, 2)
+        MeasurementSet convention; `v` is negated internally by `uv_wavelengths_sky_frame_from`.
     xp : np or jax.numpy
     chunk_size : int
         Number of visibilities per chunk.
@@ -122,6 +168,8 @@ def transformed_mapping_matrix_from(
     -------
     transformed_matrix : (n_visibilities, n_source_pixels), complex
     """
+    uv_wavelengths = uv_wavelengths_sky_frame_from(uv_wavelengths, xp=xp)
+
     n_vis = uv_wavelengths.shape[0]
     n_src = mapping_matrix.shape[1]
 
