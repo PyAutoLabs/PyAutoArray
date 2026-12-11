@@ -313,26 +313,36 @@ class FitInterferometer(FitDataset):
         return self.transformer.image_from(visibilities=self.data)
 
     @property
+    def dirty_noise_level(self) -> float:
+        """
+        The 1 sigma noise level (Jy/beam) of the naturally weighted, normalised dirty images of this fit,
+        `1 / sqrt(sum_k 1 / sigma_k^2)` (see `Interferometer.dirty_noise_level`). It is the same at every
+        pixel and is what the dirty signal-to-noise and normalised residual maps are divided by.
+        """
+        return self.dataset.dirty_noise_level
+
+    @property
     def dirty_noise_map(self) -> Array2D:
         """
-        The dirty noise-map, computed by applying the inverse Fourier transform to the noise-map visibilities.
-        This gives an image-space representation of the noise level across the field of view.
+        The noise map of the naturally weighted dirty images: the constant `dirty_noise_level` (Jy/beam) at every
+        pixel of the real-space mask (see `Interferometer.dirty_noise_map`).
         """
-        return self.transformer.image_from(visibilities=self.noise_map)
+        return self.dataset.dirty_noise_map
 
     @property
     def dirty_signal_to_noise_map(self) -> Array2D:
         """
-        The dirty signal-to-noise map, computed by applying the inverse Fourier transform to the signal-to-noise
-        visibilities. This gives an image-space representation of the signal-to-noise ratio across the field of view.
+        The dirty signal-to-noise map, `dirty_image_natural / dirty_noise_level`: the matched-filter
+        signal-to-noise per beam of the observed visibilities (see `Interferometer.dirty_signal_to_noise_map`).
         """
-        return self.transformer.image_from(visibilities=self.signal_to_noise_map)
+        return self.dataset.dirty_signal_to_noise_map
 
     @property
     def dirty_model_image(self) -> Array2D:
         """
         The dirty model image, computed by applying the inverse Fourier transform to the model data visibilities.
-        This is the image-space representation of the model before any deconvolution.
+        This is the unweighted, unnormalised adjoint of the model; `dirty_model_image_natural` is the normalised
+        (Jy/beam) dirty image that matches `dataset.dirty_image_natural`.
         """
         return self.transformer.image_from(visibilities=self.model_data)
 
@@ -340,22 +350,61 @@ class FitInterferometer(FitDataset):
     def dirty_residual_map(self) -> Array2D:
         """
         The dirty residual map, computed by applying the inverse Fourier transform to the residual-map visibilities
-        (data - model_data). This is the image-space representation of the residuals.
+        (data - model_data). This is the unweighted, unnormalised adjoint of the residuals;
+        `dirty_residual_map_natural` is the normalised (Jy/beam) dirty residual map.
         """
         return self.transformer.image_from(visibilities=self.residual_map)
 
     @property
+    def dirty_model_image_natural(self) -> Array2D:
+        """
+        The naturally weighted, normalised dirty image (Jy/beam) of the model visibilities,
+        `Re(F^H W m) / sum(w)`: the model counterpart of `dataset.dirty_image_natural`.
+
+        Computed from the model visibilities with the dataset's transformer. Subclasses whose model is a
+        real-space image (PyAutoGalaxy / PyAutoLens) compute it from the dataset's `sparse_operator` when one is
+        present, which also works on an array-free dataset.
+        """
+        self._require("dirty_model_image_natural", "data", "noise_map")
+
+        from autoarray.dataset.interferometer.dataset import dirty_image_natural_from
+
+        return dirty_image_natural_from(
+            visibilities=self.model_data,
+            noise_map=self.dataset.noise_map,
+            transformer=self.transformer,
+        )
+
+    @property
+    def dirty_residual_map_natural(self) -> Array2D:
+        """
+        The naturally weighted, normalised dirty residual map (Jy/beam),
+        `dataset.dirty_image_natural - dirty_model_image_natural`, i.e. `Re(F^H W (d - m)) / sum(w)`.
+        """
+        return Array2D(
+            values=np.asarray(self.dataset.dirty_image_natural.array)
+            - np.asarray(self.dirty_model_image_natural.array),
+            mask=self.dataset.real_space_mask,
+        )
+
+    @property
     def dirty_normalized_residual_map(self) -> Array2D:
         """
-        The dirty normalized residual map, computed by applying the inverse Fourier transform to the
-        normalized residual-map visibilities ((data - model_data) / noise_map).
+        The dirty normalised residual map, `dirty_residual_map_natural / dirty_noise_level`, in units of sigma.
+
+        For a model that fits the data to the noise it has unit rms at every pixel (its values are correlated on
+        the scale of the dirty beam), so features of a few sigma are significant. It is not the adjoint of the
+        visibility normalised residuals, whose rms grows as the square root of the number of visibilities.
         """
-        return self.transformer.image_from(visibilities=self.normalized_residual_map)
+        return self.dirty_residual_map_natural / self.dirty_noise_level
 
     @property
     def dirty_chi_squared_map(self) -> Array2D:
         """
-        The dirty chi-squared map, computed by applying the inverse Fourier transform to the chi-squared-map
-        visibilities (((data - model_data) / noise_map) ** 2.0).
+        The square of the dirty normalised residual map, `dirty_normalized_residual_map ** 2`, in units of
+        sigma squared: a per-pixel chi-squared of the dirty residuals.
+
+        Because neighbouring dirty-image pixels are correlated over the dirty beam, its sum over the image is not the
+        visibility chi-squared of the fit (`chi_squared`), which is the quantity the likelihood uses.
         """
-        return self.transformer.image_from(visibilities=self.chi_squared_map)
+        return self.dirty_normalized_residual_map**2.0

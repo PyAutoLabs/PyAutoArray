@@ -39,6 +39,7 @@ def plot_mapper(
     interpolated: bool = False,
     interpolated_shape_native=None,
     ax=None,
+    cb_unit: Optional[str] = None,
 ):
     """
     Plot a pixelization mapper reconstruction.
@@ -84,6 +85,9 @@ def plot_mapper(
         ``(y, x)`` shape of the interpolation grid; ``None`` reads the config.
     ax
         Existing ``Axes`` to draw onto.
+    cb_unit
+        The colorbar unit; ``None`` reads the global ``cb_unit`` from config (interferometer plots pass
+        ``cb_unit_interferometer_image()``).
     """
     try:
         plot_inversion_reconstruction(
@@ -109,6 +113,7 @@ def plot_mapper(
             output_path=output_path,
             output_filename=output_filename,
             output_format=output_format,
+            cb_unit=cb_unit,
         )
     except Exception as exc:
         logger.info(f"Could not plot the source-plane via the Mapper: {exc}")

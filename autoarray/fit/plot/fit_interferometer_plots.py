@@ -5,6 +5,7 @@ from typing import Optional
 from autoarray.plot.array import plot_array
 from autoarray.plot.yx import plot_yx
 from autoarray.plot.utils import subplots, subplot_save, symmetric_vmin_vmax, hide_unused_axes, conf_subplot_figsize, tight_layout
+from autoarray.plot.utils import cb_unit_interferometer_dirty
 
 
 def _subplot_fit_natural(
@@ -44,6 +45,7 @@ def _subplot_fit_natural(
         title="Dirty Image (Natural)",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
 
     if model_image is not None:
@@ -63,6 +65,7 @@ def _subplot_fit_natural(
             title="Dirty Model Image (Natural)",
             colormap=colormap,
             use_log10=use_log10,
+            cb_unit=cb_unit_interferometer_dirty(),
         )
         plot_array(
             dirty_residual_map,
@@ -72,6 +75,7 @@ def _subplot_fit_natural(
             use_log10=False,
             vmin=vmin_r,
             vmax=vmax_r,
+            cb_unit=cb_unit_interferometer_dirty(),
         )
 
     hide_unused_axes(axes)
@@ -208,6 +212,11 @@ def subplot_fit_interferometer_dirty_images(
     Panels: Dirty Image | Dirty S/N Map | Dirty Model Image |
             Dirty Residual Map | Dirty Norm Residual Map | Dirty Chi-Squared Map
 
+    Every dirty image is naturally weighted and normalised (Jy/beam). The S/N and normalised
+    residual maps divide by the dirty noise level ``fit.dirty_noise_level``, so they are in units
+    of sigma per beam (pure noise has unit rms); the chi-squared map is the normalised residual
+    map squared.
+
     Parameters
     ----------
     fit
@@ -245,12 +254,16 @@ def subplot_fit_interferometer_dirty_images(
     fig, axes = subplots(2, 3, figsize=conf_subplot_figsize(2, 3))
     axes = axes.flatten()
 
+    dirty_residual_map = fit.dirty_residual_map_natural
+    dirty_normalized_residual_map = fit.dirty_normalized_residual_map
+
     plot_array(
-        fit.dirty_image,
+        fit.dataset.dirty_image_natural,
         ax=axes[0],
         title="Dirty Image",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
     plot_array(
         fit.dirty_signal_to_noise_map,
@@ -258,32 +271,35 @@ def subplot_fit_interferometer_dirty_images(
         title="Dirty Signal-To-Noise Map",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit="",
     )
     plot_array(
-        fit.dirty_model_image,
+        fit.dirty_model_image_natural,
         ax=axes[2],
         title="Dirty Model Image",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
 
     if residuals_symmetric_cmap:
-        vmin_r, vmax_r = symmetric_vmin_vmax(fit.dirty_residual_map)
-        vmin_n, vmax_n = symmetric_vmin_vmax(fit.dirty_normalized_residual_map)
+        vmin_r, vmax_r = symmetric_vmin_vmax(dirty_residual_map)
+        vmin_n, vmax_n = symmetric_vmin_vmax(dirty_normalized_residual_map)
     else:
         vmin_r = vmax_r = vmin_n = vmax_n = None
 
     plot_array(
-        fit.dirty_residual_map,
+        dirty_residual_map,
         ax=axes[3],
         title="Dirty Residual Map",
         colormap=colormap,
         use_log10=False,
         vmin=vmin_r,
         vmax=vmax_r,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
     plot_array(
-        fit.dirty_normalized_residual_map,
+        dirty_normalized_residual_map,
         ax=axes[4],
         title="Dirty Normalized Residual Map",
         colormap=colormap,
@@ -293,7 +309,7 @@ def subplot_fit_interferometer_dirty_images(
         cb_unit=r"$\sigma$",
     )
     plot_array(
-        fit.dirty_chi_squared_map,
+        dirty_normalized_residual_map**2.0,
         ax=axes[5],
         title="Dirty Chi-Squared Map",
         colormap=colormap,

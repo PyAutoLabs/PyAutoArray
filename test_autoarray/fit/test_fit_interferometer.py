@@ -233,30 +233,33 @@ def test__dirty_image__equals_transformer_image_from_interferometer_data(
     assert (fit_interferometer_7.dirty_image == dirty_image).all()
 
 
-def test__dirty_noise_map__equals_transformer_image_from_noise_map(
+def test__dirty_noise_map__constant_dirty_noise_level(
     transformer_7x7_7, interferometer_7, fit_interferometer_7
 ):
     fit_interferometer_7.dataset.transformer = transformer_7x7_7
 
-    dirty_noise_map = transformer_7x7_7.image_from(
-        visibilities=interferometer_7.noise_map
+    sigma = interferometer_7.noise_map.array.real
+
+    assert fit_interferometer_7.dirty_noise_level == pytest.approx(
+        1.0 / np.sqrt(np.sum(sigma**-2.0)), rel=1.0e-12
+    )
+    assert fit_interferometer_7.dirty_noise_map.array == pytest.approx(
+        np.full(
+            fit_interferometer_7.dirty_noise_map.shape_slim,
+            fit_interferometer_7.dirty_noise_level,
+        )
     )
 
-    assert (fit_interferometer_7.dirty_noise_map == dirty_noise_map).all()
 
-
-def test__dirty_signal_to_noise_map__equals_transformer_image_from_signal_to_noise_map(
+def test__dirty_signal_to_noise_map__natural_dirty_image_over_noise_level(
     transformer_7x7_7, interferometer_7, fit_interferometer_7
 ):
     fit_interferometer_7.dataset.transformer = transformer_7x7_7
 
-    dirty_signal_to_noise_map = transformer_7x7_7.image_from(
-        visibilities=interferometer_7.signal_to_noise_map
+    assert fit_interferometer_7.dirty_signal_to_noise_map.array == pytest.approx(
+        interferometer_7.dirty_image_natural.array
+        / fit_interferometer_7.dirty_noise_level
     )
-
-    assert (
-        fit_interferometer_7.dirty_signal_to_noise_map == dirty_signal_to_noise_map
-    ).all()
 
 
 def test__dirty_model_image__equals_transformer_image_from_model_data(
@@ -283,31 +286,85 @@ def test__dirty_residual_map__equals_transformer_image_from_residual_map(
     assert (fit_interferometer_7.dirty_residual_map == dirty_residual_map).all()
 
 
-def test__dirty_normalized_residual_map__equals_transformer_image_from_normalized_residual_map(
+def test__dirty_normalized_residual_map__natural_residual_over_noise_level(
     transformer_7x7_7, interferometer_7, fit_interferometer_7
 ):
     fit_interferometer_7.dataset.transformer = transformer_7x7_7
 
-    dirty_normalized_residual_map = transformer_7x7_7.image_from(
-        visibilities=fit_interferometer_7.normalized_residual_map
+    dirty_residual_map_natural = aa.dataset.interferometer.dataset.dirty_image_natural_from(
+        visibilities=fit_interferometer_7.residual_map,
+        noise_map=interferometer_7.noise_map,
+        transformer=transformer_7x7_7,
     )
 
-    assert (
-        fit_interferometer_7.dirty_normalized_residual_map
-        == dirty_normalized_residual_map
-    ).all()
-
-
-def test__dirty_chi_squared_map__equals_transformer_image_from_chi_squared_map(
-    transformer_7x7_7, interferometer_7, fit_interferometer_7
-):
-    fit_interferometer_7.dataset.transformer = transformer_7x7_7
-
-    dirty_chi_squared_map = transformer_7x7_7.image_from(
-        visibilities=fit_interferometer_7.chi_squared_map
+    assert fit_interferometer_7.dirty_residual_map_natural.array == pytest.approx(
+        dirty_residual_map_natural.array, abs=1.0e-10
+    )
+    assert fit_interferometer_7.dirty_normalized_residual_map.array == pytest.approx(
+        dirty_residual_map_natural.array / fit_interferometer_7.dirty_noise_level,
+        abs=1.0e-8,
+    )
+    assert fit_interferometer_7.dirty_chi_squared_map.array == pytest.approx(
+        fit_interferometer_7.dirty_normalized_residual_map.array**2.0, abs=1.0e-8
     )
 
-    assert (fit_interferometer_7.dirty_chi_squared_map == dirty_chi_squared_map).all()
+
+def _pure_noise_fit(n_visibilities, seed, sigma=0.01, flux=0.0):
+    """
+    A fit whose model is the true signal (a point source of `flux` at the phase centre, or nothing) so the
+    residuals are pure Gaussian noise of `sigma` on the real and imaginary parts of every visibility.
+    """
+    rng = np.random.default_rng(seed)
+
+    mask = aa.Mask2D.circular(shape_native=(41, 41), pixel_scales=0.1, radius=2.0)
+    uv_wavelengths = rng.uniform(-3.0e5, 3.0e5, size=(n_visibilities, 2))
+
+    model_data = aa.Visibilities(
+        visibilities=np.full(n_visibilities, flux, dtype=np.complex128)
+    )
+    noise = sigma * (
+        rng.standard_normal(n_visibilities) + 1j * rng.standard_normal(n_visibilities)
+    )
+
+    dataset = aa.Interferometer(
+        data=aa.Visibilities(visibilities=model_data.array + noise),
+        noise_map=aa.VisibilitiesNoiseMap(
+            visibilities=np.full(n_visibilities, sigma + 1j * sigma)
+        ),
+        uv_wavelengths=uv_wavelengths,
+        real_space_mask=mask,
+        transformer_class=aa.TransformerDFT,
+    )
+
+    return aa.m.MockFitInterferometer(dataset=dataset, model_data=model_data)
+
+
+@pytest.mark.parametrize("n_visibilities", [500, 5000])
+def test__dirty_normalized_residual_map__pure_noise__unit_rms(n_visibilities):
+    fit = _pure_noise_fit(n_visibilities=n_visibilities, seed=1)
+
+    normalized_residual_map = fit.dirty_normalized_residual_map.array
+
+    rms = np.sqrt(np.mean(normalized_residual_map**2.0))
+
+    assert 0.8 < rms < 1.3
+    assert np.max(np.abs(normalized_residual_map)) < 6.0
+
+
+def test__dirty_signal_to_noise_map__point_source__matches_analytic():
+    flux = 0.05
+    sigma = 0.01
+    n_visibilities = 5000
+
+    fit = _pure_noise_fit(
+        n_visibilities=n_visibilities, seed=3, sigma=sigma, flux=flux
+    )
+
+    analytic = flux * np.sqrt(n_visibilities / sigma**2.0)
+
+    assert np.max(fit.dirty_signal_to_noise_map.array) == pytest.approx(
+        analytic, rel=0.1
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +525,6 @@ def test__fit_interferometer__array_free_dataset__log_evidence_works_and_maps_ra
         "signal_to_noise_map",
         "chi_squared",
         "dirty_image",
-        "dirty_noise_map",
         "dirty_residual_map",
         "dirty_chi_squared_map",
     ):

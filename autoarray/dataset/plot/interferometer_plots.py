@@ -6,6 +6,7 @@ from autoarray.plot.array import plot_array
 from autoarray.plot.grid import plot_grid
 from autoarray.plot.yx import plot_yx
 from autoarray.plot.utils import subplots, subplot_save, hide_unused_axes, conf_subplot_figsize, tight_layout
+from autoarray.plot.utils import cb_unit_interferometer_dirty
 from autoarray.structures.grids.irregular_2d import Grid2DIrregular
 
 
@@ -33,6 +34,7 @@ def _subplot_natural_dataset(
         title=_pf("Dirty Image (Natural)"),
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
     plot_array(
         dataset.dirty_beam,
@@ -40,6 +42,7 @@ def _subplot_natural_dataset(
         title=_pf("Dirty Beam (Natural)"),
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit="",
     )
 
     hide_unused_axes(axes)
@@ -112,7 +115,7 @@ def subplot_interferometer_dataset(
         dataset.uv_distances / 10**3.0,
         ax=axes[2],
         title=_pf("Amplitudes vs UV-distances"),
-        xtick_suffix='"',
+        xlabel="k$\\lambda$",
         ytick_suffix="Jy",
         plot_axis_type="scatter",
     )
@@ -121,16 +124,17 @@ def subplot_interferometer_dataset(
         dataset.uv_distances / 10**3.0,
         ax=axes[3],
         title=_pf("Phases vs UV-distances"),
-        xtick_suffix='"',
+        xlabel="k$\\lambda$",
         ytick_suffix="deg",
         plot_axis_type="scatter",
     )
     plot_array(
-        dataset.dirty_image,
+        dataset.dirty_image_natural,
         ax=axes[4],
         title=_pf("Dirty Image"),
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
     plot_array(
         dataset.dirty_signal_to_noise_map,
@@ -138,6 +142,7 @@ def subplot_interferometer_dataset(
         title=_pf("Dirty Signal-To-Noise Map"),
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit="",
     )
 
     hide_unused_axes(axes)
@@ -154,7 +159,10 @@ def subplot_interferometer_dirty_images(
     use_log10: bool = False,
 ):
     """
-    1x3 subplot of dirty image, dirty noise map, and dirty S/N map.
+    1x3 subplot of the naturally weighted dirty image (Jy/beam), the dirty beam and the dirty
+    S/N map (``dirty_image_natural / dirty_noise_level``, signal-to-noise per beam).
+
+    The dirty noise map is not plotted: it is the constant ``dataset.dirty_noise_level``.
 
     An array-free dataset (``dataset.is_array_free``) has no visibilities, so a 1x2 subplot
     of its ``dirty_image_natural`` and ``dirty_beam`` is written to the same filename instead.
@@ -187,18 +195,20 @@ def subplot_interferometer_dirty_images(
     fig, axes = subplots(1, 3, figsize=conf_subplot_figsize(1, 3))
 
     plot_array(
-        dataset.dirty_image,
+        dataset.dirty_image_natural,
         ax=axes[0],
         title="Dirty Image",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit=cb_unit_interferometer_dirty(),
     )
     plot_array(
-        dataset.dirty_noise_map,
+        dataset.dirty_beam,
         ax=axes[1],
-        title="Dirty Noise Map",
+        title="Dirty Beam",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit="",
     )
     plot_array(
         dataset.dirty_signal_to_noise_map,
@@ -206,6 +216,7 @@ def subplot_interferometer_dirty_images(
         title="Dirty Signal-To-Noise Map",
         colormap=colormap,
         use_log10=use_log10,
+        cb_unit="",
     )
 
     hide_unused_axes(axes)

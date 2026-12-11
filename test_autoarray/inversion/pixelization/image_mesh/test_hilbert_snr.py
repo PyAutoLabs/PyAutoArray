@@ -4,7 +4,7 @@ import pytest
 import autoarray as aa
 
 
-def _reference_probabilities(s, background=0.25, peak=0.05, peak_power=8.0, s_noise=2.0, s0=3.0, power=2.0):
+def _reference_probabilities(s, background=0.25, peak=0.15, peak_power=4.0, s_noise=2.0, s0=3.0, power=2.0):
     """
     The `peak_share` weighting of the adapt-mesh-weighting study (PyAutoArray#714,
     `Science/development/adapt_snr_cap/scripts/mesh_weighting.py`), written out independently.
@@ -52,6 +52,14 @@ def test__weight_map_from__matches_reference_and_sums_to_one():
     assert weight_map == pytest.approx(_reference_probabilities(s), 1.0e-10)
 
 
+def test__defaults__more_peak():
+    assert vars(aa.image_mesh.HilbertSNR()) == vars(
+        aa.image_mesh.HilbertSNR(peak=0.15, peak_power=4)
+    )
+    assert aa.image_mesh.HilbertSNR().peak == 0.15
+    assert aa.image_mesh.HilbertSNR().peak_power == 4.0
+
+
 def test__weight_map_from__scale_free_of_the_peak():
     # The source term uses absolute S/N: adding a much brighter peak elsewhere does not change how the
     # source share is split among the other cells.
@@ -70,9 +78,9 @@ def test__weight_map_from__scale_free_of_the_peak():
     # Every S/N 10 cell keeps the same soft weight; the bright cell takes one cell's (saturated) share,
     # not the whole source budget as `(s / max(s)) ** 3.5` would.
     assert w_bright[20:60].sum() == pytest.approx(
-        0.25 * 40 / 200 + 0.70 * 40 * soft_10 / (40 * soft_10 + soft_1000), 1.0e-6
+        0.25 * 40 / 200 + 0.60 * 40 * soft_10 / (40 * soft_10 + soft_1000), 1.0e-6
     )
-    assert w_bright[20:60].sum() > 0.7
+    assert w_bright[20:60].sum() > 0.6
     assert w[20:60].sum() == pytest.approx(0.25 * 40 / 200 + 0.75, 1.0e-6)
 
 
