@@ -14,8 +14,8 @@ class HilbertSNR(Hilbert):
         self,
         pixels=10.0,
         background: float = 0.25,
-        peak: float = 0.05,
-        peak_power: float = 8.0,
+        peak: float = 0.15,
+        peak_power: float = 4.0,
         snr_noise: float = 2.0,
         snr_soft: float = 3.0,
         soft_power: float = 2.0,
@@ -45,11 +45,14 @@ class HilbertSNR(Hilbert):
 
         - ``background`` (25%) of the points are spread evenly over the mask, so the background is always
           covered whatever the source looks like.
-        - most of the points (70%) follow the soft S/N transform, which is in absolute S/N: zero at or below
+        - most of the points (60%) follow the soft S/N transform, which is in absolute S/N: zero at or below
           S/N ``snr_noise`` (noise), rising through S/N ``snr_noise + snr_soft`` and saturating for bright pixels.
           Faint but detected source emission always gets points; bright regions do not take them all.
-        - ``peak`` (5%) of the points go to the cells within roughly 25% of the peak S/N
-          (``peak_power=8``), giving a bright compact feature (a bulge, a compact clump) extra resolution.
+        - ``peak`` (15%) of the points go in proportion to ``(s / max(s)) ** 4`` (``peak_power=4``), giving the
+          brightest parts of the source (a bulge, a compact clump, the brightest stretch of an arc) extra
+          resolution. A cell's peak weight is half the peak cell's at 84% of the peak S/N, 10% of it at 56% and 1%
+          at 32%, so this share goes mostly to cells above roughly half the peak S/N; how much of it lands where
+          depends on how many cells are that bright.
         - no image pixel gets more than ``max_per_pixel`` (8) points: a cell's probability is capped and what it
           cannot take is shared among the other cells in proportion to their weight. Without the cap a faint
           source, with only a few pixels above ``snr_noise``, gets tens of points per image pixel (up to 61 on
@@ -58,7 +61,9 @@ class HilbertSNR(Hilbert):
 
         With no arguments other than ``pixels`` this gives the weighting chosen in the adapt-mesh-weighting study
         (PyAutoArray#714): fitted on 10 HST and 10 JWST (COWLS) lens datasets and checked offline on 19 lenses
-        from a peak S/N of 5 to 1000.
+        from a peak S/N of 5 to 1000. The peak share was then raised from ``peak=0.05, peak_power=8`` (5% of the
+        points, on cells within roughly 25% of the peak S/N) to ``peak=0.15, peak_power=4`` ("more_peak",
+        PyAutoArray#732), for imaging and interferometer data.
 
         The ``adapt_data`` should be the source's S/N map *before* the minimum-percent floor PyAutoGalaxy applies to
         adapt images: above a peak S/N of 200 that floor lifts empty sky over ``snr_noise`` and the sky is then
@@ -82,7 +87,8 @@ class HilbertSNR(Hilbert):
         peak
             Fraction of the points given in proportion to ``(s / max(s)) ** peak_power``.
         peak_power
-            Power of the peak term; 8 restricts it to cells within roughly 25% of the peak S/N.
+            Power of the peak term; 4 (the default) puts it mostly on cells above roughly half the peak S/N (a
+            higher power, e.g. 8, restricts it to cells within roughly 25% of the peak S/N).
         snr_noise
             S/N at or below which a cell counts as noise and receives only the background (and peak) shares.
         snr_soft

@@ -50,6 +50,57 @@ from autoarray.inversion.inversion.interferometer import (
 logger = logging.getLogger(__name__)
 
 
+
+def dirty_image_natural_from(visibilities, noise_map, transformer):
+    """
+    Returns the naturally weighted, normalised dirty image `Re(F^H (w v)) / sum(w)` of a set of
+    complex `visibilities`, with `w = 1 / sigma^2` applied per real and imaginary component and
+    `sum(w) = sum_k 1 / sigma_r,k^2`.
+
+    For a unit point source at the phase centre it peaks at 1, so its units are Jy/beam. It is used
+    for the data (`Interferometer.dirty_image_natural`), the model and the residual visibilities of
+    an in-memory `FitInterferometer`.
+
+    Parameters
+    ----------
+    visibilities
+        The complex visibilities (`Visibilities` or array) whose dirty image is computed.
+    noise_map
+        The complex noise-map, whose real and imaginary parts are the 1 sigma noise of the real and
+        imaginary parts of each visibility.
+    transformer
+        The transformer whose adjoint `image_from` maps visibilities to the real-space mask.
+    """
+    noise_map = np.asarray(getattr(noise_map, "array", noise_map))
+    visibilities = np.asarray(getattr(visibilities, "array", visibilities))
+
+    weighted = Visibilities(
+        visibilities=visibilities.real * noise_map.real**-2.0
+        + 1j * visibilities.imag * noise_map.imag**-2.0
+    )
+
+    return transformer.image_from(visibilities=weighted) / float(
+        np.sum(noise_map.real**-2.0)
+    )
+
+
+def dirty_noise_level_from(noise_map) -> float:
+    """
+    Returns the 1 sigma noise level of the naturally weighted, normalised dirty image (see
+    `dirty_image_natural_from`), `sqrt(sum_k (w_r,k + w_i,k) / 2) / sum_k w_r,k` with
+    `w = 1 / sigma^2`. For equal real and imaginary noise this is `1 / sqrt(sum_k 1 / sigma_k^2)`.
+
+    See `Interferometer.dirty_noise_level` for the derivation.
+    """
+    noise_map = np.asarray(getattr(noise_map, "array", noise_map))
+
+    weights_real = noise_map.real**-2.0
+    weights_imag = noise_map.imag**-2.0
+
+    return float(
+        np.sqrt(np.sum(0.5 * (weights_real + weights_imag))) / np.sum(weights_real)
+    )
+
 class Interferometer(AbstractDataset):
     def __init__(
         self,
@@ -1401,16 +1452,10 @@ class Interferometer(AbstractDataset):
 
         self._require("dirty_image_natural", "data", "noise_map", "transformer")
 
-        noise_map = self.noise_map.array
-        data = self.data.array
-
-        weighted = Visibilities(
-            visibilities=data.real * noise_map.real**-2.0
-            + 1j * data.imag * noise_map.imag**-2.0
-        )
-
-        return self.transformer.image_from(visibilities=weighted) / float(
-            np.sum(noise_map.real**-2.0)
+        return dirty_image_natural_from(
+            visibilities=self.data,
+            noise_map=self.noise_map,
+            transformer=self.transformer,
         )
 
     @property
@@ -1442,23 +1487,71 @@ class Interferometer(AbstractDataset):
         ) / float(np.sum(weights))
 
     @property
+    def dirty_noise_level(self) -> float:
+        """
+        The noise level (1 sigma, in Jy/beam) of every pixel of the naturally weighted,
+        normalised dirty image `dirty_image_natural`.
+
+        With natural weights `w_k = 1 / sigma_k^2` the dirty image at a pixel is
+        `sum_k w_k (d_r,k cos(phi_k) - d_i,k sin(phi_k)) / sum_k w_k`. For independent
+        Gaussian noise of standard deviation `sigma_k` on the real and on the imaginary part
+        of every visibility, its variance is `sum_k w_k^2 sigma_k^2 / (sum_k w_k)^2`, so
+
+            sigma_img = 1 / sqrt(sum_k 1 / sigma_k^2)
+
+        the same at every pixel. It is the standard natural-weighting image noise of radio
+        astronomy, and makes `dirty_image_natural / sigma_img` the matched-filter
+        signal-to-noise per beam: a point source of flux `S` has dirty S/N
+        `S * sqrt(sum_k 1 / sigma_k^2)`, its optimal (matched-filter) detection S/N.
+
+        When the real and imaginary noise differ, the per-visibility weight in the numerator
+        is the mean `(1 / sigma_r^2 + 1 / sigma_i^2) / 2` of the two (the variance averaged
+        over the phases), while the normalisation stays `sum_k 1 / sigma_r,k^2` as in
+        `dirty_image_natural`.
+
+        An array-free dataset (built by `from_stream` / `from_sparse_terms`) has no noise-map
+        and uses its `sparse_terms.sum_weights` (`sum_k 1 / sigma_r,k^2`), which equals the
+        above when `sigma_r = sigma_i`.
+        """
+        if getattr(self, "sparse_terms", None) is not None:
+            return float(1.0 / np.sqrt(self.sparse_terms.sum_weights))
+
+        self._require("dirty_noise_level", "noise_map")
+
+        return dirty_noise_level_from(noise_map=self.noise_map)
+
+    @property
     def dirty_noise_map(self):
         """
-        The dirty noise map, computed as the inverse Fourier transform of the noise map visibilities.
+        The noise map of the naturally weighted, normalised dirty image `dirty_image_natural`:
+        the constant `dirty_noise_level` (Jy/beam) at every pixel of the real-space mask.
 
-        Provides a real-space representation of the noise levels in the dirty image.
+        The natural dirty image of uncorrelated visibility noise has the same variance at every
+        pixel (it is correlated across pixels on the scale of the dirty beam), so this map is
+        uniform. It is not the adjoint transform of the visibility noise-map, which is a scaled
+        copy of the dirty beam and carries no noise information.
         """
-        self._require("dirty_noise_map", "noise_map", "transformer")
-        return self.transformer.image_from(visibilities=self.noise_map)
+        from autoarray.structures.arrays.uniform_2d import Array2D
+
+        return Array2D(
+            values=np.full(
+                self.real_space_mask.pixels_in_mask, self.dirty_noise_level
+            ),
+            mask=self.real_space_mask,
+        )
 
     @property
     def dirty_signal_to_noise_map(self):
         """
-        The dirty signal-to-noise map, computed as the inverse Fourier transform of the
-        complex signal-to-noise visibility map.
+        The dirty signal-to-noise map, `dirty_image_natural / dirty_noise_level`.
+
+        This is the matched-filter signal-to-noise per beam: the naturally weighted, normalised
+        dirty image (Jy/beam) divided by its 1 sigma noise level (Jy/beam). Pure noise gives a
+        map of unit rms and a point source of flux `S` peaks at its analytic S/N
+        `S * sqrt(sum_k 1 / sigma_k^2)`. Negative values are kept: they are noise (or
+        sidelobes), not unphysical.
         """
-        self._require("dirty_signal_to_noise_map", "data", "noise_map", "transformer")
-        return self.transformer.image_from(visibilities=self.signal_to_noise_map)
+        return self.dirty_image_natural / self.dirty_noise_level
 
     @property
     def signal_to_noise_map(self):

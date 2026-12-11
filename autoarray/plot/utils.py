@@ -762,6 +762,40 @@ def _fmt_tick(v: float) -> str:
     return f"{v:.2f}"
 
 
+_INTERFEROMETER_CB_UNIT_DEFAULTS = {
+    "cb_unit_interferometer_dirty": r"$\,\,\mathrm{Jy}\,\mathrm{beam^{-1}}$",
+    "cb_unit_interferometer_image": r"$\,\,\mathrm{Jy}\,\mathrm{pix^{-1}}$",
+}
+
+
+def _interferometer_cb_unit(key: str) -> str:
+    try:
+        from autonerves import conf
+
+        return conf.instance["visualize"]["general"]["units"][key]
+    except Exception:
+        return _INTERFEROMETER_CB_UNIT_DEFAULTS[key]
+
+
+def cb_unit_interferometer_dirty() -> str:
+    """
+    The colorbar unit of an interferometer dirty image (naturally weighted and normalised, so Jy per
+    synthesised beam), read from ``visualize/general.yaml`` ``units: cb_unit_interferometer_dirty``.
+
+    Interferometer data are in Jy, so their plots pass this (or ``cb_unit_interferometer_image``) as
+    ``cb_unit`` instead of the global imaging ``cb_unit`` (e-/s by default).
+    """
+    return _interferometer_cb_unit("cb_unit_interferometer_dirty")
+
+
+def cb_unit_interferometer_image() -> str:
+    """
+    The colorbar unit of a real-space model image of an interferometer fit (Jy per pixel), read from
+    ``visualize/general.yaml`` ``units: cb_unit_interferometer_image``.
+    """
+    return _interferometer_cb_unit("cb_unit_interferometer_image")
+
+
 def _colorbar_tick_labels(
     tick_values: List[float], cb_unit: Optional[str] = None
 ) -> List[str]:

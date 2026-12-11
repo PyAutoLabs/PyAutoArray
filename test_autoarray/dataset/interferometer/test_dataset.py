@@ -41,7 +41,9 @@ def test__dirty_noise_map__shape_native_matches_real_space_mask(
     )
 
     assert dataset.dirty_noise_map.shape_native == (7, 7)
-    assert (dataset.transformer.image_from(visibilities=dataset.noise_map)).all()
+    assert dataset.dirty_noise_map.array == pytest.approx(
+        np.full(dataset.dirty_noise_map.shape_slim, dataset.dirty_noise_level)
+    )
 
 
 def test__dirty_signal_to_noise_map__shape_native_matches_real_space_mask(
@@ -58,9 +60,24 @@ def test__dirty_signal_to_noise_map__shape_native_matches_real_space_mask(
     )
 
     assert dataset.dirty_signal_to_noise_map.shape_native == (7, 7)
-    assert (
-        dataset.transformer.image_from(visibilities=dataset.signal_to_noise_map)
-    ).all()
+    assert dataset.dirty_signal_to_noise_map.array == pytest.approx(
+        dataset.dirty_image_natural.array / dataset.dirty_noise_level
+    )
+
+
+def test__dirty_noise_level__natural_weighting_analytic(mask_2d_7x7):
+    sigma = np.array([1.0, 2.0, 4.0])
+
+    dataset = aa.Interferometer(
+        data=aa.Visibilities(visibilities=np.ones(3) + 1j * np.ones(3)),
+        noise_map=aa.VisibilitiesNoiseMap(visibilities=sigma + 1j * sigma),
+        uv_wavelengths=np.ones(shape=(3, 2)),
+        real_space_mask=mask_2d_7x7,
+    )
+
+    assert dataset.dirty_noise_level == pytest.approx(
+        1.0 / np.sqrt(np.sum(1.0 / sigma**2.0)), rel=1.0e-12
+    )
 
 
 def test__from_fits__raise_error_dft_visibilities_limit__threads_kwarg(
@@ -848,12 +865,17 @@ def test__array_free__array_properties_raise_typed_exception(mask_2d_7x7):
         "phases",
         "uv_distances",
         "dirty_image",
-        "dirty_noise_map",
         "signal_to_noise_map",
-        "dirty_signal_to_noise_map",
     ):
         with pytest.raises(aa.exc.DatasetException, match="array-free"):
             getattr(dataset_stream, name)
+
+    # The natural-weighted dirty noise level, noise map and S/N map need only the sparse terms.
+    assert dataset_stream.dirty_noise_level == pytest.approx(
+        dataset.dirty_noise_level, rel=1.0e-10
+    )
+    assert dataset_stream.dirty_noise_map.shape_native == (7, 7)
+    assert dataset_stream.dirty_signal_to_noise_map.shape_native == (7, 7)
 
     with pytest.raises(aa.exc.DatasetException, match="array-free"):
         dataset_stream.psf_precision_operator_from()
