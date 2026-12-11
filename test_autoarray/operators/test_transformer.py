@@ -28,12 +28,13 @@ def test__dft__visibilities_from__image_with_mixed_values__first_three_visibilit
 
     visibilities = transformer.visibilities_from(image=image)
 
+    # `uv_wavelengths` follow the MeasurementSet convention (`v` negated in the image frame, #735).
     assert visibilities[0:3] == pytest.approx(
         np.array(
             [
-                -0.06434514 - 0.61763293j,
-                1.71143349 - 1.184022j,
-                0.90200541 + 0.03726693j,
+                1.66963037 - 0.40153369j,
+                1.29399068 + 0.7717683j,
+                0.6667854 - 0.05212323j,
             ]
         ),
         1.0e-4,
@@ -51,7 +52,8 @@ def test__dft__image_from__visibilities_7__first_three_image_pixels_match_expect
 
     image = transformer.image_from(visibilities=visibilities_7)
 
-    assert image[0:3] == pytest.approx([-1.49022481, -0.22395855, -0.45588535], 1.0e-4)
+    # `uv_wavelengths` follow the MeasurementSet convention (`v` negated in the image frame, #735).
+    assert image[0:3] == pytest.approx([-3.03811611, 1.55346148, 3.90202502], 1.0e-4)
 
 
 def test__dft__image_from__jax_jit_matches_numpy(
@@ -116,7 +118,7 @@ def test__nufft__image_from__visibilities_7__first_three_image_pixels_match_expe
 
     # nufftax adjoint matches `TransformerDFT.image_from` exactly (no kernel
     # deconvolution applied; this is the mathematical adjoint of the forward).
-    assert image[0:3] == pytest.approx([-1.49022481, -0.22395855, -0.45588535], 1.0e-4)
+    assert image[0:3] == pytest.approx([-3.03811611, 1.55346148, 3.90202502], 1.0e-4)
 
 
 def test__nufft__transform_mapping_matrix__ones_mapping_matrix__first_element_matches_expected():
@@ -599,8 +601,9 @@ def _offset_origin_point_source_inputs():
 
     arcsec_to_rad = np.pi / 180.0 / 3600.0
     y_rad, x_rad = 1.0 * arcsec_to_rad, -1.5 * arcsec_to_rad
+    # MeasurementSet convention: V = exp(+2 pi i (u dRA + v dDec)), dRA = -x, dDec = y (#735).
     visibilities = np.exp(
-        -2.0j * np.pi * (uv_wavelengths[:, 0] * x_rad + uv_wavelengths[:, 1] * y_rad)
+        -2.0j * np.pi * (uv_wavelengths[:, 0] * x_rad - uv_wavelengths[:, 1] * y_rad)
     )
 
     return mask, uv_wavelengths, visibilities

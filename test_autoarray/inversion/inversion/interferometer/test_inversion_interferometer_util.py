@@ -1852,8 +1852,9 @@ def test__sparse_terms__radd__supports_zero_only():
 def _phase_shifted(uv_wavelengths, data, phase_centre):
     m0, l0 = np.deg2rad(np.asarray(phase_centre) / 3600.0)
 
+    # The shift is in the image frame, where the MeasurementSet `v` is negated (#735).
     return data * np.exp(
-        2j * np.pi * (uv_wavelengths[:, 0] * l0 + uv_wavelengths[:, 1] * m0)
+        2j * np.pi * (uv_wavelengths[:, 0] * l0 - uv_wavelengths[:, 1] * m0)
     )
 
 
@@ -2093,8 +2094,9 @@ def _nufft_precision_operator_via_nufft_reference_from(
         np.asarray(grid_radians_2d, dtype=np.float64)
     )
 
+    # The MeasurementSet `v` is negated in the image frame (#735).
     x = 2.0 * np.pi * uv_wavelengths[:, 0] * pixel_scale_radians
-    y = 2.0 * np.pi * uv_wavelengths[:, 1] * pixel_scale_radians
+    y = -2.0 * np.pi * uv_wavelengths[:, 1] * pixel_scale_radians
 
     w = 1.0 / (noise_map_real**2)
 
@@ -2209,8 +2211,9 @@ def test__sparse_terms_from_chunks__oversample__fine_operator_matches_brute_forc
     n_rows, n_cols = fine.shape
 
     delta = mask.pixel_scales[0] * np.pi / 180.0 / 3600.0 / _OVERSAMPLE
+    # The MeasurementSet `v` is negated in the image frame (#735).
     x = 2.0 * np.pi * uv_wavelengths[:, 0] * delta
-    y = 2.0 * np.pi * uv_wavelengths[:, 1] * delta
+    y = -2.0 * np.pi * uv_wavelengths[:, 1] * delta
     w = noise_map.real**-2.0
 
     rows = np.array([_signed(a, n_rows) for a in range(n_rows)])
@@ -2296,7 +2299,8 @@ def test__sparse_terms_from_chunks__oversample__fine_dirty_image_matches_brute_f
                 * np.pi
                 * (
                     uv_wavelengths[None, None, :, 0] * x_pos[None, :, None]
-                    + uv_wavelengths[None, None, :, 1] * y_pos[:, None, None]
+                    # The MeasurementSet `v` is negated in the image frame (#735).
+                    - uv_wavelengths[None, None, :, 1] * y_pos[:, None, None]
                 )
             ),
         )
@@ -2632,12 +2636,13 @@ def _offset_origin_point_source_chunks():
     uv_wavelengths = rng.uniform(-3.0e4, 3.0e4, size=(400, 2))
 
     arcsec_to_rad = np.pi / 180.0 / 3600.0
+    # MeasurementSet convention: V = exp(+2 pi i (u dRA + v dDec)), dRA = -x, dDec = y (#735).
     data = np.exp(
         -2.0j
         * np.pi
         * (
             uv_wavelengths[:, 0] * -1.5 * arcsec_to_rad
-            + uv_wavelengths[:, 1] * 1.0 * arcsec_to_rad
+            - uv_wavelengths[:, 1] * 1.0 * arcsec_to_rad
         )
     )
     noise_map = np.ones(400) + 1j * np.ones(400)

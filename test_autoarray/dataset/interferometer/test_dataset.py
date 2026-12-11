@@ -1012,8 +1012,9 @@ def test__from_stream__phase_centre__matches_pre_shifted_in_memory_dataset(
 
     uv_wavelengths = dataset.uv_wavelengths
     m0, l0 = np.deg2rad(np.asarray(phase_centre) / 3600.0)
+    # The shift is in the image frame, where the MeasurementSet `v` is negated (#735).
     data_shifted = dataset.data.array * np.exp(
-        2j * np.pi * (uv_wavelengths[:, 0] * l0 + uv_wavelengths[:, 1] * m0)
+        2j * np.pi * (uv_wavelengths[:, 0] * l0 - uv_wavelengths[:, 1] * m0)
     )
 
     dataset_shifted = aa.Interferometer(

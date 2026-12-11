@@ -12,6 +12,7 @@ from typing import Callable, Iterable, Optional, Tuple
 from autoarray import exc
 
 from autoarray.operators import nufft_cpu
+from autoarray.operators import transformer_util
 from autoarray.operators.transformer import _load_nufftax, nufftax_exception
 
 try:
@@ -693,6 +694,9 @@ def _type1_real_grid_from(
         G[m2, m1] = Re sum_k c_k exp(i(-m1 * x_k + m2 * y_k)),
         x_k = 2 pi u_k pixel_scale_radians,  y_k = 2 pi v_k pixel_scale_radians,
 
+    with `(u_k, v_k)` the baselines in the image grid's frame, i.e. the MeasurementSet
+    `uv_wavelengths` passed in with `v` negated (`transformer_util.uv_wavelengths_sky_frame_from`),
+
     on the `(n_modes[1], n_modes[0])` mode grid (`nufftax.nufft2d1` argument order,
     `(N_x, N_y)`). This is the core of `nufft_precision_operator_via_nufft_from` (where
     `c = w`, the real weights, and the `(-x, +y)` sign is pinned against the brute force), lifted
@@ -750,7 +754,10 @@ def _type1_real_grid_from(
 
         import jax.numpy as jnp
 
-    uv_wavelengths = np.asarray(uv_wavelengths, dtype=np.float64)
+    # MeasurementSet `(u, v)` to the image grid's frame `(u, -v)`, as `TransformerNUFFT` does.
+    uv_wavelengths = transformer_util.uv_wavelengths_sky_frame_from(
+        np.asarray(uv_wavelengths, dtype=np.float64)
+    )
 
     # The transformer's own scaled frequencies.
     x = 2.0 * np.pi * uv_wavelengths[:, 0] * pixel_scale_radians
@@ -989,7 +996,10 @@ def nufft_precision_operator_via_np_from(
         raise ValueError("chunk_k must be a positive integer")
 
     noise_map_real = np.asarray(noise_map_real, dtype=np.float64)
-    uv_wavelengths = np.asarray(uv_wavelengths, dtype=np.float64)
+    # MeasurementSet `(u, v)` to the image grid's frame `(u, -v)`, as the transformers do.
+    uv_wavelengths = transformer_util.uv_wavelengths_sky_frame_from(
+        np.asarray(uv_wavelengths, dtype=np.float64)
+    )
     grid_radians_2d = np.asarray(grid_radians_2d, dtype=np.float64)
 
     y_shape, x_shape = shape_masked_pixels_2d
@@ -1117,7 +1127,10 @@ def nufft_precision_operator_via_jax_from(
 
     # Device arrays; keep float64 to match NumPy path as closely as possible.
     noise_map_real_x = jnp.asarray(noise_map_real, dtype=jnp.float64)
-    uv_wavelengths_x = jnp.asarray(uv_wavelengths, dtype=jnp.float64)
+    # MeasurementSet `(u, v)` to the image grid's frame `(u, -v)`, as the transformers do.
+    uv_wavelengths_x = transformer_util.uv_wavelengths_sky_frame_from(
+        jnp.asarray(uv_wavelengths, dtype=jnp.float64), xp=jnp
+    )
     grid_radians_2d_x = jnp.asarray(grid_radians_2d, dtype=jnp.float64)
 
     # Precompute weights and angular frequencies on device
@@ -2745,7 +2758,9 @@ def sparse_terms_from_chunks(
 
         d' = d * exp(+2 pi i (u * l0 + v * m0)),   l0 = x0, m0 = y0 in radians,
 
-    before any data-dependent term is formed. The forward transform is
+    with `(u, v)` the baselines in the image grid's frame (the MeasurementSet `uv_wavelengths`
+    with `v` negated, `transformer_util.uv_wavelengths_sky_frame_from`), before any
+    data-dependent term is formed. The forward transform is
     `V(u, v) = sum I exp(-2 pi i (u x + v y))`, so this re-centres the phase centre onto
     `(y0, x0)`: a source at `(y0, x0)` lands at the image origin. The shifted visibilities
     form both the dirty image and `data_term`, so every data-dependent term describes the same
@@ -2907,9 +2922,9 @@ def sparse_terms_from_chunks(
         # The precision operator, dirty beam, `sum_weights` and `noise_normalization` depend on
         # the baselines and sigmas alone.
         if shift:
-            data = data * np.exp(
-                2j * np.pi * (uv_wavelengths[:, 0] * l0 + uv_wavelengths[:, 1] * m0)
-            )
+            # In the image grid's frame `(u, -v)`, matching the transformers.
+            uv_sky = transformer_util.uv_wavelengths_sky_frame_from(uv_wavelengths)
+            data = data * np.exp(2j * np.pi * (uv_sky[:, 0] * l0 + uv_sky[:, 1] * m0))
 
         # The same arguments `Interferometer.psf_precision_operator_from` builds from the
         # dataset's own transformer, so the per-chunk operators sum to the dataset's.
