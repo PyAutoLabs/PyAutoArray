@@ -459,13 +459,11 @@ class Imaging(AbstractDataset):
                 )
             )
 
-        # Only opt-in loads crop the covariance with the small-datasets cap; the default load keeps today's
-        # behaviour exactly (the matrix is passed through uncropped).
-        if orientation != orientation_util.ORIENTATION_NATIVE:
-            noise_covariance_matrix = cap_noise_covariance_matrix_for_small_datasets(
-                noise_covariance_matrix=noise_covariance_matrix,
-                shape_native=data.shape_native,
-            )
+        # Crop a full-image covariance with the data under the small-datasets cap (PyAutoArray#739).
+        noise_covariance_matrix = cap_noise_covariance_matrix_for_small_datasets(
+            noise_covariance_matrix=noise_covariance_matrix,
+            shape_native=data.shape_native,
+        )
 
         data, pixel_scales = cap_array_2d_for_small_datasets(data, pixel_scales)
 

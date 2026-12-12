@@ -742,3 +742,95 @@ def test__setup__constructor_input_is_stored(masked_imaging_7x7):
 
     assert dataset.setup == aa.Setup.from_setup_id("jax_gpu_dense_fp64")
     assert masked_imaging_7x7.setup is None
+
+
+def _write_pixel_id_imaging(tmp_path, shape):
+    """Data whose value at each pixel is its row-major id, and a noise map whose variance is 1 + that id."""
+    from astropy.io import fits
+
+    ids = np.arange(shape[0] * shape[1], dtype=np.float64)
+    fits.writeto(tmp_path / "data.fits", data=ids.reshape(shape), overwrite=True)
+    fits.writeto(
+        tmp_path / "noise_map.fits", data=np.sqrt(1.0 + ids).reshape(shape), overwrite=True
+    )
+    return ids
+
+
+def test__from_fits__small_datasets_env__full_covariance_cropped_with_the_data(
+    tmp_path, monkeypatch
+):
+    # PyAutoArray#739: the data was cropped to 16x16 but a full-image covariance was passed through uncropped.
+    ids = _write_pixel_id_imaging(tmp_path, (18, 18))
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    dataset = aa.Imaging.from_fits(
+        pixel_scales=0.08,
+        data_path=tmp_path / "data.fits",
+        noise_map_path=tmp_path / "noise_map.fits",
+        noise_covariance_matrix=np.diag(1.0 + ids),
+    )
+
+    assert dataset.data.shape_native == (16, 16)
+    assert dataset.noise_covariance_matrix.shape == (256, 256)
+    # Each retained pixel keeps its own variance: diag == 1 + the pixel's id, which is its data value.
+    assert np.diag(dataset.noise_covariance_matrix) == pytest.approx(
+        1.0 + np.asarray(dataset.data.native.array).ravel()
+    )
+
+
+def test__from_fits__small_datasets_env__precapped_covariance_used_as_given(
+    tmp_path, monkeypatch
+):
+    ids = _write_pixel_id_imaging(tmp_path, (18, 18))
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    precapped = np.diag(1.0 + ids.reshape(18, 18)[1:17, 1:17].ravel())
+
+    dataset = aa.Imaging.from_fits(
+        pixel_scales=0.08,
+        data_path=tmp_path / "data.fits",
+        noise_map_path=tmp_path / "noise_map.fits",
+        noise_covariance_matrix=precapped,
+    )
+
+    assert np.array_equal(dataset.noise_covariance_matrix, precapped)
+
+
+def test__from_fits__small_datasets_env_unset__covariance_unchanged(tmp_path, monkeypatch):
+    ids = _write_pixel_id_imaging(tmp_path, (18, 18))
+    monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
+
+    covariance = np.diag(1.0 + ids)
+
+    dataset = aa.Imaging.from_fits(
+        pixel_scales=0.08,
+        data_path=tmp_path / "data.fits",
+        noise_map_path=tmp_path / "noise_map.fits",
+        noise_covariance_matrix=covariance,
+    )
+
+    assert dataset.data.shape_native == (18, 18)
+    assert np.array_equal(dataset.noise_covariance_matrix, covariance)
+
+
+def test__from_fits__small_datasets_env__narrow_image_cropped_per_axis(tmp_path, monkeypatch):
+    # An 18x10 image: only the 18-pixel axis exceeds the cap, so it is centre-cropped to 16 and all 10 columns are
+    # kept (previously a negative column slice kept an off-centre 16x3).
+    ids = _write_pixel_id_imaging(tmp_path, (18, 10))
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    dataset = aa.Imaging.from_fits(
+        pixel_scales=0.08,
+        data_path=tmp_path / "data.fits",
+        noise_map_path=tmp_path / "noise_map.fits",
+        noise_covariance_matrix=np.diag(1.0 + ids),
+    )
+
+    assert dataset.data.shape_native == (16, 10)
+    assert np.array_equal(
+        np.asarray(dataset.data.native.array), ids.reshape(18, 10)[1:17, :]
+    )
+    assert dataset.noise_covariance_matrix.shape == (160, 160)
+    assert np.diag(dataset.noise_covariance_matrix) == pytest.approx(
+        1.0 + np.asarray(dataset.data.native.array).ravel()
+    )
