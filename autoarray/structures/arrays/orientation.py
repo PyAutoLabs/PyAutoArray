@@ -412,6 +412,10 @@ def check_companion_registered(
     pixel grid (``world_to_pixel``: converted to the data's frame, distortion applied). Each must land within a
     thousandth of a data pixel, on each axis, of the data's own pixel.
 
+    The guarantee holds at the sampled pixels only. Whole-pixel offsets, frame differences and smooth distortion
+    differences show up at the samples, but a distortion difference smaller than about a thousandth of a pixel at
+    every sample can still exceed that tolerance between them.
+
     Raises
     ------
     OrientationException
@@ -424,8 +428,7 @@ def check_companion_registered(
         )
 
     ny, nx = data_shape_native
-    # A 9x9 grid of samples spanning the image, corners, edge midpoints and interior included, so a smooth
-    # distortion difference cannot cancel at every sample.
+    # A 9x9 grid of samples spanning the image: corners, edge midpoints and interior.
     sample_rows, sample_cols = np.meshgrid(
         np.linspace(0.0, ny - 1.0, 9), np.linspace(0.0, nx - 1.0, 9), indexing="ij"
     )
