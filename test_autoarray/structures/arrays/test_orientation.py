@@ -672,16 +672,8 @@ def test__review_4__small_datasets_cap_crops_the_covariance_with_the_data(tmp_pa
     _write(tmp_path / "data.fits", ids.reshape(shape), header)
     _write(tmp_path / "noise_map.fits", noise_map_disk, header)
 
-    # Round 4, finding 1: the default load keeps today's behaviour exactly, so its covariance is not cropped.
-    native = aa.Imaging.from_fits(
-        data_path=tmp_path / "data.fits",
-        noise_map_path=tmp_path / "noise_map.fits",
-        pixel_scales=PIXEL_SCALE,
-        noise_covariance_matrix=cov_disk,
-    )
-    assert np.array_equal(native.noise_covariance_matrix, cov_disk)
-
-    for orientation in ("north_up",):
+    # PyAutoArray#739: the default load crops a full-image covariance with the data as well.
+    for orientation in ("native", "north_up"):
         dataset = aa.Imaging.from_fits(
             data_path=tmp_path / "data.fits",
             noise_map_path=tmp_path / "noise_map.fits",

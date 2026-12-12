@@ -912,3 +912,18 @@ def test__simulate_if_needed__missing_dataset__runs_simulator(
         tmp_path / "missing", simulator="scripts/simulator.py"
     )
     assert calls[0][1] == "scripts/simulator.py"
+
+
+def test__cap_array_2d_for_small_datasets__crops_each_axis_only_where_it_exceeds_the_cap(monkeypatch):
+    from autoarray.util.dataset_util import cap_array_2d_for_small_datasets
+
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    values = np.arange(10 * 20, dtype=float).reshape(10, 20)
+    array = aa.Array2D.no_mask(values=values, pixel_scales=0.1)
+
+    capped, pixel_scales = cap_array_2d_for_small_datasets(array, 0.1)
+
+    assert capped.shape_native == (10, 16)
+    assert np.array_equal(np.asarray(capped.native.array), values[:, 2:18])
+    assert pixel_scales == 0.6
