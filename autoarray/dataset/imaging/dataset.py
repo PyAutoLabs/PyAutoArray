@@ -319,6 +319,7 @@ class Imaging(AbstractDataset):
         convolve_over_sample_size_lp: int = 1,
         convolve_over_sample_size_pixelization: int = 1,
         psf_pixel_scales: Optional[ty.PixelScales] = None,
+        orientation: str = "native",
     ) -> "Imaging":
         """
         Load an imaging dataset from multiple .fits file.
@@ -335,6 +336,21 @@ class Imaging(AbstractDataset):
 
         If the dataset has a mask associated with it (e.g. in a `mask.fits` file) the file must be loaded separately
         via the `Mask2D` object and applied to the imaging after loading via fits using the `from_fits` method.
+        Load it with the same `orientation` as the imaging so their rows run the same way. That alone does not prove
+        the mask sits on the same pixels: `orientation` fixes the direction of the rows, never registration. Cut the
+        mask from the same grid as the data, or check a WCS-tagged mask file with
+        `autoarray.structures.arrays.orientation.check_companion_registered` before applying it.
+
+        The `orientation` input decides how the rows of the .fits files map to memory rows (see
+        `autoarray.structures.arrays.orientation`). `"native"` (default) loads them as stored, as always.
+        `"north_up"` declares every file is a standard FITS with north up, and flips the data, noise-map and PSF
+        rows so +y is north and +x west. `"wcs"` lets the WCS of each file decide: the data's, and the noise-map's and
+        PSF's own where they carry one; a noise-map or PSF with no WCS follows the data's row order. A noise-map
+        with its own WCS must put every pixel on the same sky position as the data, or an `OrientationException`
+        is raised. Files written
+        by PyAutoArray are never flipped: asking to flip one raises an `OrientationException`. When the rows are
+        flipped, `over_sample_size_lp` and `over_sample_size_pixelization` must be integers (set array-valued
+        over-sampling after loading, with `apply_over_sampling`).
 
         Parameters
         ----------
@@ -354,7 +370,11 @@ class Imaging(AbstractDataset):
         noise_map_hdu
             The hdu the noise map is contained in the .fits file specified by `noise_map_path`.
         noise_covariance_matrix
-            A noise-map covariance matrix representing the covariance between noise in every `data` value.
+            A noise-map covariance matrix representing the covariance between noise in every `data` value. It is
+            indexed in the data file's pixel order: row-major over the full image as stored on disk, so entry
+            `[i, j]` couples disk pixels `i = row * nx + col` and `j`. If the rows are flipped on load it is
+            permuted on both axes to follow them (see
+            `autoarray.structures.arrays.orientation.noise_covariance_matrix_rows_flipped_from`).
         check_noise_map
             If True, the noise-map is checked to ensure all values are above zero.
         over_sample_size_lp
@@ -373,18 +393,105 @@ class Imaging(AbstractDataset):
         psf_pixel_scales
             Optional explicit pixel scales of the PSF .fits file. Defaults to the image pixel scales divided by
             the convolve over sample size (i.e. the fine resolution when oversampled convolution is used).
+        orientation
+            How the rows on disk map to memory rows: `"native"` (default), `"north_up"` or `"wcs"`.
         """
 
-        from autoarray.util.dataset_util import cap_array_2d_for_small_datasets
+        from autonerves.fitsable import header_obj_from
+        from autoarray.util.dataset_util import (
+            cap_array_2d_for_small_datasets,
+            cap_noise_covariance_matrix_for_small_datasets,
+        )
+        from autoarray.structures.arrays import orientation as orientation_util
 
         data = Array2D.from_fits(
-            file_path=data_path, hdu=data_hdu, pixel_scales=pixel_scales
+            file_path=data_path,
+            hdu=data_hdu,
+            pixel_scales=pixel_scales,
+            orientation=orientation,
         )
+
+        rows_flipped = data.header.rows_flipped
+        sky_frame = data.header.sky_frame
+        data_header_hdu_obj = data.header.header_hdu_obj
+        data_shape_native = data.shape_native
+
+        if rows_flipped:
+            for name, over_sample_size in (
+                ("over_sample_size_lp", over_sample_size_lp),
+                ("over_sample_size_pixelization", over_sample_size_pixelization),
+            ):
+                if not isinstance(over_sample_size, (int, np.integer)):
+                    raise exc.OrientationException(
+                        f"`{name}` is an array, but the rows of the data are flipped on load "
+                        f"(orientation='{orientation}'), and an array passed here cannot say whether it is in the "
+                        f"file's row order or in memory order. Load with an integer `{name}`, then set the "
+                        f"array on the loaded dataset with `dataset.apply_over_sampling(...)`, building it from "
+                        f"the loaded dataset's own grid so it is in memory order."
+                    )
+
+        def companion_orientation_from(file_path, hdu):
+            """
+            The orientation a noise-map or PSF file is loaded with. With "wcs", a companion that carries its own
+            celestial WCS is resolved from it (so it lands in the same sky frame even if stored in the other row
+            order); one with no WCS follows the data's row order. A companion with a WCS orientation_util cannot
+            use (rotated, non-equatorial...) raises rather than silently inheriting the data's decision.
+            """
+            if orientation != orientation_util.ORIENTATION_WCS:
+                return orientation
+
+            header = header_obj_from(file_path=file_path, hdu=hdu)
+
+            if orientation_util.celestial_matrix_from(header) is not None:
+                return orientation_util.ORIENTATION_WCS
+
+            return (
+                orientation_util.ORIENTATION_NORTH_UP
+                if rows_flipped
+                else orientation_util.ORIENTATION_NATIVE
+            )
+
+        if rows_flipped and noise_covariance_matrix is not None:
+            noise_covariance_matrix = (
+                orientation_util.noise_covariance_matrix_rows_flipped_from(
+                    noise_covariance_matrix=noise_covariance_matrix,
+                    shape_native=data.shape_native,
+                )
+            )
+
+        # Only opt-in loads crop the covariance with the small-datasets cap; the default load keeps today's
+        # behaviour exactly (the matrix is passed through uncropped).
+        if orientation != orientation_util.ORIENTATION_NATIVE:
+            noise_covariance_matrix = cap_noise_covariance_matrix_for_small_datasets(
+                noise_covariance_matrix=noise_covariance_matrix,
+                shape_native=data.shape_native,
+            )
+
         data, pixel_scales = cap_array_2d_for_small_datasets(data, pixel_scales)
 
+        noise_map_orientation = companion_orientation_from(noise_map_path, noise_map_hdu)
+
         noise_map = Array2D.from_fits(
-            file_path=noise_map_path, hdu=noise_map_hdu, pixel_scales=pixel_scales
+            file_path=noise_map_path,
+            hdu=noise_map_hdu,
+            pixel_scales=pixel_scales,
+            orientation=noise_map_orientation,
         )
+
+        # A noise-map resolved from its own WCS must also sit on the data's pixel grid (the PSF is a stamp, so only
+        # its orientation matters).
+        if noise_map_orientation == orientation_util.ORIENTATION_WCS:
+            orientation_util.check_companion_registered(
+                data_header=data_header_hdu_obj,
+                data_rows_flipped=rows_flipped,
+                data_shape_native=data_shape_native,
+                companion_header=noise_map.header.header_hdu_obj,
+                companion_rows_flipped=noise_map.header.rows_flipped,
+                companion_shape_native=noise_map.shape_native,
+                name="noise-map",
+            )
+
+        noise_map.header.sky_frame = sky_frame
         noise_map, pixel_scales = cap_array_2d_for_small_datasets(noise_map, pixel_scales)
 
         if psf_path is not None:
@@ -405,7 +512,9 @@ class Imaging(AbstractDataset):
                 file_path=psf_path,
                 hdu=psf_hdu,
                 pixel_scales=psf_pixel_scales,
+                orientation=companion_orientation_from(psf_path, psf_hdu),
             )
+            kernel.header.sky_frame = sky_frame
             psf = Convolver(
                 kernel=kernel,
                 convolve_over_sample_size=convolve_over_sample_size,

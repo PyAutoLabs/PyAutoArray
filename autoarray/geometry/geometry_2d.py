@@ -200,7 +200,7 @@ class Geometry2D(AbstractGeometry2D):
         )
 
     def pixel_coordinates_wcs_2d_from(
-        self, scaled_coordinates_2d: Tuple[float, float]
+        self, scaled_coordinates_2d: Tuple[float, float], rows_flipped: bool = False
     ) -> Tuple[float, float]:
         """
         Convert a 2D (y,x) scaled coordinate to a 2D (y,x) WCS/FITS-style pixel coordinate.
@@ -222,6 +222,10 @@ class Geometry2D(AbstractGeometry2D):
         ----------
         scaled_coordinates_2d
             The 2D (y,x) coordinates in scaled units to be converted to WCS-style pixel coordinates.
+        rows_flipped
+            Whether the array's rows were reversed when it was loaded from .fits (``Header.rows_flipped``). If
+            ``True``, WCS pixel row 1 is the bottom (-y) row in memory rather than the top row, so the returned
+            coordinate still indexes the file as stored on disk.
 
         Returns
         -------
@@ -232,6 +236,7 @@ class Geometry2D(AbstractGeometry2D):
             shape_native=self.shape_native,
             pixel_scales=self.pixel_scales,
             origins=self.origin,
+            rows_flipped=rows_flipped,
         )
 
     def scaled_coordinate_2d_to_scaled_at_pixel_centre_from(
