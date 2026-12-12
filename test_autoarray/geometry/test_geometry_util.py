@@ -1764,3 +1764,30 @@ def test__grid_pixel_centres_2d_from():
     )
 
     assert (grid_pixels == np.array([[[0, 0], [0, 1]], [[1, 0], [1, 1]]])).all()
+
+
+def test__pixel_coordinates_wcs_2d_from__rows_flipped__rows_counted_from_bottom():
+    # (2,2) grid, pixel_scales (2,2): the +y (top) row in memory is WCS row 2 when rows were flipped on load.
+    for scaled, expected in [
+        ((1.0, -1.0), (2.0, 1.0)),
+        ((1.0, 1.0), (2.0, 2.0)),
+        ((-1.0, -1.0), (1.0, 1.0)),
+        ((-1.0, 1.0), (1.0, 2.0)),
+    ]:
+        pixel_coordinates = aa.util.geometry.pixel_coordinates_wcs_2d_from(
+            scaled_coordinates_2d=scaled,
+            shape_native=(2, 2),
+            pixel_scales=(2.0, 2.0),
+            rows_flipped=True,
+        )
+        assert pixel_coordinates == pytest.approx(expected)
+
+    # The origin shifts the flipped mapping with the opposite sign in y.
+    pixel_coordinates = aa.util.geometry.pixel_coordinates_wcs_2d_from(
+        scaled_coordinates_2d=(1.0, 0.0),
+        shape_native=(3, 3),
+        pixel_scales=(1.0, 1.0),
+        origins=(1.0, 0.0),
+        rows_flipped=True,
+    )
+    assert pixel_coordinates == pytest.approx((2.0, 2.0))

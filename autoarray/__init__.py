@@ -100,6 +100,7 @@ from .structures.triangles.shape import Polygon
 from .structures import decorators as grid_dec  # deprecated alias
 from .structures import decorators
 from .structures.header import Header
+from .structures.arrays.orientation import noise_covariance_matrix_rows_flipped_from
 from .layout.region import Region1D
 from .layout.region import Region2D
 from .structures.visibilities import Visibilities

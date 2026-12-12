@@ -649,9 +649,19 @@ class Mask2D(Mask):
         origin: Tuple[float, float] = (0.0, 0.0),
         resized_mask_shape: Tuple[int, int] = None,
         invert: bool = False,
+        orientation: str = "native",
     ) -> "Mask2D":
         """
         Load a ``Mask2D`` from a 2D boolean array stored in a ``.fits`` file.
+
+        The ``orientation`` input maps the rows of the file to memory rows exactly as for ``Array2D.from_fits``
+        (see ``autoarray.structures.arrays.orientation``), so a mask loaded with the same ``orientation`` as its
+        image has its rows running the same way. Any row flip is applied before ``resized_mask_shape``.
+
+        The orientation fixes the direction of the rows only, not registration: a mask file whose WCS is offset from
+        the image's (a different cut-out or ``CRPIX``) still loads, and would mask the wrong sky pixels. Cut the mask
+        from the same grid as the image, or check a WCS-tagged mask file against the image with
+        ``autoarray.structures.arrays.orientation.check_companion_registered`` before applying it.
 
         Parameters
         ----------
@@ -669,15 +679,33 @@ class Mask2D(Mask):
         invert
             If `True`, the `bool`'s of the loaded mask are inverted, so `False` entries become `True`
             and vice versa.
+        orientation
+            How the rows on disk map to memory rows: ``"native"`` (default, rows as stored), ``"north_up"`` (a
+            standard-order FITS with north up; rows are flipped) or ``"wcs"`` (the file's CD matrix decides).
 
         Returns
         -------
         Mask2D
             The mask loaded from the ``.fits`` file.
         """
+        from autonerves.fitsable import header_obj_from
+        from autoarray.structures.arrays import orientation as orientation_util
+
         pixel_scales = geometry_util.convert_pixel_scales_2d(pixel_scales=pixel_scales)
 
         mask = ndarray_via_fits_from(file_path=file_path, hdu=hdu)
+
+        # The default load never opens the file a second time for its header (it may be a one-shot stream).
+        if orientation == orientation_util.ORIENTATION_NATIVE:
+            rows_flipped = False
+        else:
+            rows_flipped, _ = orientation_util.rows_flipped_and_sky_frame_from(
+                orientation=orientation,
+                header=header_obj_from(file_path=file_path, hdu=hdu),
+            )
+
+        if rows_flipped:
+            mask = orientation_util.array_2d_rows_flipped_from(array=mask)
 
         if invert:
             mask = np.invert(mask.astype("bool"))

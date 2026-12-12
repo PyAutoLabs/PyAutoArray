@@ -440,6 +440,7 @@ def pixel_coordinates_wcs_2d_from(
     shape_native: Tuple[int, int],
     pixel_scales: ty.PixelScales,
     origins: Tuple[float, float] = (0.0, 0.0),
+    rows_flipped: bool = False,
 ) -> Tuple[float, float]:
     """
     Return FITS / WCS pixel coordinates (1-based, pixel-centre convention) as floats.
@@ -466,6 +467,15 @@ def pixel_coordinates_wcs_2d_from(
         The (y, x) origin in scaled units about which the coordinates are
         defined. The scaled coordinates are shifted by this origin before being
         converted to WCS pixel coordinates.
+    rows_flipped
+        Whether the rows of the array were reversed when it was loaded from its
+        .fits file (``Header.rows_flipped``, see
+        ``autoarray.structures.arrays.orientation``). If ``False`` (default),
+        WCS pixel row 1 is the +y (top) edge in memory, so the WCS y pixel
+        coordinate grows towards -y. If ``True``, WCS pixel row 1 is the -y
+        (bottom) edge in memory, so it grows towards +y, i.e. ``y_wcs = (y -
+        origin_y) / pixel_scale_y + (ny + 1) / 2``. Either way the result
+        indexes the file as stored on disk.
 
     Returns
     -------
@@ -480,7 +490,10 @@ def pixel_coordinates_wcs_2d_from(
     xcen_wcs = (nx + 1) / 2.0
 
     # Continuous WCS pixel coordinates (NO int-cast, NO +0.5 binning)
-    y_wcs = (-scaled_coordinates_2d[0] + origins[0]) / pixel_scales[0] + ycen_wcs
+    if rows_flipped:
+        y_wcs = (scaled_coordinates_2d[0] - origins[0]) / pixel_scales[0] + ycen_wcs
+    else:
+        y_wcs = (-scaled_coordinates_2d[0] + origins[0]) / pixel_scales[0] + ycen_wcs
     x_wcs = (scaled_coordinates_2d[1] - origins[1]) / pixel_scales[1] + xcen_wcs
 
     return (y_wcs, x_wcs)

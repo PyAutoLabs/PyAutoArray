@@ -679,17 +679,25 @@ class Grid2D(Structure):
         over_sample_size: Union[int, Array2D] = 4,
     ) -> "Grid2D":
         """
-        Create a Grid2D (see *Grid2D.__new__*) from a mask, where only unmasked pixels are included in the grid (if the
-        grid is represented in its native 2D masked values are (0.0, 0.0)).
+        Load a ``Grid2D`` from a .fits file (hdu 0) storing its native ``(total_y_pixels, total_x_pixels, 2)``
+        array of (y,x) coordinates.
 
-        The mask's pixel_scales and origin properties are used to compute the grid (y,x) coordinates.
+        The rows are loaded as stored. Unlike ``Array2D.from_fits`` there is no ``orientation`` input: the stored
+        values are (y,x) coordinates in some frame, and reversing the rows cannot tell what that frame is (the
+        sign of y, the origin), so a grid is never re-oriented on load. Grids written by PyAutoArray are already
+        in its native order; for a north-up image, load the image with ``orientation`` and build the grid from it.
 
         Parameters
         ----------
-        mask
-            The mask whose masked pixels are used to setup the grid.
+        file_path
+            The path of the .fits file, including the `.fits` extension.
+        pixel_scales
+            The (y,x) scaled units to pixel units conversion factors of every pixel.
+        origin
+            The (y,x) scaled units origin of the grid's coordinate system.
+        over_sample_size
+            The over sampling scheme size of the grid.
         """
-
         grid_2d = ndarray_via_fits_from(file_path=file_path, hdu=0)
 
         return Grid2D.no_mask(

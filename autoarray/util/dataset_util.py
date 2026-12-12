@@ -106,6 +106,38 @@ def cap_array_2d_for_small_datasets(array_2d, pixel_scales):
     )
 
 
+def cap_noise_covariance_matrix_for_small_datasets(
+    noise_covariance_matrix, shape_native
+):
+    """
+    Apply the centre crop of ``cap_array_2d_for_small_datasets`` to a noise covariance matrix, on both axes, so it
+    stays indexed to the pixels the capped data keeps.
+
+    Only a matrix covering the full ``shape_native`` image (``(ny * nx, ny * nx)``, row-major in memory order, i.e.
+    after any row flip on load) is cropped. It is returned unchanged when ``PYAUTO_SMALL_DATASETS`` is not ``"1"``,
+    when it is ``None``, when the image is already at or below the cap (which the data cap keeps as-is too), or when
+    it has any other shape: a matrix the caller already built for the capped pixels is used as given, as before
+    this helper existed.
+    """
+    if os.environ.get("PYAUTO_SMALL_DATASETS") != "1" or noise_covariance_matrix is None:
+        return noise_covariance_matrix
+
+    import numpy as np
+
+    h, w = shape_native
+    cap_h, cap_w = SMALL_DATASETS_SHAPE_NATIVE
+    if h <= cap_h and w <= cap_w:
+        return noise_covariance_matrix
+
+    if np.shape(noise_covariance_matrix) != (h * w, h * w):
+        return noise_covariance_matrix
+
+    h0, w0 = (h - cap_h) // 2, (w - cap_w) // 2
+    indexes = np.arange(h * w).reshape(h, w)[h0:h0 + cap_h, w0:w0 + cap_w].ravel()
+
+    return np.asarray(noise_covariance_matrix)[np.ix_(indexes, indexes)]
+
+
 def cap_mesh_shape_for_small_datasets(shape, respect_small_datasets=True):
     """
     Cap a pixelization / image-mesh ``shape`` to the small-datasets cap when

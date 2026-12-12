@@ -885,9 +885,14 @@ class Convolver:
         pixel_scales,
         origin=(0.0, 0.0),
         normalize: bool = False,
+        orientation: str = "native",
     ) -> "Convolver":
         """
         Loads the Convolver from a .fits file.
+
+        The ``orientation`` input maps the rows of the file to memory rows exactly as for ``Array2D.from_fits``
+        (see ``autoarray.structures.arrays.orientation``), so a PSF loaded with the same ``orientation`` as its
+        image stays registered with it.
 
         Parameters
         ----------
@@ -903,6 +908,8 @@ class Convolver:
             The (y,x) scaled units origin of the mask's coordinate system.
         normalize
             If True, the Convolver's array values are normalized such that they sum to 1.0.
+        orientation
+            How the rows on disk map to memory rows: ``"native"`` (default), ``"north_up"`` or ``"wcs"``.
         """
 
         array = Array2D.from_fits(
@@ -910,6 +917,7 @@ class Convolver:
             hdu=hdu,
             pixel_scales=pixel_scales,
             origin=origin,
+            orientation=orientation,
         )
 
         return Convolver(

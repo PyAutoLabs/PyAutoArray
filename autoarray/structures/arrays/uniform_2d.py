@@ -861,9 +861,23 @@ class Array2D(AbstractArray2D):
         pixel_scales: Optional[ty.PixelScales],
         hdu: int = 0,
         origin: Tuple[float, float] = (0.0, 0.0),
+        orientation: str = "native",
     ) -> "Array2D":
         """
         Returns an ``Array2D`` by loading the array values from a .fits file.
+
+        In memory row 0 of an ``Array2D`` is its +y (top) edge. The ``orientation`` input decides how the rows of
+        the file map to those memory rows (see ``autoarray.structures.arrays.orientation``):
+
+        - ``"native"`` (default): rows are loaded as stored, exactly as before this option existed.
+        - ``"north_up"``: the file is a standard FITS image with north up (row 0 on disk is south), so the rows are
+          flipped and +y is north, +x west.
+        - ``"wcs"``: the file's CD matrix decides; rotated, east-positive or WCS-less files raise an
+          ``OrientationException``.
+
+        A file written by PyAutoArray (header card ``PYROWS = 'NATIVE'``) is always loaded unflipped, and asking
+        for ``"north_up"`` or ``"wcs"`` on it raises. The resolved ``rows_flipped`` and ``sky_frame`` are stored
+        on the array's ``header``.
 
         For a full description of ``Array2D`` objects, including a description of the ``slim`` and ``native`` attribute
         used by the API, see
@@ -881,6 +895,8 @@ class Array2D(AbstractArray2D):
             The Header-Data Unit of the .fits file the array data is loaded from.
         origin
             The (y,x) scaled units origin of the coordinate system.
+        orientation
+            How the rows on disk map to memory rows: ``"native"`` (default), ``"north_up"`` or ``"wcs"``.
 
         Examples
         --------
@@ -894,17 +910,39 @@ class Array2D(AbstractArray2D):
                 hdu=0,
                 pixel_scales=1.0,
             )
+
+            # A standard north-up FITS image, loaded so that +y is north and +x is west.
+            array_2d = aa.Array2D.from_fits(
+                file_path="path/to/file.fits",
+                hdu=0,
+                pixel_scales=0.1,
+                orientation="wcs",
+            )
         """
+        from autoarray.structures.arrays import orientation as orientation_util
+
         array_2d = ndarray_via_fits_from(file_path=file_path, hdu=hdu)
 
         header_sci_obj = header_obj_from(file_path=file_path, hdu=0)
         header_hdu_obj = header_obj_from(file_path=file_path, hdu=hdu)
 
+        rows_flipped, sky_frame = orientation_util.rows_flipped_and_sky_frame_from(
+            orientation=orientation, header=header_hdu_obj
+        )
+
+        if rows_flipped:
+            array_2d = orientation_util.array_2d_rows_flipped_from(array=array_2d)
+
         return cls.no_mask(
             values=array_2d,
             pixel_scales=pixel_scales,
             origin=origin,
-            header=Header(header_sci_obj=header_sci_obj, header_hdu_obj=header_hdu_obj),
+            header=Header(
+                header_sci_obj=header_sci_obj,
+                header_hdu_obj=header_hdu_obj,
+                rows_flipped=rows_flipped,
+                sky_frame=sky_frame,
+            ),
         )
 
     @classmethod

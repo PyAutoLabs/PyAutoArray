@@ -104,3 +104,15 @@ class PlottingException(Exception):
     """
 
     pass
+
+
+class OrientationException(Exception):
+    """
+    Raises exceptions associated with resolving the row order of a 2D array loaded from a .fits file (see
+    `autoarray/structures/arrays/orientation.py`).
+
+    For example if `orientation="wcs"` is requested for a file whose WCS is rotated, has east-positive columns or
+    is missing, or if a file written by PyAutoArray in its native row order is asked to be flipped.
+    """
+
+    pass
