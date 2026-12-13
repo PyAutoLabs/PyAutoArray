@@ -139,7 +139,8 @@ def test__zeros__2x2_shape__all_native_elements_are_zero():
 
 def test__from_fits__4x3_ones_fits__native_is_ones_array():
     array_2d = aa.Array2D.from_fits(
-        file_path=test_data_path / "4x3_ones.fits", hdu=0, pixel_scales=1.0
+        file_path=test_data_path / "4x3_ones.fits", hdu=0, pixel_scales=1.0,
+        orientation="native",
     )
 
     assert type(array_2d) == aa.Array2D
@@ -149,7 +150,8 @@ def test__from_fits__4x3_ones_fits__native_is_ones_array():
 
 def test__from_fits__3x3_fits__header_bitpix_stored_correctly():
     array_2d = aa.Array2D.from_fits(
-        file_path=test_data_path / "3x3_ones.fits", hdu=0, pixel_scales=1.0
+        file_path=test_data_path / "3x3_ones.fits", hdu=0, pixel_scales=1.0,
+        orientation="native",
     )
 
     assert array_2d.header.header_sci_obj["BITPIX"] == -64
@@ -158,7 +160,8 @@ def test__from_fits__3x3_fits__header_bitpix_stored_correctly():
 
 def test__from_fits__4x3_fits__header_bitpix_stored_correctly():
     array_2d = aa.Array2D.from_fits(
-        file_path=test_data_path / "4x3_ones.fits", hdu=0, pixel_scales=1.0
+        file_path=test_data_path / "4x3_ones.fits", hdu=0, pixel_scales=1.0,
+        orientation="native",
     )
 
     assert array_2d.header.header_sci_obj["BITPIX"] == -64
@@ -195,14 +198,16 @@ def test__output_to_fits__3x3_ones__fits_file_has_ones_and_correct_pixel_scale_h
     files_path = Path(__file__).resolve().parent / "files"
 
     array_2d = aa.Array2D.from_fits(
-        file_path=files_path / "3x3_ones.fits", hdu=0, pixel_scales=1.0
+        file_path=files_path / "3x3_ones.fits", hdu=0, pixel_scales=1.0,
+        orientation="native",
     )
 
     from autonerves.fitsable import output_to_fits
     output_to_fits(values=array_2d.native.array.astype("float"), file_path=tmp_path / "array.fits", header_dict=array_2d.mask.header_dict)
 
     array_from_fits = aa.Array2D.from_fits(
-        file_path=tmp_path / "array.fits", hdu=0, pixel_scales=1.0
+        file_path=tmp_path / "array.fits", hdu=0, pixel_scales=1.0,
+        orientation="native",
     )
 
     assert (array_from_fits.native == np.ones((3, 3))).all()

@@ -117,6 +117,7 @@ def test__from_fits__separate_fits_files__loads_data_psf_noise_map_correctly():
         data_path=Path(test_data_path) / "3x3_ones.fits",
         psf_path=Path(test_data_path) / "3x3_twos.fits",
         noise_map_path=Path(test_data_path) / "3x3_threes.fits",
+        orientation="native",
     )
 
     assert (dataset.data.native == np.ones((3, 3))).all()
@@ -139,6 +140,7 @@ def test__from_fits__all_data_in_one_fits_file_multiple_hdus__loads_data_psf_noi
         psf_hdu=1,
         noise_map_path=Path(test_data_path) / "3x3_multiple_hdu.fits",
         noise_map_hdu=2,
+        orientation="native",
     )
 
     assert (dataset.data.native == np.ones((3, 3))).all()
@@ -182,6 +184,7 @@ def test__from_fits__small_datasets_env_caps_data_and_noise_map(tmp_path, monkey
         data_path=tmp_path / "data_30x30.fits",
         psf_path=tmp_path / "psf_5x5.fits",
         noise_map_path=tmp_path / "noise_map_30x30.fits",
+        orientation="native",
     )
 
     assert dataset.data.shape_native == (16, 16)
@@ -212,6 +215,7 @@ def test__from_fits__small_datasets_env_unset__shape_unchanged(tmp_path, monkeyp
         pixel_scales=0.08,
         data_path=tmp_path / "data_30x30.fits",
         noise_map_path=tmp_path / "noise_map_30x30.fits",
+        orientation="native",
     )
 
     assert dataset.data.shape_native == (30, 30)
@@ -236,6 +240,7 @@ def test__output_to_fits__round_trips_data_psf_noise_map_correctly(imaging_7x7, 
         data_path=tmp_path / "data.fits",
         psf_path=tmp_path / "psf.fits",
         noise_map_path=tmp_path / "noise_map.fits",
+        orientation="native",
     )
 
     assert (dataset.data.native == np.ones((7, 7))).all()
@@ -768,6 +773,7 @@ def test__from_fits__small_datasets_env__full_covariance_cropped_with_the_data(
         data_path=tmp_path / "data.fits",
         noise_map_path=tmp_path / "noise_map.fits",
         noise_covariance_matrix=np.diag(1.0 + ids),
+        orientation="native",
     )
 
     assert dataset.data.shape_native == (16, 16)
@@ -791,6 +797,7 @@ def test__from_fits__small_datasets_env__precapped_covariance_used_as_given(
         data_path=tmp_path / "data.fits",
         noise_map_path=tmp_path / "noise_map.fits",
         noise_covariance_matrix=precapped,
+        orientation="native",
     )
 
     assert np.array_equal(dataset.noise_covariance_matrix, precapped)
@@ -807,6 +814,7 @@ def test__from_fits__small_datasets_env_unset__covariance_unchanged(tmp_path, mo
         data_path=tmp_path / "data.fits",
         noise_map_path=tmp_path / "noise_map.fits",
         noise_covariance_matrix=covariance,
+        orientation="native",
     )
 
     assert dataset.data.shape_native == (18, 18)
@@ -824,6 +832,7 @@ def test__from_fits__small_datasets_env__narrow_image_cropped_per_axis(tmp_path,
         data_path=tmp_path / "data.fits",
         noise_map_path=tmp_path / "noise_map.fits",
         noise_covariance_matrix=np.diag(1.0 + ids),
+        orientation="native",
     )
 
     assert dataset.data.shape_native == (16, 10)

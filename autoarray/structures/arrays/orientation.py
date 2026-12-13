@@ -2,31 +2,41 @@
 Resolve the row order of a 2D array loaded from a .fits file.
 
 PyAutoArray holds a 2D array in memory with row 0 at the +y (top) edge. That frame does not change here. What this
-module decides is how the rows of a file on disk map to the rows in memory when the file is loaded:
+module decides is how the rows of a file on disk map to the rows in memory when the file is loaded.
 
-- ``"native"`` (the default everywhere): disk row 0 becomes memory row 0, exactly as PyAutoArray has always loaded
-  files. The sky orientation of the result is not known (``sky_frame="unknown"``).
+With no ``orientation`` argument a load uses the configured default (``resolve_orientation``): ``"wcs"``, unless
+the config line ``fits: {default_orientation: native}`` (in the workspace's ``config/general.yaml``) sets
+``"native"``. So by default a standard north-up FITS image loads with +y north and +x west.
+
+- ``"wcs"`` (the default): the file decides, in this order.
+
+  1. A file written by PyAutoArray (card ``PYROWS = 'NATIVE'``, see ``autonerves.fitsable``) is already in memory
+     order, so it loads as stored, whatever WCS it carries.
+  2. Otherwise its own WCS decides. It must be a 2D equatorial WCS with RA on FITS axis 1 and Dec on FITS axis 2
+     (``CTYPE1 = 'RA---...'``, ``CTYPE2 = 'DEC--...'``). Its pixel-to-world matrix is read through astropy, so
+     ``CDi_j``, ``PCi_j`` with ``CDELTi`` (``CDELTi`` defaulting to 1) and ``CROTA2`` are all honoured. That matrix
+     must be unrotated (off-diagonal terms zero to a relative tolerance) with east to the left (RA decreasing
+     along the columns, so +x is west). Then Dec increasing up the rows on disk flips the rows and Dec decreasing
+     does not; either way +y is north (``sky_frame="north_up"``). A non-equatorial or swapped axis pair, a rotated
+     WCS or east-positive columns raise an `OrientationException` rather than being guessed. Distortion
+     (``PV``/``SIP``) terms are ignored.
+  3. Otherwise, for a companion loaded with ``data=`` (a mask, PSF or noise-map with no WCS of its own), it follows
+     the row order and sky frame of the data it belongs to.
+  4. Otherwise (no card, no WCS: e.g. a dataset simulated by an older version) the load is refused with an
+     `OrientationException` that names ``orientation="native"`` and the config line.
+
+- ``"native"``: disk row 0 becomes memory row 0, exactly as PyAutoArray loaded every file before the default
+  became north-up. The sky orientation of the result is not known (``sky_frame="unknown"``).
 
 - ``"north_up"``: the caller declares the file is a standard FITS image with north up, so disk row 0 is the
   south (bottom) edge. The rows are flipped, so memory row 0 is north and +y points north
-  (``sky_frame="north_up"``).
+  (``sky_frame="north_up"``). Asking for it on a file carrying ``PYROWS = 'NATIVE'`` raises, because flipping it
+  would mirror it. It cannot be the configured default.
 
-- ``"wcs"``: the file's own WCS decides. It must be a 2D equatorial WCS with RA on FITS axis 1 and Dec on FITS
-  axis 2 (``CTYPE1 = 'RA---...'``, ``CTYPE2 = 'DEC--...'``). Its pixel-to-world matrix is read through astropy, so
-  ``CDi_j``, ``PCi_j`` with ``CDELTi`` (``CDELTi`` defaulting to 1) and ``CROTA2`` are all honoured. That matrix
-  must be unrotated (off-diagonal terms zero to a relative tolerance) with east to the left (RA decreasing along
-  the columns, so +x is west). Then Dec increasing up the rows on disk flips the rows and Dec decreasing does not;
-  either way +y is north (``sky_frame="north_up"``). A file with no celestial WCS, a non-equatorial or swapped
-  axis pair, a rotated WCS or east-positive columns raise an `OrientationException` rather than being guessed.
-  Distortion (``PV``/``SIP``) terms are ignored.
-
-A file written by PyAutoArray carries the card ``PYROWS = 'NATIVE'`` (see ``autonerves.fitsable``), meaning its
-rows are already in memory order. Such a file is always loaded unflipped. The typed writers (``aa.output_to_fits``,
-``fits_imaging`` and the plotting writers built on them) stamp it per array from ``rows_native_from``: an array whose
-orientation was resolved on load, built by the library, or read from a stamped file gets the card; an array loaded
-with ``"native"`` from a file without the card (another tool's file) is written without it, so the copy resolves
-exactly like the original. Asking for ``"north_up"`` or ``"wcs"`` on
-it raises an `OrientationException`, because flipping it would mirror it. ``"native"`` on it is fine.
+The typed writers (``aa.output_to_fits``, ``fits_imaging`` and the plotting writers built on them) stamp the card
+per array from ``rows_native_from``: an array whose orientation was resolved on load, built by the library, or read
+from a stamped file gets the card; an array loaded with ``"native"`` from a file without the card (another tool's
+file) is written without it, so the copy resolves exactly like the original.
 """
 
 import warnings
@@ -160,6 +170,17 @@ ORIENTATION_NORTH_UP = "north_up"
 ORIENTATION_WCS = "wcs"
 
 ORIENTATIONS = (ORIENTATION_NATIVE, ORIENTATION_NORTH_UP, ORIENTATION_WCS)
+
+# The config line, as valid YAML that can be pasted into a workspace's ``config/general.yaml``, that restores the
+# layout of earlier versions for every load.
+CONFIG_NATIVE_SNIPPET = "fits: {default_orientation: native}"
+
+# Appended to the refusals a default (``"wcs"``) load can raise, naming the config line that restores the layout of
+# earlier versions for every load.
+CONFIG_NATIVE_HINT = (
+    f" To keep the rows as stored for every load, add the line `{CONFIG_NATIVE_SNIPPET}` to your "
+    "workspace's config/general.yaml."
+)
 
 SKY_FRAME_UNKNOWN = "unknown"
 SKY_FRAME_NORTH_UP = "north_up"
@@ -367,6 +388,7 @@ def celestial_wcs_from(header):
             f"(CTYPE1='RA---...', CTYPE2='DEC--...'), but this file has CTYPE1={ctype1!r}, CTYPE2={ctype2!r}. "
             f"Load it with orientation='north_up' if you know the image is a standard FITS with north up, or "
             f"orientation='native' to keep the rows as stored."
+            + CONFIG_NATIVE_HINT
         )
 
     naxis = header.get("NAXIS", header.get("WCSAXES", 2))
@@ -385,6 +407,7 @@ def celestial_wcs_from(header):
         raise exc.OrientationException(
             f"orientation='wcs' could not read the file's WCS ({e}). Load it with orientation='north_up' or "
             f"orientation='native' instead."
+            + CONFIG_NATIVE_HINT
         ) from e
 
     if (lng, lat) != (0, 1):
@@ -487,6 +510,7 @@ def rows_flipped_from_cd_matrix(cd: np.ndarray) -> bool:
             f"The WCS pixel-to-sky matrix {cd.tolist()} is degenerate, so the row order cannot be resolved from "
             f"it. Load with orientation='north_up' if you know the image is north up, or orientation='native' to "
             f"keep the rows as stored."
+            + CONFIG_NATIVE_HINT
         )
 
     # Each step is judged on its own scale, so unequal pixel scales on the two axes cannot hide a rotation.
@@ -502,6 +526,7 @@ def rows_flipped_from_cd_matrix(cd: np.ndarray) -> bool:
             f"north-south. It cannot be loaded north-up by flipping rows. Resample the image onto a north-up, "
             f"east-left grid first (e.g. with reproject), or load it with orientation='native' and account for the "
             f"rotation yourself."
+            + CONFIG_NATIVE_HINT
         )
 
     if cd[0, 0] > 0.0:
@@ -509,6 +534,7 @@ def rows_flipped_from_cd_matrix(cd: np.ndarray) -> bool:
             f"The WCS has east-positive columns (a step along +x moves {cd[0, 0]} degrees east), so +x would be "
             f"east, not west. Flip the columns of the image (and its WCS) before loading, or load it with "
             f"orientation='native'."
+            + CONFIG_NATIVE_HINT
         )
 
     return bool(cd[1, 1] > 0.0)
@@ -520,7 +546,7 @@ def _require_native_rows_writer(orientation: str):
 
     The card is what stops a file PyAutoArray saves from a north-up load being flipped a second time when it is
     reloaded with ``"north_up"`` or ``"wcs"``. An autonerves that predates it writes files without it, so the round
-    trip would silently mirror them. The default (``"native"``) load needs no card and is never refused.
+    trip would silently mirror them. A ``"native"`` load needs no card and is never refused.
     """
     try:
         from autonerves.fitsable import stamp_native_rows  # noqa: F401
@@ -528,13 +554,90 @@ def _require_native_rows_writer(orientation: str):
         raise exc.OrientationException(
             f"orientation='{orientation}' needs an autonerves release that writes the {NATIVE_ROWS_HEADER_KEY} "
             f"card (so files saved after a flipped load are never flipped again on reload), but the installed "
-            f"autonerves does not. Upgrade autonerves, or load with orientation='native' (the default)."
+            f"autonerves does not. Upgrade autonerves, or load with orientation='native'."
         ) from e
 
 
+# The config entry (``general.yaml``) that sets the orientation of a load given no ``orientation`` argument.
+DEFAULT_ORIENTATION_CONFIG_SECTION = "fits"
+DEFAULT_ORIENTATION_CONFIG_KEY = "default_orientation"
+DEFAULT_ORIENTATIONS = (ORIENTATION_WCS, ORIENTATION_NATIVE)
+
+# The escape hatches every refusal of the north-up default names.
+NATIVE_ESCAPE_HATCH_MESSAGE = (
+    "Load it with orientation=\"native\" to keep the rows as stored (the layout of earlier versions), or make that "
+    f"the default for every load by adding the line `{CONFIG_NATIVE_SNIPPET}` to your workspace's "
+    "config/general.yaml. If this is a dataset simulated by an older version: delete its folder to re-simulate "
+    "(newly written files carry the card that loads them as stored)."
+)
+
+
+def default_orientation_from() -> str:
+    """
+    The orientation of a load given no ``orientation`` argument: the config value ``fits: default_orientation`` in
+    ``general.yaml``, read at call time, ``"wcs"`` when absent.
+
+    Raises
+    ------
+    OrientationException
+        If the configured value is not ``"wcs"`` or ``"native"``. ``"north_up"`` is refused as a default: it flips
+        every file without looking at it, so a mistake would mirror data silently.
+    """
+    from autonerves import conf
+
+    try:
+        value = conf.instance["general"][DEFAULT_ORIENTATION_CONFIG_SECTION][
+            DEFAULT_ORIENTATION_CONFIG_KEY
+        ]
+    except KeyError:
+        return ORIENTATION_WCS
+
+    if value is None:
+        return ORIENTATION_WCS
+
+    value = str(value).strip().lower()
+
+    if value not in DEFAULT_ORIENTATIONS:
+        raise exc.OrientationException(
+            f"The config value `{DEFAULT_ORIENTATION_CONFIG_SECTION}: {{{DEFAULT_ORIENTATION_CONFIG_KEY}: {value}}}` "
+            f"(general.yaml) is not allowed; use one of {DEFAULT_ORIENTATIONS}. 'north_up' cannot be the default, "
+            f"because it flips every file without checking it: pass orientation='north_up' on the loads that need "
+            f"it."
+        )
+
+    return value
+
+
+def resolve_orientation(orientation: Optional[str] = None) -> str:
+    """
+    The orientation a load uses: ``orientation`` itself when given, otherwise the configured default
+    (``default_orientation_from``: ``"wcs"`` unless the config sets ``"native"``).
+    """
+    if orientation is None:
+        return default_orientation_from()
+
+    return orientation
+
+
+def _data_header_from(data):
+    """
+    The ``Header`` of the ``data=`` a companion follows (an ``Array2D`` loaded from a .fits file).
+    """
+    header = getattr(data, "header", None)
+
+    if header is None:
+        raise exc.OrientationException(
+            "data= must be the Array2D the companion belongs to (e.g. the loaded data, or dataset.data), so the "
+            "companion can follow its row order; the object passed has no header."
+        )
+
+    return header
+
+
 def rows_flipped_and_sky_frame_from(
-    orientation: str = ORIENTATION_NATIVE,
+    orientation: Optional[str] = None,
     header=None,
+    data=None,
 ) -> Tuple[bool, str]:
     """
     Resolve how the rows of a 2D .fits array map to memory rows, given the requested ``orientation`` and the
@@ -545,11 +648,17 @@ def rows_flipped_and_sky_frame_from(
     Parameters
     ----------
     orientation
-        ``"native"`` (default, today's behaviour), ``"north_up"`` (the file is a standard-order FITS with north
-        up) or ``"wcs"`` (the file's WCS decides).
+        ``None`` (default: the configured default, ``"wcs"`` unless the config sets ``"native"``), ``"wcs"`` (the
+        file decides), ``"native"`` (rows as stored) or ``"north_up"`` (the file is a standard-order FITS with
+        north up).
     header
         The FITS header of the HDU being loaded. It is checked for the PyAutoArray native-row card and, for
-        ``"wcs"``, read for the CD matrix.
+        ``"wcs"``, read for the WCS.
+    data
+        For a companion file (mask, PSF, noise-map): the ``Array2D`` it belongs to. Under ``"wcs"`` a companion
+        with neither the card nor a WCS follows the data's row order and sky frame; a companion with its own WCS
+        is refused when the data carries the card (their row orders cannot be related). Ignored for the other
+        orientations.
 
     Returns
     -------
@@ -559,9 +668,12 @@ def rows_flipped_and_sky_frame_from(
     Raises
     ------
     OrientationException
-        For an unknown ``orientation``, for ``"north_up"``/``"wcs"`` on a file PyAutoArray wrote, and for
-        ``"wcs"`` on a file whose WCS is missing, rotated or east-positive.
+        For an unknown ``orientation``, for ``"north_up"`` on a file PyAutoArray wrote, for ``"wcs"`` on a file
+        with neither the card, a WCS nor ``data=``, and for ``"wcs"`` on a file whose WCS is rotated or
+        east-positive.
     """
+    orientation = resolve_orientation(orientation)
+
     if orientation not in ORIENTATIONS:
         raise exc.OrientationException(
             f"orientation='{orientation}' is not recognised; use one of {ORIENTATIONS}."
@@ -572,32 +684,195 @@ def rows_flipped_and_sky_frame_from(
 
     _require_native_rows_writer(orientation=orientation)
 
-    if rows_are_native_from(header):
-        raise exc.OrientationException(
-            f"orientation='{orientation}' was requested, but this file carries "
-            f"{NATIVE_ROWS_HEADER_KEY} = 'NATIVE': it was written by PyAutoArray with row 0 at the +y edge, "
-            f"so flipping it would mirror it. Load it with orientation='native' (the default)."
-        )
-
     if orientation == ORIENTATION_NORTH_UP:
+        if rows_are_native_from(header):
+            raise exc.OrientationException(
+                f"orientation='{orientation}' was requested, but this file carries "
+                f"{NATIVE_ROWS_HEADER_KEY} = 'NATIVE': it was written by PyAutoArray with row 0 at the +y edge, "
+                f"so flipping it would mirror it. Load it with orientation='wcs' (the default) or 'native', which "
+                f"both load it as stored."
+            )
         return True, SKY_FRAME_NORTH_UP
+
+    # "wcs": a file PyAutoArray wrote is already in memory order, whatever WCS it carries.
+    if rows_are_native_from(header):
+        return False, SKY_FRAME_UNKNOWN
 
     wcs = celestial_wcs_from(header)
 
-    cd = None if wcs is None else _local_sky_steps_from(wcs=wcs)
+    if wcs is None:
+        if data is not None:
+            data_header = _data_header_from(data)
+            return bool(data_header.rows_flipped), data_header.sky_frame
 
-    if cd is None:
         raise exc.OrientationException(
-            "orientation='wcs' was requested, but the file has no WCS (no CTYPEi, CDi_j, PCi_j or CDELTi cards). "
-            "Load it with orientation='north_up' if you know the image is a standard FITS with north up, or with "
-            "orientation='native' to keep the rows as stored."
+            "This file has neither a WCS (no CTYPEi, CDi_j, PCi_j or CDELTi cards) nor the "
+            f"{NATIVE_ROWS_HEADER_KEY} = 'NATIVE' card PyAutoArray writes, so its row order cannot be resolved to "
+            "north-up (+y north, +x west), the default orientation of every load. "
+            + NATIVE_ESCAPE_HATCH_MESSAGE
+            + " A mask, PSF or noise-map with no WCS can instead follow its data: pass data=<the loaded data>. If "
+            "you know the image is a standard FITS with north up, load it with orientation='north_up'."
         )
+
+    if data is not None and rows_are_native_from(
+        getattr(_data_header_from(data), "header_hdu_obj", None)
+    ):
+        raise exc.OrientationException(
+            "This companion file carries its own WCS but not the "
+            f"{NATIVE_ROWS_HEADER_KEY} = 'NATIVE' card, while the data it belongs to was written by PyAutoArray "
+            "(it carries the card and loads as stored), so their row orders cannot be related. "
+            + NATIVE_ESCAPE_HATCH_MESSAGE
+        )
+
+    if data is not None and getattr(_data_header_from(data), "rows_native", True) is False:
+        raise exc.OrientationException(
+            "This companion file carries its own WCS, but the orientation of the data it belongs to was never "
+            "resolved (it was loaded with orientation='native' from a file without the "
+            f"{NATIVE_ROWS_HEADER_KEY} = 'NATIVE' card, so its sky frame is unknown). Resolving the companion from "
+            "its WCS could flip it while the data stays as stored, mirroring one against the other. Load both with "
+            "orientation='native' (rows as stored), or both with the default so each is resolved."
+        )
+
+    cd = _local_sky_steps_from(wcs=wcs)
 
     rows_flipped = rows_flipped_from_cd_matrix(cd=cd)
 
     _check_footprint_orientation(wcs=wcs, header=header, cd=cd)
 
     return rows_flipped, SKY_FRAME_NORTH_UP
+
+
+def resolved_by_own_wcs(orientation: Optional[str], header) -> bool:
+    """
+    Whether a load with ``orientation`` resolves the file from its own WCS: ``"wcs"`` (given or the default), no
+    ``PYROWS = 'NATIVE'`` card, and a WCS present. A companion resolved this way must also be registered with its
+    data (``check_companion_follows_data``).
+    """
+    return (
+        resolve_orientation(orientation) == ORIENTATION_WCS
+        and not rows_are_native_from(header)
+        and celestial_wcs_from(header) is not None
+    )
+
+
+def resized_memory_offset_from(
+    shape_native: Tuple[int, int], new_shape: Tuple[int, int]
+) -> Tuple[int, int]:
+    """
+    The memory (row, column) of the old array at which memory pixel (0, 0) of an array resized about its centre
+    from ``shape_native`` to ``new_shape`` sits (negative when padded): the window of
+    ``array_2d_util.resized_array_2d_from`` with its default origin.
+    """
+    return (
+        shape_native[0] // 2 - new_shape[0] // 2,
+        shape_native[1] // 2 - new_shape[1] // 2,
+    )
+
+
+def disk_pixel_origin_shifted_from(
+    disk_pixel_origin: Tuple[int, int], rows_flipped: bool, memory_offset: Tuple[int, int]
+) -> Tuple[int, int]:
+    """
+    The disk (row, column) of memory pixel (0, 0) of an array cut (or padded) from one whose memory pixel (0, 0)
+    is at ``disk_pixel_origin``, starting at its memory pixel ``memory_offset``. A memory row step is a disk row
+    step down when the rows were flipped on load.
+    """
+    step = -1 if rows_flipped else 1
+    return (
+        int(disk_pixel_origin[0]) + step * int(memory_offset[0]),
+        int(disk_pixel_origin[1]) + int(memory_offset[1]),
+    )
+
+
+def disk_pixel_origin_from(
+    header_hdu_obj,
+    rows_flipped: bool,
+    shape_native: Tuple[int, int],
+    disk_pixel_origin: Optional[Tuple[int, int]] = None,
+    stale: bool = False,
+    name: str = "data",
+) -> Tuple[int, int]:
+    """
+    The (row, column) on disk of memory pixel (0, 0) of an array of shape ``shape_native`` loaded from a file
+    whose header is ``header_hdu_obj``.
+
+    ``disk_pixel_origin`` is returned when recorded (the array was cropped or padded after loading). Otherwise the
+    array must still have the shape of the image its header describes (``NAXIS2``, ``NAXIS1``): memory pixel
+    (0, 0) is then disk pixel (0, 0), or the last disk row when the rows were flipped on load.
+
+    Raises
+    ------
+    OrientationException
+        If the geometry is stale: the array's shape differs from its source image and where it was cut from was
+        not recorded, so its source WCS no longer describes its pixels.
+    """
+    if disk_pixel_origin is not None:
+        return int(disk_pixel_origin[0]), int(disk_pixel_origin[1])
+
+    naxis = None
+    if header_hdu_obj is not None and not stale:
+        ny_disk, nx_disk = header_hdu_obj.get("NAXIS2"), header_hdu_obj.get("NAXIS1")
+        if ny_disk is not None and nx_disk is not None:
+            naxis = (int(ny_disk), int(nx_disk))
+
+    if stale or (naxis is not None and naxis != tuple(shape_native)):
+        raise exc.OrientationException(
+            f"The {name} has shape {tuple(shape_native)}, but it was cut or padded from its source image "
+            f"({'shape ' + str(naxis) if naxis is not None else 'another shape'}) in a way that was not recorded, "
+            f"so its source WCS no longer describes its pixels and a companion cannot be checked against them. "
+            f"Check the companion against the {name} as loaded, or resized with resized_from, which records where "
+            f"it was cut."
+        )
+
+    return (int(shape_native[0]) - 1 if rows_flipped else 0), 0
+
+
+def disk_pixel_origin_of(header, shape_native: Tuple[int, int], name: str = "data") -> Tuple[int, int]:
+    """
+    The (row, column) on disk of memory pixel (0, 0) of an array of shape ``shape_native`` whose ``Header`` is
+    ``header`` (see ``disk_pixel_origin_from``), following any crop or pad recorded since it was loaded.
+    """
+    return disk_pixel_origin_from(
+        header_hdu_obj=getattr(header, "header_hdu_obj", None),
+        rows_flipped=bool(getattr(header, "rows_flipped", False)),
+        shape_native=shape_native,
+        disk_pixel_origin=getattr(header, "disk_pixel_origin", None),
+        stale=bool(getattr(header, "stale_geometry", False)),
+        name=name,
+    )
+
+
+def check_companion_follows_data(
+    data,
+    companion_header,
+    companion_rows_flipped: bool,
+    companion_shape_native: Tuple[int, int],
+    name: str,
+    companion_disk_pixel_origin: Optional[Tuple[int, int]] = None,
+):
+    """
+    For a companion loaded with ``data=`` and resolved from its own WCS: check it is registered with the data,
+    pixel by pixel (``check_companion_registered``), against the data's source header.
+
+    Both arrays are compared as they are now. When the data was resized after loading (``resized_from``) its
+    recorded crop or pad offsets place its pixels on its source grid; ``companion_disk_pixel_origin`` does the same
+    for a companion resized on load (e.g. ``Mask2D.from_fits(resized_mask_shape=...)``).
+    """
+    data_header = _data_header_from(data)
+
+    check_companion_registered(
+        data_header=data_header.header_hdu_obj,
+        data_rows_flipped=bool(data_header.rows_flipped),
+        data_shape_native=data.shape_native,
+        companion_header=companion_header,
+        companion_rows_flipped=companion_rows_flipped,
+        companion_shape_native=companion_shape_native,
+        name=name,
+        data_disk_pixel_origin=disk_pixel_origin_of(
+            header=data_header, shape_native=data.shape_native, name="data"
+        ),
+        companion_disk_pixel_origin=companion_disk_pixel_origin,
+    )
 
 
 def _check_footprint_orientation(wcs, header, cd: np.ndarray):
@@ -646,6 +921,7 @@ def _check_footprint_orientation(wcs, header, cd: np.ndarray):
                 f"row step move (east, north) = {m[:, 0].tolist()} and {m[:, 1].tolist()} degrees, unlike at the "
                 f"reference pixel (e.g. the image spans a celestial pole, or the projection is undefined there). "
                 f"It cannot be loaded north-up by flipping rows. Load it with orientation='native'."
+                + CONFIG_NATIVE_HINT
             )
 
 
@@ -657,6 +933,8 @@ def check_companion_registered(
     companion_rows_flipped: bool,
     companion_shape_native: Tuple[int, int],
     name: str = "noise-map",
+    data_disk_pixel_origin: Optional[Tuple[int, int]] = None,
+    companion_disk_pixel_origin: Optional[Tuple[int, int]] = None,
 ):
     """
     Check that a companion image (e.g. a noise-map) resolved from its own WCS puts every pixel on the same sky
@@ -675,6 +953,10 @@ def check_companion_registered(
     The guarantee holds at the sampled pixels only. Whole-pixel offsets, frame differences and smooth distortion
     differences show up at the samples, but a distortion difference smaller than about a thousandth of a pixel at
     every sample can still exceed that tolerance between them.
+
+    Each array is placed on its own file's pixel grid from its disk origin (``*_disk_pixel_origin``: the disk
+    (row, column) of its memory pixel (0, 0), recorded when it was cropped or padded after loading). Without one,
+    the array must have the shape its header describes, or the check refuses it as stale.
 
     Raises
     ------
@@ -695,26 +977,50 @@ def check_companion_registered(
     memory_rows = sample_rows.ravel()
     memory_cols = sample_cols.ravel()
 
-    def disk_rows(rows_flipped):
-        return (ny - 1 - memory_rows) if rows_flipped else memory_rows
+    data_origin = disk_pixel_origin_from(
+        header_hdu_obj=data_header,
+        rows_flipped=data_rows_flipped,
+        shape_native=data_shape_native,
+        disk_pixel_origin=data_disk_pixel_origin,
+        name="data",
+    )
+    companion_origin = disk_pixel_origin_from(
+        header_hdu_obj=companion_header,
+        rows_flipped=companion_rows_flipped,
+        shape_native=companion_shape_native,
+        disk_pixel_origin=companion_disk_pixel_origin,
+        name=name,
+    )
+
+    def disk_pixels(origin, rows_flipped):
+        step = -1.0 if rows_flipped else 1.0
+        return origin[1] + memory_cols, origin[0] + step * memory_rows
 
     data_wcs = celestial_wcs_from(data_header)
     companion_wcs = celestial_wcs_from(companion_header)
 
+    if data_wcs is None:
+        raise exc.OrientationException(
+            f"The {name} carries its own WCS but the data no longer carries the WCS of its source file (it was "
+            f"rebuilt, e.g. by the small-datasets cap), so the two cannot be checked to be registered. Load the "
+            f"{name} against the data as loaded, or load both with orientation='native' or 'north_up'."
+        )
+
+    companion_x, companion_y = disk_pixels(companion_origin, companion_rows_flipped)
+    data_x, data_y = disk_pixels(data_origin, data_rows_flipped)
+
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            sky = companion_wcs.pixel_to_world(
-                memory_cols, disk_rows(companion_rows_flipped)
-            )
+            sky = companion_wcs.pixel_to_world(companion_x, companion_y)
             x, y = data_wcs.world_to_pixel(sky)
     except Exception as e:
         raise exc.OrientationException(
             f"The {name}'s pixels could not be placed on the data's pixel grid through their WCSs ({e})."
         ) from e
 
-    dx = np.asarray(x, dtype=float) - memory_cols
-    dy = np.asarray(y, dtype=float) - disk_rows(data_rows_flipped)
+    dx = np.asarray(x, dtype=float) - data_x
+    dy = np.asarray(y, dtype=float) - data_y
 
     if not (np.all(np.isfinite(dx)) and np.all(np.isfinite(dy))):
         raise exc.OrientationException(

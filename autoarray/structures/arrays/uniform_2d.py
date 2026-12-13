@@ -544,6 +544,7 @@ class AbstractArray2D(Structure):
         new_shape
             The new 2D shape of the array.
         """
+        from autoarray.structures.arrays import orientation as orientation_util
 
         resized_array_2d = array_2d_util.resized_array_2d_from(
             array_2d=self.native.array, resized_shape=new_shape
@@ -560,9 +561,25 @@ class AbstractArray2D(Structure):
         return Array2D(
             values=array,
             mask=resized_mask,
-            header=self.header,
+            header=self._header_cropped_from(
+                memory_offset=orientation_util.resized_memory_offset_from(
+                    shape_native=self.shape_native, new_shape=new_shape
+                )
+            ),
             store_native=self.store_native,
         )
+
+    def _header_cropped_from(self, memory_offset: Tuple[int, int]):
+        """
+        This array's header for an array cut (or padded) from it whose memory pixel (0, 0) is this array's memory
+        pixel ``memory_offset``, recording where the new array sits on its source file's pixel grid
+        (``Header.cropped_from``). Anything other than a ``Header`` is passed through.
+        """
+        if isinstance(self.header, Header):
+            return self.header.cropped_from(
+                shape_native=self.shape_native, memory_offset=memory_offset
+            )
+        return self.header
 
     def padded_before_convolution_from(
         self, kernel_shape: Tuple[int, int], mask_pad_value: int = 0.0
@@ -619,7 +636,7 @@ class AbstractArray2D(Structure):
         return Array2D(
             values=array,
             mask=resized_mask,
-            header=self.header,
+            header=self._header_cropped_from(memory_offset=(psf_cut_y, psf_cut_x)),
             store_native=self.store_native,
         )
 
@@ -879,7 +896,9 @@ class Array2D(AbstractArray2D):
         pixel_scales: Optional[ty.PixelScales],
         hdu: int = 0,
         origin: Tuple[float, float] = (0.0, 0.0),
-        orientation: str = "native",
+        orientation: Optional[str] = None,
+        data: Optional["Array2D"] = None,
+        _check_registered: bool = True,
     ) -> "Array2D":
         """
         Returns an ``Array2D`` by loading the array values from a .fits file.
@@ -887,15 +906,17 @@ class Array2D(AbstractArray2D):
         In memory row 0 of an ``Array2D`` is its +y (top) edge. The ``orientation`` input decides how the rows of
         the file map to those memory rows (see ``autoarray.structures.arrays.orientation``):
 
-        - ``"native"`` (default): rows are loaded as stored, exactly as before this option existed.
+        - ``None`` (default): the configured default, ``"wcs"`` unless the workspace's ``config/general.yaml``
+          sets ``fits: {default_orientation: native}``.
+        - ``"wcs"``: a file written by PyAutoArray (header card ``PYROWS = 'NATIVE'``) loads as stored; otherwise
+          the file's WCS decides, so a standard north-up FITS loads with +y north and +x west. Rotated or
+          east-positive WCSs raise an ``OrientationException``, and so does a file with neither the card nor a
+          WCS, unless ``data=`` is given (it then follows its data).
+        - ``"native"``: rows are loaded as stored, exactly as every load did before the default became north-up.
         - ``"north_up"``: the file is a standard FITS image with north up (row 0 on disk is south), so the rows are
-          flipped and +y is north, +x west.
-        - ``"wcs"``: the file's CD matrix decides; rotated, east-positive or WCS-less files raise an
-          ``OrientationException``.
+          flipped and +y is north, +x west. It raises on a file carrying ``PYROWS = 'NATIVE'``.
 
-        A file written by PyAutoArray (header card ``PYROWS = 'NATIVE'``) is always loaded unflipped, and asking
-        for ``"north_up"`` or ``"wcs"`` on it raises. The resolved ``rows_flipped`` and ``sky_frame`` are stored
-        on the array's ``header``.
+        The resolved ``rows_flipped`` and ``sky_frame`` are stored on the array's ``header``.
 
         For a full description of ``Array2D`` objects, including a description of the ``slim`` and ``native`` attribute
         used by the API, see
@@ -914,7 +935,16 @@ class Array2D(AbstractArray2D):
         origin
             The (y,x) scaled units origin of the coordinate system.
         orientation
-            How the rows on disk map to memory rows: ``"native"`` (default), ``"north_up"`` or ``"wcs"``.
+            How the rows on disk map to memory rows: ``None`` (default, the configured default: ``"wcs"``),
+            ``"wcs"``, ``"native"`` or ``"north_up"``.
+        data
+            For a companion image (e.g. a PSF or noise-map) loaded on its own: the ``Array2D`` it belongs to. Under
+            ``"wcs"`` a companion with neither the ``PYROWS`` card nor a WCS follows the data's row order and sky
+            frame; one with its own WCS is resolved from it and must sit on the data's pixel grid. Ignored by
+            ``"native"`` and ``"north_up"``.
+        _check_registered
+            Internal: ``False`` skips the pixel-grid check of a ``data=`` companion with its own WCS (a PSF stamp
+            is not on the data's grid).
 
         Examples
         --------
@@ -923,18 +953,19 @@ class Array2D(AbstractArray2D):
 
             import autoarray as aa
 
-            array_2d = aa.Array2D.from_fits(
-                file_path="path/to/file.fits",
-                hdu=0,
-                pixel_scales=1.0,
-            )
-
-            # A standard north-up FITS image, loaded so that +y is north and +x is west.
+            # A standard north-up FITS image loads with +y north and +x west by default.
             array_2d = aa.Array2D.from_fits(
                 file_path="path/to/file.fits",
                 hdu=0,
                 pixel_scales=0.1,
-                orientation="wcs",
+            )
+
+            # A file with no WCS, loaded with its rows as stored (the layout of earlier versions).
+            array_2d = aa.Array2D.from_fits(
+                file_path="path/to/file.fits",
+                hdu=0,
+                pixel_scales=1.0,
+                orientation="native",
             )
         """
         from autoarray.structures.arrays import orientation as orientation_util
@@ -944,9 +975,36 @@ class Array2D(AbstractArray2D):
         header_sci_obj = header_obj_from(file_path=file_path, hdu=0)
         header_hdu_obj = header_obj_from(file_path=file_path, hdu=hdu)
 
+        orientation = orientation_util.resolve_orientation(orientation)
+
         rows_flipped, sky_frame = orientation_util.rows_flipped_and_sky_frame_from(
-            orientation=orientation, header=header_hdu_obj
+            orientation=orientation, header=header_hdu_obj, data=data
         )
+
+        if (
+            data is not None
+            and _check_registered
+            and orientation_util.resolved_by_own_wcs(orientation, header_hdu_obj)
+        ):
+            orientation_util.check_companion_follows_data(
+                data=data,
+                companion_header=header_hdu_obj,
+                companion_rows_flipped=rows_flipped,
+                companion_shape_native=array_2d.shape,
+                name="companion",
+            )
+
+        # A companion with neither the card nor a WCS that followed its data has rows resolved with the data's, so
+        # it is native exactly when the data is (e.g. data written by PyAutoArray, loaded as stored).
+        rows_native = None
+
+        if (
+            data is not None
+            and orientation == orientation_util.ORIENTATION_WCS
+            and not orientation_util.rows_are_native_from(header_hdu_obj)
+            and orientation_util.celestial_wcs_from(header_hdu_obj) is None
+        ):
+            rows_native = bool(getattr(data.header, "rows_native", False))
 
         if rows_flipped:
             array_2d = orientation_util.array_2d_rows_flipped_from(array=array_2d)
@@ -960,6 +1018,7 @@ class Array2D(AbstractArray2D):
                 header_hdu_obj=header_hdu_obj,
                 rows_flipped=rows_flipped,
                 sky_frame=sky_frame,
+                rows_native=rows_native,
             ),
         )
 

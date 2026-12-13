@@ -316,6 +316,7 @@ class Interferometer(AbstractDataset):
         primary_beam_path=None,
         primary_beam_hdu=0,
         setup: Optional[Union[Setup, str]] = None,
+        orientation: Optional[str] = None,
     ):
         """
         Load an interferometer dataset from multiple .fits files.
@@ -364,6 +365,11 @@ class Interferometer(AbstractDataset):
             primary beam.
         primary_beam_hdu
             The HDU index in the primary beam .fits file from which it is loaded.
+        orientation
+            How the rows of the primary beam image map to memory rows, as for `Array2D.from_fits` (see
+            `autoarray.structures.arrays.orientation`): `None` (default, the configured default: `"wcs"`, so a
+            beam written by PyAutoArray loads as stored and one with a WCS loads north-up), `"wcs"`, `"native"` or
+            `"north_up"`. The visibilities, noise-map and uv_wavelengths are tables, never reoriented.
         setup
             The compute setup recorded on the dataset (see `Interferometer`); it decides the transformer and
             supersedes the >10,000-visibility DFT check. Call `apply_setup()` to attach its sparse operator.
@@ -387,9 +393,25 @@ class Interferometer(AbstractDataset):
         primary_beam = None
 
         if primary_beam_path is not None:
-            primary_beam = ndarray_via_fits_from(
-                file_path=primary_beam_path, hdu=primary_beam_hdu
+            from astropy.io import fits
+
+            from autonerves.fitsable import ndarray_via_hdu_from
+            from autoarray.structures.arrays import orientation as orientation_util
+
+            # The file is opened once, for both the pixels and the header (it may be a one-shot stream).
+            with fits.open(primary_beam_path) as hdu_list:
+                primary_beam = ndarray_via_hdu_from(hdu_list[primary_beam_hdu])
+                primary_beam_header = hdu_list[primary_beam_hdu].header.copy()
+
+            rows_flipped, _ = orientation_util.rows_flipped_and_sky_frame_from(
+                orientation=orientation,
+                header=primary_beam_header,
             )
+
+            if rows_flipped:
+                primary_beam = orientation_util.array_2d_rows_flipped_from(
+                    array=primary_beam
+                )
 
         return Interferometer(
             real_space_mask=real_space_mask,

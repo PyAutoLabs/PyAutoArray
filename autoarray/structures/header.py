@@ -13,6 +13,9 @@ class Header:
     # with the documented values: rows as stored, sky frame unknown.
     rows_flipped = False
     sky_frame = "unknown"
+    disk_pixel_origin = None
+    stale_geometry = False
+    _rows_native = None
 
     def __init__(
         self,
@@ -22,6 +25,8 @@ class Header:
         readout_offsets: Optional[Tuple] = None,
         rows_flipped: bool = False,
         sky_frame: str = "unknown",
+        disk_pixel_origin: Optional[Tuple[int, int]] = None,
+        rows_native: Optional[bool] = None,
     ):
         """
         The .fits header information of an array loaded from a .fits file, plus how its rows were mapped on load.
@@ -42,6 +47,14 @@ class Header:
         sky_frame
             The sky frame of the loaded array: `"north_up"` (+y north, +x west) when it was resolved on load,
             otherwise `"unknown"`.
+        disk_pixel_origin
+            The (row, column) on disk, in the source file's pixel grid, of memory pixel (0, 0) of the array, once it
+            has been cropped or padded after loading (`resized_from`). `None` means the array has the shape it was
+            loaded with, so memory pixel (0, 0) is disk pixel (0, 0), or the last disk row when `rows_flipped`. A
+            step down the memory rows is a step up the disk rows when `rows_flipped`, and down them otherwise.
+        rows_native
+            Overrides the `rows_native` this header would compute (see the property), e.g. for a WCS-less companion
+            that followed data written by PyAutoArray. `None` computes it.
         """
         self.header_sci_obj = header_sci_obj
         self.header_hdu_obj = header_hdu_obj
@@ -49,6 +62,10 @@ class Header:
         self.readout_offsets = readout_offsets
         self.rows_flipped = rows_flipped
         self.sky_frame = sky_frame
+        self.disk_pixel_origin = (
+            None if disk_pixel_origin is None else tuple(int(v) for v in disk_pixel_origin)
+        )
+        self._rows_native = None if rows_native is None else bool(rows_native)
 
     @property
     def rows_native(self) -> bool:
@@ -66,7 +83,12 @@ class Header:
         - ``True`` if the source header carries ``PYROWS = 'NATIVE'``: PyAutoArray wrote the file.
         - ``False`` otherwise: a ``"native"`` load of a file with no card (another tool's file, or a legacy one),
           whose row order the library never resolved.
+
+        A value given on construction (``rows_native=``) overrides all of the above.
         """
+        if self._rows_native is not None:
+            return self._rows_native
+
         if self.sky_frame != "unknown":
             return True
 
@@ -104,7 +126,43 @@ class Header:
             header_hdu_obj=header_hdu_obj,
             rows_flipped=self.rows_flipped,
             sky_frame=self.sky_frame,
+            rows_native=self._rows_native,
         )
+
+    def cropped_from(
+        self, shape_native: Tuple[int, int], memory_offset: Tuple[int, int]
+    ) -> "Header":
+        """
+        A copy of this header for an array cut (or padded) from this header's array of shape ``shape_native``, whose
+        memory pixel (0, 0) is memory pixel ``memory_offset`` (row, column; negative when padded) of the old array
+        (``Array2D.resized_from``, ``Array2D.trimmed_after_convolution_from``).
+
+        The source file's cards are kept, and ``disk_pixel_origin`` records where the new array's memory pixel
+        (0, 0) sits on disk, so a companion's WCS can still be checked against the right pixels
+        (``orientation.check_companion_registered``). When the old origin cannot be established (the array's
+        shape no longer matches its source file and no origin was recorded) the copy is marked stale, and a later
+        registration check refuses it.
+        """
+        import copy
+
+        from autoarray import exc
+        from autoarray.structures.arrays import orientation as orientation_util
+
+        header = copy.copy(self)
+
+        try:
+            origin = orientation_util.disk_pixel_origin_of(header=self, shape_native=shape_native)
+        except exc.OrientationException:
+            header.disk_pixel_origin = None
+            header.stale_geometry = True
+            return header
+
+        header.disk_pixel_origin = orientation_util.disk_pixel_origin_shifted_from(
+            disk_pixel_origin=origin,
+            rows_flipped=bool(self.rows_flipped),
+            memory_offset=memory_offset,
+        )
+        return header
 
     @staticmethod
     def from_row_card(

@@ -99,7 +99,9 @@ def _warn_sparse_operator_discarded(sparse_operator, method_name: str) -> None:
 def _check_companion_sky_frames(data, noise_map, kernel) -> None:
     """
     Raise an `OrientationException` when the data, noise-map and PSF kernel record different known sky frames
-    (`orientation.sky_frame_from`). An unknown frame (e.g. a library-built noise-map or PSF) mixes with any frame.
+    (`orientation.sky_frame_from`). An unknown frame (e.g. a library-built noise-map or PSF) mixes with any frame,
+    except that data whose rows were never resolved (a `"native"` load of a file without the `PYROWS` card) cannot
+    be paired with a noise-map or PSF whose rows were flipped to a known frame.
     """
     from autoarray.structures.arrays import orientation as orientation_util
 
@@ -116,6 +118,29 @@ def _check_companion_sky_frames(data, noise_map, kernel) -> None:
             f"The imaging dataset mixes sky frames: {frames}. Load the data, noise-map and PSF with the same "
             f"orientation."
         )
+
+    # Data whose orientation was never resolved (loaded "native" from a file without the PYROWS card) is as stored;
+    # a noise-map or PSF whose rows were flipped to a known frame would be mirrored against it.
+    data_header = getattr(data, "header", None)
+
+    if data is not None and getattr(data_header, "rows_native", True) is False:
+        flipped = [
+            name
+            for name, array in (("noise-map", noise_map), ("PSF", kernel))
+            if array is not None
+            and frames.get(name, orientation_util.SKY_FRAME_UNKNOWN)
+            != orientation_util.SKY_FRAME_UNKNOWN
+            and getattr(getattr(array, "header", None), "rows_flipped", False)
+        ]
+
+        if flipped:
+            raise exc.OrientationException(
+                f"The imaging dataset pairs data whose orientation was never resolved (loaded with "
+                f"orientation='native' from a file without the PYROWS = 'NATIVE' card) with a {' and '.join(flipped)} "
+                f"whose rows were flipped to frame {orientation_util.SKY_FRAME_NORTH_UP!r}, so one is mirrored "
+                f"against the other. Load them all with orientation='native', or all with the default so each is "
+                f"resolved."
+            )
 
 
 def _mask_in_data_frame_from(mask: Mask2D, data_frame: str) -> Mask2D:
@@ -390,7 +415,7 @@ class Imaging(AbstractDataset):
         convolve_over_sample_size_lp: int = 1,
         convolve_over_sample_size_pixelization: int = 1,
         psf_pixel_scales: Optional[ty.PixelScales] = None,
-        orientation: str = "native",
+        orientation: Optional[str] = None,
     ) -> "Imaging":
         """
         Load an imaging dataset from multiple .fits file.
@@ -413,15 +438,18 @@ class Imaging(AbstractDataset):
         `autoarray.structures.arrays.orientation.check_companion_registered` before applying it.
 
         The `orientation` input decides how the rows of the .fits files map to memory rows (see
-        `autoarray.structures.arrays.orientation`). `"native"` (default) loads them as stored, as always.
-        `"north_up"` declares every file is a standard FITS with north up, and flips the data, noise-map and PSF
-        rows so +y is north and +x west. `"wcs"` lets the WCS of each file decide: the data's, and the noise-map's and
-        PSF's own where they carry one; a noise-map or PSF with no WCS follows the data's row order. A noise-map
-        with its own WCS must put every pixel on the same sky position as the data, or an `OrientationException`
-        is raised. Files written
-        by PyAutoArray are never flipped: asking to flip one raises an `OrientationException`. When the rows are
-        flipped, `over_sample_size_lp` and `over_sample_size_pixelization` must be integers (set array-valued
-        over-sampling after loading, with `apply_over_sampling`).
+        `autoarray.structures.arrays.orientation`). By default (`None`) it is the configured default, `"wcs"`
+        unless the workspace's `config/general.yaml` sets `fits: {default_orientation: native}`. `"wcs"` lets each
+        file decide: a file written by PyAutoArray (card `PYROWS = 'NATIVE'`, e.g. a simulated dataset) loads as
+        stored; otherwise the data's WCS decides, so a standard north-up FITS loads with +y north and +x west, and
+        the noise-map and PSF are resolved from their own WCS where they carry one and follow the data's row order
+        where they carry neither card nor WCS. A noise-map with its own WCS must put every pixel on the same sky
+        position as the data, or an `OrientationException` is raised. Data with neither the card nor a WCS (e.g.
+        a dataset simulated by an older version) is refused. `"native"` loads every file as stored, the layout of
+        earlier versions. `"north_up"` declares every file is a standard FITS with north up, and flips the data,
+        noise-map and PSF rows; asking to flip a file written by PyAutoArray raises. When the rows are flipped,
+        `over_sample_size_lp` and `over_sample_size_pixelization` must be integers (set array-valued over-sampling
+        after loading, with `apply_over_sampling`).
 
         Parameters
         ----------
@@ -465,15 +493,17 @@ class Imaging(AbstractDataset):
             Optional explicit pixel scales of the PSF .fits file. Defaults to the image pixel scales divided by
             the convolve over sample size (i.e. the fine resolution when oversampled convolution is used).
         orientation
-            How the rows on disk map to memory rows: `"native"` (default), `"north_up"` or `"wcs"`.
+            How the rows on disk map to memory rows: `None` (default, the configured default: `"wcs"`), `"wcs"`,
+            `"native"` or `"north_up"`.
         """
 
-        from autonerves.fitsable import header_obj_from
         from autoarray.util.dataset_util import (
             cap_array_2d_for_small_datasets,
             cap_noise_covariance_matrix_for_small_datasets,
         )
         from autoarray.structures.arrays import orientation as orientation_util
+
+        orientation = orientation_util.resolve_orientation(orientation)
 
         data = Array2D.from_fits(
             file_path=data_path,
@@ -486,6 +516,9 @@ class Imaging(AbstractDataset):
         sky_frame = data.header.sky_frame
         data_header_hdu_obj = data.header.header_hdu_obj
         data_shape_native = data.shape_native
+
+        # The data as loaded (before any small-datasets crop), which the noise-map and PSF follow.
+        data_loaded = data
 
         if rows_flipped:
             for name, over_sample_size in (
@@ -500,27 +533,6 @@ class Imaging(AbstractDataset):
                         f"array on the loaded dataset with `dataset.apply_over_sampling(...)`, building it from "
                         f"the loaded dataset's own grid so it is in memory order."
                     )
-
-        def companion_orientation_from(file_path, hdu):
-            """
-            The orientation a noise-map or PSF file is loaded with. With "wcs", a companion that carries its own
-            celestial WCS is resolved from it (so it lands in the same sky frame even if stored in the other row
-            order); one with no WCS follows the data's row order. A companion with a WCS orientation_util cannot
-            use (rotated, non-equatorial...) raises rather than silently inheriting the data's decision.
-            """
-            if orientation != orientation_util.ORIENTATION_WCS:
-                return orientation
-
-            header = header_obj_from(file_path=file_path, hdu=hdu)
-
-            if orientation_util.celestial_matrix_from(header) is not None:
-                return orientation_util.ORIENTATION_WCS
-
-            return (
-                orientation_util.ORIENTATION_NORTH_UP
-                if rows_flipped
-                else orientation_util.ORIENTATION_NATIVE
-            )
 
         if rows_flipped and noise_covariance_matrix is not None:
             noise_covariance_matrix = (
@@ -538,18 +550,26 @@ class Imaging(AbstractDataset):
 
         data, pixel_scales = cap_array_2d_for_small_datasets(data, pixel_scales)
 
-        noise_map_orientation = companion_orientation_from(noise_map_path, noise_map_hdu)
+        # Under "wcs" the noise-map and PSF follow the data (`data=`): a file PyAutoArray wrote loads as stored, one
+        # with its own celestial WCS is resolved from it (so it lands in the same sky frame even if stored in the
+        # other row order), and one with neither follows the data's row order. A companion with a WCS the resolver
+        # cannot use (rotated, non-equatorial...) raises rather than silently inheriting the data's decision.
+        companion_data = data_loaded if orientation == orientation_util.ORIENTATION_WCS else None
 
         noise_map = Array2D.from_fits(
             file_path=noise_map_path,
             hdu=noise_map_hdu,
             pixel_scales=pixel_scales,
-            orientation=noise_map_orientation,
+            orientation=orientation,
+            data=companion_data,
+            _check_registered=False,
         )
 
         # A noise-map resolved from its own WCS must also sit on the data's pixel grid (the PSF is a stamp, so only
         # its orientation matters).
-        if noise_map_orientation == orientation_util.ORIENTATION_WCS:
+        if companion_data is not None and orientation_util.resolved_by_own_wcs(
+            orientation, noise_map.header.header_hdu_obj
+        ):
             orientation_util.check_companion_registered(
                 data_header=data_header_hdu_obj,
                 data_rows_flipped=rows_flipped,
@@ -581,7 +601,9 @@ class Imaging(AbstractDataset):
                 file_path=psf_path,
                 hdu=psf_hdu,
                 pixel_scales=psf_pixel_scales,
-                orientation=companion_orientation_from(psf_path, psf_hdu),
+                orientation=orientation,
+                data=companion_data,
+                _check_registered=False,
             )
             kernel.header.sky_frame = sky_frame
             psf = Convolver(

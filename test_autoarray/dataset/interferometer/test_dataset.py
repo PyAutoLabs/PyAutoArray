@@ -1523,6 +1523,7 @@ def test__primary_beam__propagates_through_every_reconstruction_site(
         uv_wavelengths_path=paths["uv_wavelengths"],
         real_space_mask=mask_2d_7x7,
         primary_beam_path=paths["primary_beam"],
+        orientation="native",
     )
 
     assert np.array_equal(dataset_fits.primary_beam_slim, primary_beam.array)
