@@ -52,6 +52,7 @@ class Mask2D(Mask):
         origin: Tuple[float, float] = (0.0, 0.0),
         invert: bool = False,
         xp=np,
+        rows_native: bool = True,
         *args,
         **kwargs,
     ):
@@ -207,6 +208,11 @@ class Mask2D(Mask):
         xp
             The array module to use (default `numpy`; pass `jax.numpy` for JAX support). Controls
             whether internal index arrays are computed on CPU or GPU.
+        rows_native
+            Whether the mask is in PyAutoArray's native row order (see the ``rows_native`` property). ``True`` (the
+            default) for every mask the library builds; ``False`` for a ``"native"`` load of another tool's file
+            with no ``PYROWS`` card. It is a constructor argument so dictionary serialisation keeps it, and a
+            dictionary written before it existed loads as native.
         """
 
         if type(mask) is list:
@@ -237,6 +243,27 @@ class Mask2D(Mask):
         slim_to_native = self.derive_indexes.native_for_slim.astype("int32")
         self.slim_to_native_tuple = (slim_to_native[:, 0], slim_to_native[:, 1])
 
+        self._rows_native = bool(rows_native)
+
+    @classmethod
+    def instance_flatten(cls, instance):
+        """
+        Flatten a mask into a pytree, keeping its row provenance (``rows_native``) as static auxiliary data rather
+        than a leaf, so it survives ``jax.tree_util`` round trips and ``jax.jit`` without becoming a tracer.
+        """
+        values, keys = super().instance_flatten(instance)
+        return values, (keys, instance.rows_native)
+
+    @classmethod
+    def instance_unflatten(cls, aux_data, children):
+        """
+        Unflatten a pytree made by ``instance_flatten``, restoring the mask's row provenance.
+        """
+        keys, rows_native = aux_data
+        instance = super().instance_unflatten(keys, children)
+        instance._rows_native = bool(rows_native)
+        return instance
+
     @property
     def native_for_slim(self):
         """
@@ -248,7 +275,29 @@ class Mask2D(Mask):
         """
         return self.derive_indexes.native_for_slim
 
-    __no_flatten__ = ("derive_indexes",)
+    __no_flatten__ = ("derive_indexes", "_rows_native")
+
+    # Row provenance (see ``rows_native``). Set per instance by the constructor (``rows_native=``) and
+    # ``Mask2D.from_fits``; the class-level default keeps a mask pickled before this existed native. It is kept out of
+    # the pytree leaves and carried as static auxiliary data instead (``instance_flatten``).
+    _rows_native = True
+
+    @property
+    def rows_native(self) -> bool:
+        """
+        Whether this mask is in PyAutoArray's native row order (row 0 is the +y edge), so a FITS writer may stamp it
+        ``PYROWS = 'NATIVE'``.
+
+        ``True`` for every mask the library builds. ``Mask2D.from_fits`` records it from the file: ``True`` when the
+        orientation was resolved on load (``"north_up"`` / ``"wcs"``) or the file carries the card, ``False`` for a
+        ``"native"`` load of another tool's file with no card.
+        """
+        return bool(self._rows_native)
+
+    @rows_native.setter
+    def rows_native(self, value: bool):
+        # For loaders that rebuild a mask from a file they read themselves (e.g. the PyAutoGalaxy aggregator).
+        self._rows_native = bool(value)
 
     def __array_finalize__(self, obj):
         super().__array_finalize__(obj=obj)
@@ -688,21 +737,22 @@ class Mask2D(Mask):
         Mask2D
             The mask loaded from the ``.fits`` file.
         """
-        from autonerves.fitsable import header_obj_from
+        from astropy.io import fits
+
+        from autonerves.fitsable import ndarray_via_hdu_from
         from autoarray.structures.arrays import orientation as orientation_util
 
         pixel_scales = geometry_util.convert_pixel_scales_2d(pixel_scales=pixel_scales)
 
-        mask = ndarray_via_fits_from(file_path=file_path, hdu=hdu)
+        # The file is opened once, for both the pixels and the header (it may be a one-shot stream).
+        with fits.open(file_path) as hdu_list:
+            mask = ndarray_via_hdu_from(hdu_list[hdu])
+            header = hdu_list[hdu].header.copy()
 
-        # The default load never opens the file a second time for its header (it may be a one-shot stream).
-        if orientation == orientation_util.ORIENTATION_NATIVE:
-            rows_flipped = False
-        else:
-            rows_flipped, _ = orientation_util.rows_flipped_and_sky_frame_from(
-                orientation=orientation,
-                header=header_obj_from(file_path=file_path, hdu=hdu),
-            )
+        rows_flipped, sky_frame = orientation_util.rows_flipped_and_sky_frame_from(
+            orientation=orientation,
+            header=header,
+        )
 
         if rows_flipped:
             mask = orientation_util.array_2d_rows_flipped_from(array=mask)
@@ -718,6 +768,14 @@ class Mask2D(Mask):
 
         if resized_mask_shape is not None:
             mask = mask.resized_from(new_shape=resized_mask_shape)
+
+        # Row provenance, read by the FITS writers (``orientation.rows_native_from``): native when the orientation
+        # was resolved on load or the file carries ``PYROWS = 'NATIVE'``; not native for a ``"native"`` load of a
+        # file without the card, whose rows were never resolved.
+        mask.rows_native = bool(
+            sky_frame != orientation_util.SKY_FRAME_UNKNOWN
+            or orientation_util.rows_are_native_from(header)
+        )
 
         return mask
 

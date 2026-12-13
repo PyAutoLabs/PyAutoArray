@@ -51,6 +51,94 @@ class Header:
         self.sky_frame = sky_frame
 
     @property
+    def rows_native(self) -> bool:
+        """
+        Whether the array this header belongs to is in PyAutoArray's native row order (row 0 is the +y edge), so a
+        writer may stamp its FITS with ``PYROWS = 'NATIVE'`` (see ``autonerves.fitsable``).
+
+        It is computed from state the header already carries, so it adds nothing to a pickle and a ``Header``
+        pickled before it existed answers it too:
+
+        - ``True`` if the orientation was resolved on load (``sky_frame != "unknown"``), whether or not the rows
+          were flipped (a WCS can be north-up as stored).
+        - ``True`` if there is no source header (``header_hdu_obj is None``): the array was built by the library
+          (e.g. simulated), so its rows are native by construction.
+        - ``True`` if the source header carries ``PYROWS = 'NATIVE'``: PyAutoArray wrote the file.
+        - ``False`` otherwise: a ``"native"`` load of a file with no card (another tool's file, or a legacy one),
+          whose row order the library never resolved.
+        """
+        if self.sky_frame != "unknown":
+            return True
+
+        if self.header_hdu_obj is None:
+            return True
+
+        from autoarray.structures.arrays.orientation import rows_are_native_from
+
+        return bool(rows_are_native_from(self.header_hdu_obj))
+
+    def row_provenance_only(self) -> "Header":
+        """
+        A copy of this header that keeps only what decides ``rows_native`` (the row-order card, ``rows_flipped``
+        and ``sky_frame``), and none of the source file's other cards.
+
+        For arrays rebuilt from this one (masking, noise scaling, the small-datasets centre crop): the row
+        provenance carries over, but not the source file's cards. A cropped or rescaled array's source WCS no longer
+        describes its pixels, and the plain ``dict`` used for the card (not an astropy header) keeps the rebuilt
+        array serialisable with ``to_dict`` / ``from_dict``.
+        """
+        from autoarray.structures.arrays.orientation import (
+            NATIVE_ROWS_HEADER_KEY,
+            NATIVE_ROWS_HEADER_VALUE,
+            rows_are_native_from,
+        )
+
+        header_hdu_obj = None
+
+        if self.header_hdu_obj is not None:
+            header_hdu_obj = {}
+            if rows_are_native_from(self.header_hdu_obj):
+                header_hdu_obj[NATIVE_ROWS_HEADER_KEY] = NATIVE_ROWS_HEADER_VALUE
+
+        return Header(
+            header_hdu_obj=header_hdu_obj,
+            rows_flipped=self.rows_flipped,
+            sky_frame=self.sky_frame,
+        )
+
+    @staticmethod
+    def from_row_card(hdu_header, header_sci_obj: Dict = None) -> "Header":
+        """
+        A header recording only the row provenance of an array read from a FITS HDU whose header is ``hdu_header``:
+        native if it carries ``PYROWS = 'NATIVE'``, not native otherwise (see ``rows_native``).
+
+        For loaders that read an HDU themselves rather than through ``Array2D.from_fits`` (e.g. the PyAutoGalaxy
+        aggregator rebuilding a dataset from its ``dataset.fits``). The card is kept in a plain ``dict``, so the
+        array stays serialisable with ``to_dict`` / ``from_dict``.
+        """
+        from autoarray.structures.arrays.orientation import (
+            NATIVE_ROWS_HEADER_KEY,
+            NATIVE_ROWS_HEADER_VALUE,
+            rows_are_native_from,
+        )
+
+        header_hdu_obj = {}
+        if rows_are_native_from(hdu_header):
+            header_hdu_obj[NATIVE_ROWS_HEADER_KEY] = NATIVE_ROWS_HEADER_VALUE
+
+        return Header(header_sci_obj=header_sci_obj, header_hdu_obj=header_hdu_obj)
+
+    @staticmethod
+    def row_provenance_only_from(header) -> Optional["Header"]:
+        """
+        ``header.row_provenance_only()`` for a ``Header``, ``None`` for anything else (no header: the array is
+        library-built and native).
+        """
+        if isinstance(header, Header):
+            return header.row_provenance_only()
+        return None
+
+    @property
     def date_of_observation(self) -> str:
         return self.header_sci_obj["DATE-OBS"]
 

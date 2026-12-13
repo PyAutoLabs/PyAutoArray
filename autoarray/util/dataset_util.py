@@ -87,6 +87,13 @@ def cap_array_2d_for_small_datasets(array_2d, pixel_scales):
 
     from autoarray.structures.arrays.uniform_2d import Array2D
 
+    # The rebuilt array is on a new pixel grid (new pixel scale, and possibly cropped), so the source WCS no
+    # longer describes it. Only the row provenance carries over (``Header.row_provenance_only``), so a writer can
+    # still tell an unresolved external load from a library-built array.
+    from autoarray.structures.header import Header
+
+    header = Header.row_provenance_only_from(getattr(array_2d, "header", None))
+
     h, w = array_2d.shape_native
     cap_h, cap_w = SMALL_DATASETS_SHAPE_NATIVE
     if h <= cap_h and w <= cap_w:
@@ -94,6 +101,7 @@ def cap_array_2d_for_small_datasets(array_2d, pixel_scales):
             Array2D.no_mask(
                 values=array_2d.native.array,
                 pixel_scales=SMALL_DATASETS_PIXEL_SCALES,
+                header=header,
             ),
             SMALL_DATASETS_PIXEL_SCALES,
         )
@@ -101,7 +109,9 @@ def cap_array_2d_for_small_datasets(array_2d, pixel_scales):
     rows, cols = _small_datasets_crop_slices(shape_native=(h, w))
     cropped = array_2d.native.array[rows, cols]
     return (
-        Array2D.no_mask(values=cropped, pixel_scales=SMALL_DATASETS_PIXEL_SCALES),
+        Array2D.no_mask(
+            values=cropped, pixel_scales=SMALL_DATASETS_PIXEL_SCALES, header=header
+        ),
         SMALL_DATASETS_PIXEL_SCALES,
     )
 

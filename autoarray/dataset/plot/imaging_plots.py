@@ -311,28 +311,44 @@ def fits_imaging(
         If ``True`` existing files are replaced.
     """
     from autonerves.fitsable import output_to_fits, hdu_list_for_output_from, write_hdu_list
+    from autoarray.structures.arrays.orientation import rows_native_from
 
     header_dict = dataset.data.mask.header_dict if hasattr(dataset.data.mask, "header_dict") else None
+
+    # Each component declares its own row order (``PYROWS``), read from its provenance before it is converted to a
+    # plain array: a data, noise-map, PSF or mask loaded with ``orientation="native"`` from another tool's file
+    # (no card) is written without the card, everything else is stamped.
+    mask_rows_native = rows_native_from(dataset.data.mask)
+    data_rows_native = rows_native_from(dataset.data)
+    psf_rows_native = (
+        rows_native_from(dataset.psf.kernel) if dataset.psf is not None else True
+    )
+    noise_map_rows_native = rows_native_from(dataset.noise_map)
 
     if file_path is not None:
         values_list = [dataset.data.mask.astype("float")]
         ext_name_list = ["mask"]
+        rows_native_list = [mask_rows_native]
 
         values_list.append(dataset.data.native.array.astype("float"))
         ext_name_list.append("data")
+        rows_native_list.append(data_rows_native)
 
         if dataset.psf is not None:
             values_list.append(dataset.psf.kernel.native.array.astype("float"))
             ext_name_list.append("psf")
+            rows_native_list.append(psf_rows_native)
 
         if dataset.noise_map is not None:
             values_list.append(dataset.noise_map.native.array.astype("float"))
             ext_name_list.append("noise_map")
+            rows_native_list.append(noise_map_rows_native)
 
         hdu_list = hdu_list_for_output_from(
             values_list=values_list,
             ext_name_list=ext_name_list,
             header_dict=header_dict,
+            rows_native=rows_native_list,
         )
         write_hdu_list(hdu_list, file_path=file_path, overwrite=overwrite)
     else:
@@ -340,14 +356,17 @@ def fits_imaging(
             output_to_fits(
                 values=dataset.data.native.array.astype("float"),
                 file_path=data_path, overwrite=overwrite, header_dict=header_dict,
+                rows_native=data_rows_native,
             )
         if dataset.psf is not None and psf_path is not None:
             output_to_fits(
                 values=dataset.psf.kernel.native.array.astype("float"),
                 file_path=psf_path, overwrite=overwrite,
+                rows_native=psf_rows_native,
             )
         if dataset.noise_map is not None and noise_map_path is not None:
             output_to_fits(
                 values=dataset.noise_map.native.array.astype("float"),
                 file_path=noise_map_path, overwrite=overwrite, header_dict=header_dict,
+                rows_native=noise_map_rows_native,
             )
