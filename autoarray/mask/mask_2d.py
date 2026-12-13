@@ -52,6 +52,7 @@ class Mask2D(Mask):
         origin: Tuple[float, float] = (0.0, 0.0),
         invert: bool = False,
         xp=np,
+        rows_native: bool = True,
         *args,
         **kwargs,
     ):
@@ -207,6 +208,11 @@ class Mask2D(Mask):
         xp
             The array module to use (default `numpy`; pass `jax.numpy` for JAX support). Controls
             whether internal index arrays are computed on CPU or GPU.
+        rows_native
+            Whether the mask is in PyAutoArray's native row order (see the ``rows_native`` property). ``True`` (the
+            default) for every mask the library builds; ``False`` for a ``"native"`` load of another tool's file
+            with no ``PYROWS`` card. It is a constructor argument so dictionary serialisation keeps it, and a
+            dictionary written before it existed loads as native.
         """
 
         if type(mask) is list:
@@ -237,6 +243,27 @@ class Mask2D(Mask):
         slim_to_native = self.derive_indexes.native_for_slim.astype("int32")
         self.slim_to_native_tuple = (slim_to_native[:, 0], slim_to_native[:, 1])
 
+        self._rows_native = bool(rows_native)
+
+    @classmethod
+    def instance_flatten(cls, instance):
+        """
+        Flatten a mask into a pytree, keeping its row provenance (``rows_native``) as static auxiliary data rather
+        than a leaf, so it survives ``jax.tree_util`` round trips and ``jax.jit`` without becoming a tracer.
+        """
+        values, keys = super().instance_flatten(instance)
+        return values, (keys, instance.rows_native)
+
+    @classmethod
+    def instance_unflatten(cls, aux_data, children):
+        """
+        Unflatten a pytree made by ``instance_flatten``, restoring the mask's row provenance.
+        """
+        keys, rows_native = aux_data
+        instance = super().instance_unflatten(keys, children)
+        instance._rows_native = bool(rows_native)
+        return instance
+
     @property
     def native_for_slim(self):
         """
@@ -250,8 +277,9 @@ class Mask2D(Mask):
 
     __no_flatten__ = ("derive_indexes", "_rows_native")
 
-    # Row provenance (see ``rows_native``). A class-level default, so a mask built by the library, or pickled before
-    # this existed, is native; ``Mask2D.from_fits`` sets it per instance.
+    # Row provenance (see ``rows_native``). Set per instance by the constructor (``rows_native=``) and
+    # ``Mask2D.from_fits``; the class-level default keeps a mask pickled before this existed native. It is kept out of
+    # the pytree leaves and carried as static auxiliary data instead (``instance_flatten``).
     _rows_native = True
 
     @property

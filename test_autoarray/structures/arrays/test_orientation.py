@@ -1407,3 +1407,50 @@ def test__typed_writers__mask_from_fits_records_provenance(north_up_files, tmp_p
         aa.Mask2D.from_fits(file_path=tmp_path / "out" / "mask.fits", pixel_scales=PIXEL_SCALE).rows_native
         is True
     )
+
+
+def test__typed_writers__mask_rows_native_survives_dict_round_trip(north_up_files, tmp_path):
+    from autonerves.dictable import from_dict, to_dict
+
+    path, _, _, _, _ = north_up_files
+
+    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    assert external.rows_native is False
+
+    reloaded = from_dict(to_dict(external))
+
+    assert reloaded.rows_native is False
+    assert np.array_equal(np.asarray(reloaded), np.asarray(external))
+
+    aa.output_to_fits(values=reloaded, file_path=tmp_path / "out" / "mask.fits")
+    assert not _has_card(tmp_path / "out" / "mask.fits")
+
+    # A dictionary written before the argument existed has no entry and loads as native.
+    old_dict = to_dict(aa.Mask2D.all_false(shape_native=(2, 2), pixel_scales=1.0))
+    old_dict["arguments"].pop("rows_native")
+    assert from_dict(old_dict).rows_native is True
+
+
+def test__typed_writers__mask_rows_native_survives_pytree_flatten(north_up_files, tmp_path):
+    # NumPy-only (no JAX in unit tests): exercise the classmethods the registered JAX pytree delegates to.
+    path, _, _, _, _ = north_up_files
+
+    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+
+    leaves, aux_data = aa.Mask2D.instance_flatten(external)
+
+    # Static, hashable auxiliary data, not a leaf (a leaf would become a tracer under ``jax.jit``).
+    hash(aux_data)
+    keys, _ = aux_data
+    assert "_rows_native" not in keys
+
+    unflattened = aa.Mask2D.instance_unflatten(aux_data, leaves)
+
+    assert unflattened.rows_native is False
+    assert np.array_equal(np.asarray(unflattened), np.asarray(external))
+
+    aa.output_to_fits(values=unflattened, file_path=tmp_path / "out" / "mask.fits")
+    assert not _has_card(tmp_path / "out" / "mask.fits")
+
+    library = aa.Mask2D.all_false(shape_native=(2, 2), pixel_scales=1.0)
+    assert aa.Mask2D.instance_unflatten(*reversed(aa.Mask2D.instance_flatten(library))).rows_native is True
