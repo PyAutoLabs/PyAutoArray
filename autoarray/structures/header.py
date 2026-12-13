@@ -115,18 +115,30 @@ class Header:
         For loaders that read an HDU themselves rather than through ``Array2D.from_fits`` (e.g. the PyAutoGalaxy
         aggregator rebuilding a dataset from its ``dataset.fits``). The card is kept in a plain ``dict``, so the
         array stays serialisable with ``to_dict`` / ``from_dict``.
+
+        The sky frame recorded in the HDU's ``PYFRAME`` card (written for a known frame by the fit's writers, see
+        ``orientation.stamp_sky_frames``) is restored as ``sky_frame``; without the card it is ``"unknown"``. A
+        card with an unrecognised value, or one without ``PYROWS = 'NATIVE'``, raises an ``OrientationException``.
+        Only these rebuilds read the card: a general load takes its frame from its ``orientation``.
         """
         from autoarray.structures.arrays.orientation import (
             NATIVE_ROWS_HEADER_KEY,
             NATIVE_ROWS_HEADER_VALUE,
             rows_are_native_from,
+            sky_frame_of_header,
         )
+
+        sky_frame = sky_frame_of_header(hdu_header)
 
         header_hdu_obj = {}
         if rows_are_native_from(hdu_header):
             header_hdu_obj[NATIVE_ROWS_HEADER_KEY] = NATIVE_ROWS_HEADER_VALUE
 
-        return Header(header_sci_obj=header_sci_obj, header_hdu_obj=header_hdu_obj)
+        return Header(
+            header_sci_obj=header_sci_obj,
+            header_hdu_obj=header_hdu_obj,
+            sky_frame=sky_frame,
+        )
 
     @staticmethod
     def row_provenance_only_from(header) -> Optional["Header"]:

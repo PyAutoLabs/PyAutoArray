@@ -53,6 +53,7 @@ class Mask2D(Mask):
         invert: bool = False,
         xp=np,
         rows_native: bool = True,
+        sky_frame: str = "unknown",
         *args,
         **kwargs,
     ):
@@ -213,6 +214,11 @@ class Mask2D(Mask):
             default) for every mask the library builds; ``False`` for a ``"native"`` load of another tool's file
             with no ``PYROWS`` card. It is a constructor argument so dictionary serialisation keeps it, and a
             dictionary written before it existed loads as native.
+        sky_frame
+            The sky frame of the mask (see the ``sky_frame`` property): ``"unknown"`` (the default) or
+            ``"north_up"`` for a mask loaded north-up, or stamped by ``Imaging.apply_mask`` with the frame of the data
+            it masks. A known frame implies ``rows_native``. A constructor argument so dictionary serialisation keeps
+            it; a dictionary written before it existed loads as ``"unknown"``.
         """
 
         if type(mask) is list:
@@ -244,24 +250,28 @@ class Mask2D(Mask):
         self.slim_to_native_tuple = (slim_to_native[:, 0], slim_to_native[:, 1])
 
         self._rows_native = bool(rows_native)
+        self.sky_frame = sky_frame
 
     @classmethod
     def instance_flatten(cls, instance):
         """
-        Flatten a mask into a pytree, keeping its row provenance (``rows_native``) as static auxiliary data rather
-        than a leaf, so it survives ``jax.tree_util`` round trips and ``jax.jit`` without becoming a tracer.
+        Flatten a mask into a pytree, keeping its row provenance (``rows_native``) and ``sky_frame`` as static
+        auxiliary data rather than leaves, so they survive ``jax.tree_util`` round trips and ``jax.jit`` without
+        becoming tracers.
         """
         values, keys = super().instance_flatten(instance)
-        return values, (keys, instance.rows_native)
+        return values, (keys, instance.rows_native, instance.sky_frame)
 
     @classmethod
     def instance_unflatten(cls, aux_data, children):
         """
-        Unflatten a pytree made by ``instance_flatten``, restoring the mask's row provenance.
+        Unflatten a pytree made by ``instance_flatten``, restoring the mask's row provenance and sky frame (an
+        auxiliary tuple from before ``sky_frame`` existed, ``(keys, rows_native)``, restores frame ``"unknown"``).
         """
-        keys, rows_native = aux_data
+        keys, rows_native, *rest = aux_data
         instance = super().instance_unflatten(keys, children)
         instance._rows_native = bool(rows_native)
+        instance._sky_frame = rest[0] if rest else "unknown"
         return instance
 
     @property
@@ -275,12 +285,38 @@ class Mask2D(Mask):
         """
         return self.derive_indexes.native_for_slim
 
-    __no_flatten__ = ("derive_indexes", "_rows_native")
+    __no_flatten__ = ("derive_indexes", "_rows_native", "_sky_frame")
 
     # Row provenance (see ``rows_native``). Set per instance by the constructor (``rows_native=``) and
     # ``Mask2D.from_fits``; the class-level default keeps a mask pickled before this existed native. It is kept out of
     # the pytree leaves and carried as static auxiliary data instead (``instance_flatten``).
     _rows_native = True
+
+    # Sky frame (see ``sky_frame``), handled like ``_rows_native``: the class-level default keeps a mask pickled before
+    # it existed at ``"unknown"``.
+    _sky_frame = "unknown"
+
+    @property
+    def sky_frame(self) -> str:
+        """
+        The sky frame of this mask: ``"north_up"`` (+y north, +x west) for a mask loaded with
+        ``orientation="north_up"`` or ``"wcs"``, or stamped by ``Imaging.apply_mask`` with the frame of north-up
+        data; ``"unknown"`` otherwise (every mask the library builds, and a ``"native"`` load).
+
+        It is how arrays built on a dataset's mask (e.g. adapt images) carry the dataset's frame
+        (``orientation.sky_frame_from``).
+        """
+        return self._sky_frame
+
+    @sky_frame.setter
+    def sky_frame(self, value: str):
+        from autoarray.structures.arrays.orientation import SKY_FRAMES
+
+        if value not in SKY_FRAMES:
+            raise exc.MaskException(
+                f"sky_frame={value!r} is not recognised; use one of {SKY_FRAMES}."
+            )
+        self._sky_frame = value
 
     @property
     def rows_native(self) -> bool:
@@ -290,9 +326,9 @@ class Mask2D(Mask):
 
         ``True`` for every mask the library builds. ``Mask2D.from_fits`` records it from the file: ``True`` when the
         orientation was resolved on load (``"north_up"`` / ``"wcs"``) or the file carries the card, ``False`` for a
-        ``"native"`` load of another tool's file with no card.
+        ``"native"`` load of another tool's file with no card. A mask in a known ``sky_frame`` is native.
         """
-        return bool(self._rows_native)
+        return bool(self._rows_native) or self._sky_frame != "unknown"
 
     @rows_native.setter
     def rows_native(self, value: bool):
@@ -776,6 +812,7 @@ class Mask2D(Mask):
             sky_frame != orientation_util.SKY_FRAME_UNKNOWN
             or orientation_util.rows_are_native_from(header)
         )
+        mask.sky_frame = sky_frame
 
         return mask
 
@@ -1080,6 +1117,8 @@ class Mask2D(Mask):
             mask=resized_mask,
             pixel_scales=self.pixel_scales,
             origin=self.origin,
+            rows_native=self._rows_native,
+            sky_frame=self.sky_frame,
         )
 
     @property
