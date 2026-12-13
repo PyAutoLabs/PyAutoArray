@@ -11,6 +11,7 @@ from autoarray.inversion.inversion.imaging.inversion_imaging_util import (
     ImagingSparseOperator,
 )
 from autoarray.structures.arrays.uniform_2d import Array2D
+from autoarray.structures.header import Header
 from autoarray.operators.convolver import ConvolverState
 from autoarray.operators.convolver import Convolver
 from autoarray.mask.mask_2d import Mask2D
@@ -573,9 +574,21 @@ class Imaging(AbstractDataset):
                 "If you wish to apply a different mask, please reload the dataset from .fits files."
             )
 
-        data = Array2D(values=self.data.native, mask=mask)
+        # Each array keeps its row provenance (``Header.rows_native``, read by the FITS writers), but not the source
+        # file's other cards.
+        data = Array2D(
+            values=self.data.native,
+            mask=mask,
+            header=Header.row_provenance_only_from(self.data.header),
+        )
 
-        noise_map = Array2D(values=self.noise_map.native, mask=mask)
+        noise_map = Array2D(
+            values=self.noise_map.native,
+            mask=mask,
+            header=Header.row_provenance_only_from(
+                getattr(self.noise_map, "header", None)
+            ),
+        )
 
         if self.noise_covariance_matrix is not None:
             noise_covariance_matrix = self.noise_covariance_matrix
@@ -685,9 +698,19 @@ class Imaging(AbstractDataset):
         else:
             data = self.data.native.array
 
-        data = Array2D(values=data, mask=self.data.mask)
+        data = Array2D(
+            values=data,
+            mask=self.data.mask,
+            header=Header.row_provenance_only_from(self.data.header),
+        )
 
-        noise_map = Array2D(values=noise_map, mask=self.data.mask)
+        noise_map = Array2D(
+            values=noise_map,
+            mask=self.data.mask,
+            header=Header.row_provenance_only_from(
+                getattr(self.noise_map, "header", None)
+            ),
+        )
 
         if self.setup is None:
             _warn_sparse_operator_discarded(

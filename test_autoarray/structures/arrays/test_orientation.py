@@ -1001,3 +1001,409 @@ def test__round4_2__check_companion_registered_catches_an_offset_mask(tmp_path):
         companion_shape_native=SHAPE,
         name="mask",
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Typed writers (PyAutoArray#742): every image and mask writer declares its row order, so ``PYROWS = 'NATIVE'`` is
+# written exactly where the library knows the rows are in its own order.
+# ---------------------------------------------------------------------------------------------------------------------
+
+ROWS_KEY = orientation_util.NATIVE_ROWS_HEADER_KEY
+
+
+def _has_card(file_path, hdu=0):
+    with fits.open(file_path) as hdu_list:
+        return ROWS_KEY in hdu_list[hdu].header
+
+
+def _load_imaging(path, orientation="native", **kwargs):
+    return aa.Imaging.from_fits(
+        data_path=path / "data.fits",
+        noise_map_path=path / "noise_map.fits",
+        psf_path=path / "psf.fits",
+        pixel_scales=PIXEL_SCALE,
+        orientation=orientation,
+        **kwargs,
+    )
+
+
+def test__typed_writers__header_rows_native():
+    # Library-built: no source header.
+    assert aa.Header().rows_native is True
+    # Resolved on load, flipped or not.
+    assert aa.Header(header_hdu_obj=fits.Header(), sky_frame="north_up").rows_native is True
+    assert (
+        aa.Header(header_hdu_obj=fits.Header(), rows_flipped=True, sky_frame="north_up").rows_native
+        is True
+    )
+    # Read from a file the library wrote.
+    assert aa.Header(header_hdu_obj={ROWS_KEY: "NATIVE"}).rows_native is True
+    # A "native" load of another tool's file.
+    assert aa.Header(header_hdu_obj=fits.Header()).rows_native is False
+    assert aa.Header(header_hdu_obj={}).rows_native is False
+
+
+def test__typed_writers__rows_native_from():
+    assert orientation_util.rows_native_from(np.ones((2, 2))) is True
+    assert orientation_util.rows_native_from(None) is True
+    assert (
+        orientation_util.rows_native_from(
+            aa.Array2D.no_mask(values=np.ones((2, 2)), pixel_scales=1.0)
+        )
+        is True
+    )
+    assert (
+        orientation_util.rows_native_from(
+            aa.Array2D.no_mask(
+                values=np.ones((2, 2)), pixel_scales=1.0, header=aa.Header(header_hdu_obj={})
+            )
+        )
+        is False
+    )
+    assert orientation_util.rows_native_from(aa.Mask2D.all_false(shape_native=(2, 2), pixel_scales=1.0)) is True
+
+
+@pytest.mark.parametrize("single_file", [False, True])
+def test__typed_writers__witness__native_load_of_external_file_writes_no_card(
+    north_up_files, tmp_path, single_file
+):
+    """
+    The witness: a north-up file from another tool loaded with ``orientation="native"`` and written back out
+    carries no card, so a ``"north_up"`` load of the copy resolves it like the original (the known answer), with
+    data, noise-map, PSF and an off-centre asymmetric mask still registered.
+    """
+    path, _, _, _, _ = north_up_files
+
+    dataset = _load_imaging(path)
+    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+
+    assert dataset.data.header.rows_native is False
+    assert mask.rows_native is False
+
+    masked = dataset.apply_mask(mask=mask)
+
+    out = tmp_path / "out"
+
+    if single_file:
+        fits_imaging(dataset=masked, file_path=out / "dataset.fits")
+        for hdu in range(4):
+            assert not _has_card(out / "dataset.fits", hdu=hdu)
+
+        reloaded = aa.Imaging.from_fits(
+            data_path=out / "dataset.fits",
+            data_hdu=1,
+            psf_path=out / "dataset.fits",
+            psf_hdu=2,
+            noise_map_path=out / "dataset.fits",
+            noise_map_hdu=3,
+            pixel_scales=PIXEL_SCALE,
+            orientation="north_up",
+            check_noise_map=False,
+        )
+        reloaded_mask = aa.Mask2D.from_fits(
+            file_path=out / "dataset.fits", hdu=0, pixel_scales=PIXEL_SCALE, orientation="north_up"
+        )
+    else:
+        fits_imaging(
+            dataset=masked,
+            data_path=out / "data.fits",
+            noise_map_path=out / "noise_map.fits",
+            psf_path=out / "psf.fits",
+        )
+        aa.output_to_fits(values=mask, file_path=out / "mask.fits")
+
+        for name in ("data", "noise_map", "psf", "mask"):
+            assert not _has_card(out / f"{name}.fits")
+
+        reloaded = _load_imaging(out, orientation="north_up", check_noise_map=False)
+        reloaded_mask = aa.Mask2D.from_fits(
+            file_path=out / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+        )
+
+    expected = _load_imaging(path, orientation="north_up")
+    expected_mask = aa.Mask2D.from_fits(
+        file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+    )
+
+    # The mask round trips registered with the data it was written with.
+    assert (np.asarray(reloaded_mask) == np.asarray(expected_mask)).all()
+
+    reloaded = reloaded.apply_mask(mask=reloaded_mask)
+    expected = expected.apply_mask(mask=expected_mask)
+
+    assert np.asarray(reloaded.data.native.array) == pytest.approx(
+        np.asarray(expected.data.native.array)
+    )
+    assert np.asarray(reloaded.noise_map.native.array) == pytest.approx(
+        np.asarray(expected.noise_map.native.array)
+    )
+    assert np.asarray(reloaded.psf.kernel.native.array) == pytest.approx(
+        np.asarray(expected.psf.kernel.native.array)
+    )
+
+    # The known answer: the source lands north and east.
+    (y, x), _ = _peak_coordinate(reloaded.data)
+    assert (y, x) == pytest.approx((BLOB_NORTH, -BLOB_EAST), abs=1.0e-9)
+
+
+def test__typed_writers__witness__aa_output_to_fits_reads_array_provenance(
+    north_up_files, tmp_path
+):
+    path, _, _, _, _ = north_up_files
+
+    external = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    aa.output_to_fits(values=external.native, file_path=tmp_path / "out" / "copy.fits")
+    aa.output_to_fits(values=external.native, file_path=tmp_path / "out" / "copy_native.fits", overwrite=True)
+
+    for name in ("copy", "copy_native"):
+        assert not _has_card(tmp_path / "out" / f"{name}.fits")
+
+        reloaded = aa.Array2D.from_fits(
+            file_path=tmp_path / "out" / f"{name}.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+        )
+        (y, x), _ = _peak_coordinate(reloaded)
+        assert (y, x) == pytest.approx((BLOB_NORTH, -BLOB_EAST), abs=1.0e-9)
+
+    # A plain ndarray keeps the generic default (stamped), as documented; an explicit flag overrides.
+    aa.output_to_fits(values=np.asarray(external.native.array), file_path=tmp_path / "plain.fits")
+    assert _has_card(tmp_path / "plain.fits")
+
+    aa.output_to_fits(
+        values=np.asarray(external.native.array),
+        file_path=tmp_path / "plain_false.fits",
+        rows_native=False,
+    )
+    assert not _has_card(tmp_path / "plain_false.fits")
+
+
+def test__typed_writers__library_written_copy_of_external_file_is_reloaded_native(
+    north_up_files, tmp_path
+):
+    # A file the library wrote with the card, reloaded "native", is native: writing it again keeps the card.
+    path, _, _, _, _ = north_up_files
+
+    resolved = aa.Array2D.from_fits(
+        file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+    )
+    aa.output_to_fits(values=resolved.native, file_path=tmp_path / "first.fits")
+    assert _has_card(tmp_path / "first.fits")
+
+    reloaded = aa.Array2D.from_fits(file_path=tmp_path / "first.fits", pixel_scales=PIXEL_SCALE)
+    assert reloaded.header.rows_native is True
+
+    aa.output_to_fits(values=reloaded.native, file_path=tmp_path / "second.fits")
+    assert _has_card(tmp_path / "second.fits")
+
+
+def test__typed_writers__negative_cd2_2_wcs_load_keeps_the_card(tmp_path):
+    """
+    Review finding 1: a WCS with negative CD2_2 resolves north-up with no flip. Its rows are native, so a copy
+    must carry the card and refuse a second flip, while a native reload leaves its pixels unchanged.
+    """
+    deg = PIXEL_SCALE / 3600.0
+    header = _north_up_header(cd2_2=-deg)
+    ny, nx = SHAPE
+    values = np.arange(ny * nx, dtype=float).reshape(SHAPE) + 1.0
+    _write(tmp_path / "data.fits", values, header)
+    _write(tmp_path / "noise_map.fits", np.ones(SHAPE), header)
+    _write(tmp_path / "psf.fits", np.ones((3, 3)), fits.Header())
+
+    array = aa.Array2D.from_fits(
+        file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="wcs"
+    )
+    assert array.header.rows_flipped is False
+    assert array.header.rows_native is True
+
+    out = tmp_path / "out"
+    aa.output_to_fits(values=array.native, file_path=out / "array.fits")
+
+    dataset = _load_imaging(tmp_path, orientation="wcs")
+    fits_imaging(
+        dataset=dataset,
+        data_path=out / "data.fits",
+        noise_map_path=out / "noise_map.fits",
+        psf_path=out / "psf.fits",
+    )
+
+    for name in ("array", "data", "noise_map", "psf"):
+        assert _has_card(out / f"{name}.fits")
+
+    for name in ("array", "data"):
+        for orientation in ("north_up", "wcs"):
+            with pytest.raises(aa.exc.OrientationException):
+                aa.Array2D.from_fits(
+                    file_path=out / f"{name}.fits",
+                    pixel_scales=PIXEL_SCALE,
+                    orientation=orientation,
+                )
+
+        native = aa.Array2D.from_fits(file_path=out / f"{name}.fits", pixel_scales=PIXEL_SCALE)
+        assert (np.asarray(native.native.array) == values).all()
+
+
+def test__typed_writers__mixed_bundles__each_component_declares_its_own_order(
+    north_up_files, tmp_path
+):
+    """
+    Review finding 2: one flag for a whole dataset would strip a companion's card (or stamp external pixels).
+    Each component is written with its own provenance.
+    """
+    path, _, _, _, _ = north_up_files
+
+    external_data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    external_noise = aa.Array2D.from_fits(
+        file_path=path / "noise_map.fits", pixel_scales=PIXEL_SCALE
+    )
+    external_psf = aa.Array2D.from_fits(file_path=path / "psf.fits", pixel_scales=PIXEL_SCALE)
+
+    library_data = aa.Array2D.no_mask(
+        values=np.asarray(external_data.native.array), pixel_scales=PIXEL_SCALE
+    )
+    library_noise = aa.Array2D.no_mask(
+        values=np.asarray(external_noise.native.array), pixel_scales=PIXEL_SCALE
+    )
+    library_psf = aa.Array2D.no_mask(
+        values=np.asarray(external_psf.native.array), pixel_scales=PIXEL_SCALE
+    )
+
+    # External data with a library PSF, and the reverse.
+    bundles = {
+        "external_data": (external_data, external_noise, library_psf, (False, False, True)),
+        "external_psf": (library_data, library_noise, external_psf, (True, True, False)),
+    }
+
+    for name, (data, noise_map, kernel, (data_card, noise_card, psf_card)) in bundles.items():
+        dataset = aa.Imaging(
+            data=data, noise_map=noise_map, psf=aa.Convolver(kernel=kernel)
+        )
+
+        out = tmp_path / name
+        fits_imaging(
+            dataset=dataset,
+            data_path=out / "data.fits",
+            noise_map_path=out / "noise_map.fits",
+            psf_path=out / "psf.fits",
+        )
+
+        assert _has_card(out / "data.fits") is data_card
+        assert _has_card(out / "noise_map.fits") is noise_card
+        assert _has_card(out / "psf.fits") is psf_card
+
+        fits_imaging(dataset=dataset, file_path=out / "dataset.fits")
+
+        # HDUs: mask (library-built, all unmasked), data, psf, noise_map.
+        assert _has_card(out / "dataset.fits", hdu=0) is True
+        assert _has_card(out / "dataset.fits", hdu=1) is data_card
+        assert _has_card(out / "dataset.fits", hdu=2) is psf_card
+        assert _has_card(out / "dataset.fits", hdu=3) is noise_card
+
+
+def test__typed_writers__simulated_arrays_keep_the_card(tmp_path):
+    data = aa.Array2D.no_mask(values=np.random.normal(size=SHAPE), pixel_scales=PIXEL_SCALE)
+    noise_map = aa.Array2D.full(fill_value=1.0, shape_native=SHAPE, pixel_scales=PIXEL_SCALE)
+    kernel = aa.Array2D.no_mask(values=np.ones((3, 3)), pixel_scales=PIXEL_SCALE)
+    mask = aa.Mask2D.circular(shape_native=SHAPE, pixel_scales=PIXEL_SCALE, radius=0.3)
+
+    dataset = aa.Imaging(data=data, noise_map=noise_map, psf=aa.Convolver(kernel=kernel))
+    dataset = dataset.apply_mask(mask=mask)
+
+    fits_imaging(
+        dataset=dataset,
+        data_path=tmp_path / "data.fits",
+        noise_map_path=tmp_path / "noise_map.fits",
+        psf_path=tmp_path / "psf.fits",
+    )
+    fits_imaging(dataset=dataset, file_path=tmp_path / "dataset.fits")
+    aa.output_to_fits(values=data.native, file_path=tmp_path / "array.fits")
+    aa.output_to_fits(values=mask, file_path=tmp_path / "mask.fits")
+
+    for name in ("data", "noise_map", "psf", "array", "mask"):
+        assert _has_card(tmp_path / f"{name}.fits")
+    for hdu in range(4):
+        assert _has_card(tmp_path / "dataset.fits", hdu=hdu)
+
+
+@pytest.mark.parametrize("orientation, rows_native", [("native", False), ("north_up", True)])
+def test__typed_writers__provenance_survives_apply_mask_and_noise_scaling(
+    north_up_files, orientation, rows_native
+):
+    path, _, _, _, _ = north_up_files
+
+    dataset = _load_imaging(path, orientation=orientation)
+
+    mask = aa.Mask2D.circular(shape_native=SHAPE, pixel_scales=PIXEL_SCALE, radius=0.3)
+
+    masked = dataset.apply_mask(mask=mask)
+    scaled = dataset.apply_noise_scaling(mask=mask)
+    over_sampled = masked.apply_over_sampling(over_sample_size_lp=2)
+
+    for ds in (dataset, masked, scaled, over_sampled):
+        assert orientation_util.rows_native_from(ds.data) is rows_native
+        assert orientation_util.rows_native_from(ds.noise_map) is rows_native
+        assert orientation_util.rows_native_from(ds.psf.kernel) is rows_native
+
+    # The rebuilt arrays carry provenance only, not the source file's cards (no WCS claimed for them).
+    assert "CTYPE1" not in masked.data.header.header_hdu_obj
+
+
+@pytest.mark.parametrize("orientation, rows_native", [("native", False), ("north_up", True)])
+@pytest.mark.parametrize("shape", [SHAPE, (20, 22)], ids=["below_cap", "above_cap"])
+def test__typed_writers__provenance_survives_the_small_datasets_cap(
+    tmp_path, monkeypatch, orientation, rows_native, shape
+):
+    """Review finding 4: both branches of the cap rebuild the arrays, without dropping their row provenance."""
+    header = _north_up_header()
+    header["CRPIX1"] = (shape[1] + 1) / 2.0
+    header["CRPIX2"] = (shape[0] + 1) / 2.0
+    _write(tmp_path / "data.fits", 1.0 + np.arange(np.prod(shape), dtype=float).reshape(shape), header)
+    _write(tmp_path / "noise_map.fits", np.ones(shape), header)
+    _write(tmp_path / "psf.fits", np.ones((3, 3)), fits.Header())
+
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    dataset = _load_imaging(tmp_path, orientation=orientation)
+
+    assert dataset.data.shape_native == (min(shape[0], 16), min(shape[1], 16))
+
+    for array in (dataset.data, dataset.noise_map):
+        assert orientation_util.rows_native_from(array) is rows_native
+        # The source WCS does not describe the rebuilt grid, so it is not carried.
+        assert "CTYPE1" not in (array.header.header_hdu_obj or {})
+
+    out = tmp_path / "out"
+    fits_imaging(
+        dataset=dataset,
+        data_path=out / "data.fits",
+        noise_map_path=out / "noise_map.fits",
+        psf_path=out / "psf.fits",
+    )
+
+    assert _has_card(out / "data.fits") is rows_native
+    assert _has_card(out / "noise_map.fits") is rows_native
+
+
+def test__typed_writers__mask_from_fits_records_provenance(north_up_files, tmp_path):
+    path, _, _, _, _ = north_up_files
+
+    assert aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE).rows_native is False
+
+    for orientation in ("north_up", "wcs"):
+        assert (
+            aa.Mask2D.from_fits(
+                file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+            ).rows_native
+            is True
+        )
+
+    resolved = aa.Mask2D.from_fits(
+        file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+    )
+    aa.output_to_fits(values=resolved, file_path=tmp_path / "out" / "mask.fits")
+    assert _has_card(tmp_path / "out" / "mask.fits")
+
+    # A file the library wrote reloads as native.
+    assert (
+        aa.Mask2D.from_fits(file_path=tmp_path / "out" / "mask.fits", pixel_scales=PIXEL_SCALE).rows_native
+        is True
+    )

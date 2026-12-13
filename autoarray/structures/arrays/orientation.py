@@ -21,7 +21,11 @@ module decides is how the rows of a file on disk map to the rows in memory when 
   Distortion (``PV``/``SIP``) terms are ignored.
 
 A file written by PyAutoArray carries the card ``PYROWS = 'NATIVE'`` (see ``autonerves.fitsable``), meaning its
-rows are already in memory order. Such a file is always loaded unflipped. Asking for ``"north_up"`` or ``"wcs"`` on
+rows are already in memory order. Such a file is always loaded unflipped. The typed writers (``aa.output_to_fits``,
+``fits_imaging`` and the plotting writers built on them) stamp it per array from ``rows_native_from``: an array whose
+orientation was resolved on load, built by the library, or read from a stamped file gets the card; an array loaded
+with ``"native"`` from a file without the card (another tool's file) is written without it, so the copy resolves
+exactly like the original. Asking for ``"north_up"`` or ``"wcs"`` on
 it raises an `OrientationException`, because flipping it would mirror it. ``"native"`` on it is fine.
 """
 
@@ -55,6 +59,100 @@ def rows_are_native_from(header) -> Optional[bool]:
         return True
 
     return None
+
+
+def rows_native_from(obj) -> bool:
+    """
+    Whether ``obj`` is in PyAutoArray's native row order (row 0 is the +y edge), so a FITS writer may stamp it
+    ``PYROWS = 'NATIVE'``.
+
+    - An ``Array2D`` (or any structure with a ``header``) answers from its header's provenance
+      (``Header.rows_native``); with no header it was built by the library and is native.
+    - A ``Mask2D`` answers from the provenance ``Mask2D.from_fits`` recorded; any other mask is native.
+    - Anything else (a plain ``ndarray``, ``None``) is ``True``: the generic default of
+      ``autonerves.fitsable.output_to_fits``.
+
+    Read it before converting to ``.native`` or a NumPy array: a plain array has lost the provenance.
+    """
+    if obj is None:
+        return True
+
+    rows_native = getattr(obj, "rows_native", None)
+
+    if isinstance(rows_native, (bool, np.bool_)):
+        return bool(rows_native)
+
+    header = getattr(obj, "header", None)
+
+    if header is None:
+        return True
+
+    # Only a 2D image has a row order; a 1D array's card is meaningless and harmless, so it keeps the default.
+    shape_native = getattr(obj, "shape_native", None)
+
+    if shape_native is not None and len(shape_native) != 2:
+        return True
+
+    rows_native = getattr(header, "rows_native", None)
+
+    if rows_native is None:
+        return True
+
+    return bool(rows_native)
+
+
+def output_to_fits(
+    values,
+    file_path,
+    overwrite: bool = False,
+    header_dict: Optional[dict] = None,
+    ext_name: Optional[str] = None,
+    rows_native: Optional[bool] = None,
+):
+    """
+    Write an array to a .fits file, declaring its row order from its own provenance. Exported as
+    ``aa.output_to_fits``.
+
+    This wraps ``autonerves.fitsable.output_to_fits``. When ``rows_native`` is not given it is read from ``values``
+    with ``rows_native_from`` before anything converts it to a plain array: an ``Array2D`` loaded with
+    ``orientation="native"`` from another tool's file (no ``PYROWS`` card) is written without the card, so a later
+    ``orientation="north_up"`` or ``"wcs"`` load of the copy resolves it like the original. Every array the library
+    built, resolved on load, or read from a file it wrote is stamped ``PYROWS = 'NATIVE'``, as is a plain
+    ``ndarray`` (the generic default).
+
+    Parameters
+    ----------
+    values
+        The array written to the file (an ``Array2D``, ``Mask2D`` or ``ndarray``).
+    file_path
+        The full path of the file that is output, including the file name and ``.fits`` extension.
+    overwrite
+        If ``True`` an existing file is replaced; if ``False`` an error is raised.
+    header_dict
+        A dictionary of values that are written to the header (``PYROWS`` is reserved and dropped).
+    ext_name
+        The name of the extension in the fits file.
+    rows_native
+        Override the row order read from ``values``.
+    """
+    from autonerves import fitsable
+
+    if rows_native is None:
+        rows_native = rows_native_from(values)
+
+    # FITS has no boolean image type, so a mask is written as floats (1.0 masked, 0.0 unmasked), the layout
+    # ``Mask2D.from_fits`` reads.
+    if getattr(values, "dtype", None) == bool:
+        values = np.asarray(values).astype("float")
+
+    fitsable.output_to_fits(
+        values=values,
+        file_path=file_path,
+        overwrite=overwrite,
+        header_dict=header_dict,
+        ext_name=ext_name,
+        rows_native=rows_native,
+    )
 
 
 ORIENTATION_NATIVE = "native"

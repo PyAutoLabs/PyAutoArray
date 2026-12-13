@@ -110,7 +110,6 @@ from autonerves import conf
 from autonerves.fitsable import ndarray_via_hdu_from
 from autonerves.fitsable import ndarray_via_fits_from
 from autonerves.fitsable import header_obj_from
-from autonerves.fitsable import output_to_fits
 from autonerves.fitsable import hdu_list_for_output_from
 
 conf.instance.register(__file__)
@@ -136,12 +135,14 @@ from autonerves import setup_notebook
 from autonerves.conf import with_config
 from autonerves.dictable import from_dict, from_json, to_dict, output_to_json
 from autonerves.fitsable import (
-    output_to_fits,
     hdu_list_for_output_from,
     ndarray_via_fits_from,
     ndarray_via_hdu_from,
     header_obj_from,
 )
+# PyAutoArray's own writer: it reads the row order (``PYROWS``) from an ``Array2D`` / ``Mask2D``'s provenance, so
+# it is deliberately not Nerves' generic function re-exported.
+from .structures.arrays.orientation import output_to_fits
 from autonerves.test_mode import (
     with_test_mode_segment,
     skip_visualization,
