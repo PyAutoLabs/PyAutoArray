@@ -96,6 +96,70 @@ def _warn_sparse_operator_discarded(sparse_operator, method_name: str) -> None:
     )
 
 
+def _check_companion_sky_frames(data, noise_map, kernel) -> None:
+    """
+    Raise an `OrientationException` when the data, noise-map and PSF kernel record different known sky frames
+    (`orientation.sky_frame_from`). An unknown frame (e.g. a library-built noise-map or PSF) mixes with any frame.
+    """
+    from autoarray.structures.arrays import orientation as orientation_util
+
+    frames = {
+        name: orientation_util.sky_frame_from(array)
+        for name, array in (("data", data), ("noise-map", noise_map), ("PSF", kernel))
+        if array is not None
+    }
+
+    known = {frame for frame in frames.values() if frame != orientation_util.SKY_FRAME_UNKNOWN}
+
+    if len(known) > 1:
+        raise exc.OrientationException(
+            f"The imaging dataset mixes sky frames: {frames}. Load the data, noise-map and PSF with the same "
+            f"orientation."
+        )
+
+
+def _mask_in_data_frame_from(mask: Mask2D, data_frame: str) -> Mask2D:
+    """
+    The mask `Imaging.apply_mask` applies, in the sky frame of the data it masks (`data_frame`).
+
+    - Both frames unknown: `mask` itself, unchanged (today's behaviour).
+    - The same known frame: `mask` itself.
+    - Data in a known frame, mask built by the library (frame unknown, native rows): a copy of `mask` stamped with
+      the data's frame, so arrays built on it (e.g. adapt images) carry the frame. `mask` is not modified.
+    - Data in a known frame, mask loaded `"native"` from another tool's file (frame unknown, rows never resolved):
+      raises, because its rows may run the other way.
+    - Mask in a known frame that differs from the data's (including data of unknown frame): raises.
+    """
+    from autoarray.structures.arrays import orientation as orientation_util
+
+    unknown = orientation_util.SKY_FRAME_UNKNOWN
+    mask_frame = getattr(mask, "sky_frame", unknown)
+
+    if mask_frame == data_frame:
+        return mask
+
+    if mask_frame != unknown:
+        raise exc.OrientationException(
+            f"The mask is in sky frame {mask_frame!r} but the data it masks is in frame {data_frame!r}. Load the "
+            f"mask with the same orientation as the data."
+        )
+
+    if not getattr(mask, "rows_native", True):
+        raise exc.OrientationException(
+            f"The data is in sky frame {data_frame!r}, but the mask was loaded with orientation='native' from a file "
+            f"whose row order was never resolved, so its rows may run the other way. Load the mask with the same "
+            f"orientation as the data (e.g. Mask2D.from_fits(..., orientation='north_up'))."
+        )
+
+    return Mask2D(
+        mask=mask.array,
+        pixel_scales=mask.pixel_scales,
+        origin=mask.origin,
+        rows_native=True,
+        sky_frame=data_frame,
+    )
+
+
 class Imaging(AbstractDataset):
     def __init__(
         self,
@@ -288,6 +352,12 @@ class Imaging(AbstractDataset):
                 )
 
         self.psf = psf
+
+        _check_companion_sky_frames(
+            data=self.data,
+            noise_map=self.noise_map,
+            kernel=None if psf is None else psf.kernel,
+        )
 
         self.grids = GridsDataset(
             mask=self.data.mask,
@@ -573,6 +643,10 @@ class Imaging(AbstractDataset):
                 "You cannot apply a new mask on top of an existing one. "
                 "If you wish to apply a different mask, please reload the dataset from .fits files."
             )
+
+        # In the data's sky frame: stamped on a copy of a library-built mask, refused for a mask of another frame
+        # (or an unresolved external mask under data of a known frame).
+        mask = _mask_in_data_frame_from(mask=mask, data_frame=self.sky_frame)
 
         # Each array keeps its row provenance (``Header.rows_native``, read by the FITS writers), but not the source
         # file's other cards.

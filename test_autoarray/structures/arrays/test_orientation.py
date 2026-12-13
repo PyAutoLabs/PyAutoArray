@@ -1441,7 +1441,7 @@ def test__typed_writers__mask_rows_native_survives_pytree_flatten(north_up_files
 
     # Static, hashable auxiliary data, not a leaf (a leaf would become a tracer under ``jax.jit``).
     hash(aux_data)
-    keys, _ = aux_data
+    keys, *_ = aux_data
     assert "_rows_native" not in keys
 
     unflattened = aa.Mask2D.instance_unflatten(aux_data, leaves)

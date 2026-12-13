@@ -199,6 +199,20 @@ class AbstractDataset:
         """
         return self.data.mask
 
+    @property
+    def sky_frame(self) -> str:
+        """
+        The sky frame of the dataset: ``"north_up"`` (+y north, +x west) when its data was loaded with
+        ``orientation="north_up"`` or ``"wcs"`` (and kept through masking, noise scaling and trimming), otherwise
+        ``"unknown"``. Read from the data (``orientation.sky_frame_from``: its header's frame, else its mask's).
+
+        PyAutoGalaxy puts a known frame in the fit identifier (``AnalysisDataset.identifier_tag``); an unknown
+        frame adds nothing, so a default-loaded dataset fits exactly as before.
+        """
+        from autoarray.structures.arrays.orientation import sky_frame_from
+
+        return sky_frame_from(self.data)
+
     def apply_over_sampling(self):
         """
         Apply new over-sampling sizes to the dataset grids.

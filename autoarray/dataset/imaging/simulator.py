@@ -46,8 +46,10 @@ def _register_imaging_pytrees() -> None:
     # therefore be a pytree itself, or it surfaces as a bare leaf and JAX
     # rejects the return value. Registering it here rather than adding ``mask``
     # to ``Array2D.__no_flatten__`` keeps ``Array2D``'s flatten semantics
-    # unchanged for every other jitted path in the stack.
-    register_instance_pytree(Mask2D)
+    # unchanged for every other jitted path in the stack. Its own ``__no_flatten__``
+    # (row provenance and ``sky_frame``) rides as static aux: a ``str`` leaf is not a
+    # valid JAX type, and the frame must not become a tracer.
+    register_instance_pytree(Mask2D, no_flatten=Mask2D.__no_flatten__)
 
     register_instance_pytree(
         Imaging,

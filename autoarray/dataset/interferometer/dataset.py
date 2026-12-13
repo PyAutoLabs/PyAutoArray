@@ -292,6 +292,15 @@ class Interferometer(AbstractDataset):
                     """
                 )
 
+    @property
+    def sky_frame(self) -> str:
+        """
+        Always ``"unknown"``: there is no north-up import of a real-space mask or primary beam yet (north-up
+        phase 2c), so an interferometer fit is never tagged with a frame, even when its real-space mask was loaded
+        north-up.
+        """
+        return "unknown"
+
     @classmethod
     def from_fits(
         cls,
