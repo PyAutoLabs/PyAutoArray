@@ -868,10 +868,13 @@ class Grid2D(Structure):
             grid_rotated = _shift_and_rotate(self.array)
             over_sampled_rotated = _shift_and_rotate(self.over_sampled.array)
 
+        # The same pixels on a shifted origin: the sky frame of the mask is kept, so images the fit computes on
+        # this grid (model data, model images) are in the dataset's frame.
         mask = Mask2D(
             mask=self.mask,
             pixel_scales=self.pixel_scales,
             origin=(self.origin[0] - offset[0], self.origin[1] - offset[1]),
+            sky_frame=getattr(self.mask, "sky_frame", "unknown"),
         )
 
         return Grid2D(

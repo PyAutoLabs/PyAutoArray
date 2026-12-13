@@ -270,6 +270,15 @@ class AbstractArray2D(Structure):
         return len(self.shape) != 1
 
     def apply_mask(self, mask: Mask2D) -> "Array2D":
+        """
+        This array on ``mask``. A mask in a known sky frame is refused for an array loaded from a file whose
+        orientation was not resolved into that frame (``orientation.check_mask_frame_for``); a mask of unknown frame
+        applies as before.
+        """
+        from autoarray.structures.arrays.orientation import check_mask_frame_for
+
+        check_mask_frame_for(array=self, mask=mask)
+
         return Array2D(values=self.native, mask=mask, header=self.header)
 
     @property
@@ -701,6 +710,15 @@ class Array2D(AbstractArray2D):
             pixel_scales=pixel_scales,
             origin=origin,
         )
+
+        # The implicit mask of an array whose header records a resolved sky frame (a north-up load, or a rebuild of
+        # one, e.g. the small-datasets cap) is in that frame, so arrays the library computes on it (model data,
+        # model images) carry the frame. An unknown frame leaves the mask as before.
+        from autoarray.structures.arrays.orientation import SKY_FRAMES
+
+        sky_frame = getattr(header, "sky_frame", "unknown")
+        if sky_frame != "unknown" and sky_frame in SKY_FRAMES:
+            mask.sky_frame = sky_frame
 
         return Array2D(values=values, mask=mask, header=header)
 

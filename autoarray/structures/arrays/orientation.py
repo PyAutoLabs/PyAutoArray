@@ -184,7 +184,11 @@ def sky_frame_from(obj) -> str:
       ``"native"`` load of another tool's file) is ``"unknown"``, whatever its mask says.
     - An array whose header records a known frame answers with it (an array resolved on load, or rebuilt from one
       with ``Header.row_provenance_only``).
-    - Otherwise the frame of the array's mask (an array built on a dataset's mask, e.g. an adapt image).
+    - An array whose header records a source file (``Header.header_hdu_obj`` is set: a load, or a rebuild of one)
+      but no frame is ``"unknown"``, whatever its mask says: a mask cannot resolve the orientation of data loaded
+      without one (``check_mask_frame_for``).
+    - Otherwise the frame of the array's mask (an array computed by the library on a dataset's mask, e.g. a model
+      image or an adapt image).
     - Anything else (``None``, a plain ``ndarray``) is ``"unknown"``.
     """
     if obj is None:
@@ -206,12 +210,44 @@ def sky_frame_from(obj) -> str:
         if sky_frame != SKY_FRAME_UNKNOWN:
             return sky_frame
 
+        if getattr(header, "header_hdu_obj", None) is not None:
+            return SKY_FRAME_UNKNOWN
+
     mask = getattr(obj, "mask", None)
 
     if isinstance(mask, Mask2D):
         return mask.sky_frame
 
     return SKY_FRAME_UNKNOWN
+
+
+def check_mask_frame_for(array, mask) -> None:
+    """
+    Raise an ``OrientationException`` when ``mask`` is in a known sky frame that ``array``'s own provenance does not
+    establish: ``array`` was loaded from (or rebuilt from) a file, and its header records another frame or none
+    (e.g. a ``"native"`` load, even of a file carrying ``PYROWS = 'NATIVE'``). Applying the mask would otherwise
+    label pixels north-up whose orientation was never resolved, the case ``Imaging.apply_mask`` refuses.
+
+    An array without a source header (computed by the library) may take the mask's frame, and a mask of unknown
+    frame applies to any array, as before.
+    """
+    mask_frame = getattr(mask, "sky_frame", SKY_FRAME_UNKNOWN)
+
+    if mask_frame == SKY_FRAME_UNKNOWN:
+        return
+
+    header = getattr(array, "header", None)
+    header_frame = getattr(header, "sky_frame", SKY_FRAME_UNKNOWN)
+    loaded = getattr(header, "header_hdu_obj", None) is not None
+
+    if header_frame == mask_frame or (header_frame == SKY_FRAME_UNKNOWN and not loaded):
+        return
+
+    raise exc.OrientationException(
+        f"The mask is in sky frame {mask_frame!r} but the array it is applied to is in frame "
+        f"{sky_frame_from(array)!r} (its orientation was never resolved on load). Load the array with the same "
+        f"orientation as the mask (e.g. orientation='north_up')."
+    )
 
 
 def sky_frame_header_value_from(sky_frame: str) -> Optional[str]:
@@ -237,15 +273,14 @@ def sky_frame_of_header(header) -> str:
         If the card's value is not one this library writes, or the HDU records a frame without
         ``PYROWS = 'NATIVE'`` (a frame is only meaningful for rows already in memory order).
     """
-    if header is None:
+    if header is None or SKY_FRAME_HEADER_KEY not in header:
         return SKY_FRAME_UNKNOWN
 
+    # A card that is present but undefined (``PYFRAME =`` with no value, read as ``None``) or empty is invalid, not
+    # absent: it is refused below like any other value this library never writes.
     value = header.get(SKY_FRAME_HEADER_KEY)
 
-    if value is None:
-        return SKY_FRAME_UNKNOWN
-
-    value = str(value).strip().upper()
+    value = "" if value is None else str(value).strip().upper()
 
     frames = {card: frame for frame, card in SKY_FRAME_HEADER_VALUES.items()}
 

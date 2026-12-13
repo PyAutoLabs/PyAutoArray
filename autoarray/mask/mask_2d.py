@@ -297,6 +297,15 @@ class Mask2D(Mask):
     _sky_frame = "unknown"
 
     @property
+    def __exclude_fields__(self):
+        """
+        Constructor arguments left out of ``to_dict``: ``sky_frame`` when it is ``"unknown"``, so the dictionary of
+        a default mask is exactly what it was before frames existed (and still loads, the argument defaulting to
+        ``"unknown"``). A known frame is written.
+        """
+        return ("sky_frame",) if self._sky_frame == "unknown" else ()
+
+    @property
     def sky_frame(self) -> str:
         """
         The sky frame of this mask: ``"north_up"`` (+y north, +x west) for a mask loaded with
@@ -1068,6 +1077,9 @@ class Mask2D(Mask):
 
         Resizing which reduces the ``Mask2D`` shape removes entries on its edge.
 
+        A known ``sky_frame`` is kept (it implies native rows). Row provenance is otherwise reset to native, as it
+        always was: ``Mask2D.from_fits`` records the provenance of the file after resizing.
+
         For example, for a ``new_shape=(4,4)`` the following mask:
 
         ::
@@ -1117,7 +1129,6 @@ class Mask2D(Mask):
             mask=resized_mask,
             pixel_scales=self.pixel_scales,
             origin=self.origin,
-            rows_native=self._rows_native,
             sky_frame=self.sky_frame,
         )
 

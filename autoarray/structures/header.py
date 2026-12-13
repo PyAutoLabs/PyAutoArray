@@ -107,7 +107,9 @@ class Header:
         )
 
     @staticmethod
-    def from_row_card(hdu_header, header_sci_obj: Dict = None) -> "Header":
+    def from_row_card(
+        hdu_header, header_sci_obj: Dict = None, restore_sky_frame: bool = False
+    ) -> "Header":
         """
         A header recording only the row provenance of an array read from a FITS HDU whose header is ``hdu_header``:
         native if it carries ``PYROWS = 'NATIVE'``, not native otherwise (see ``rows_native``).
@@ -116,10 +118,12 @@ class Header:
         aggregator rebuilding a dataset from its ``dataset.fits``). The card is kept in a plain ``dict``, so the
         array stays serialisable with ``to_dict`` / ``from_dict``.
 
-        The sky frame recorded in the HDU's ``PYFRAME`` card (written for a known frame by the fit's writers, see
+        With ``restore_sky_frame=True`` (only the PyAutoGalaxy aggregator, rebuilding the files a fit wrote), the sky
+        frame recorded in the HDU's ``PYFRAME`` card (written for a known frame by the fit's writers, see
         ``orientation.stamp_sky_frames``) is restored as ``sky_frame``; without the card it is ``"unknown"``. A
-        card with an unrecognised value, or one without ``PYROWS = 'NATIVE'``, raises an ``OrientationException``.
-        Only these rebuilds read the card: a general load takes its frame from its ``orientation``.
+        card with an unrecognised or undefined value, or one without ``PYROWS = 'NATIVE'``, raises an
+        ``OrientationException``. By default (every other loader, e.g. twins) the card is ignored and the frame is
+        ``"unknown"``: a general load takes its frame from its ``orientation``.
         """
         from autoarray.structures.arrays.orientation import (
             NATIVE_ROWS_HEADER_KEY,
@@ -128,7 +132,9 @@ class Header:
             sky_frame_of_header,
         )
 
-        sky_frame = sky_frame_of_header(hdu_header)
+        sky_frame = "unknown"
+        if restore_sky_frame:
+            sky_frame = sky_frame_of_header(hdu_header)
 
         header_hdu_obj = {}
         if rows_are_native_from(hdu_header):

@@ -127,6 +127,44 @@ def test__apply_mask__north_up_mask_on_data_of_unknown_frame_raises(north_up_fil
 # --- companions ------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("pyrows", [True, False])
+def test__array_apply_mask__north_up_mask_on_unresolved_load_raises(tmp_path, pyrows):
+    """
+    A north-up mask applied directly to an array loaded ``"native"`` (with or without ``PYROWS = 'NATIVE'``) must
+    not label it north-up: refused, as ``Imaging.apply_mask`` refuses it. Built on such a mask, the array stays
+    ``"unknown"``, and so does an ``Imaging`` of it.
+    """
+    header = fits.Header()
+    if pyrows:
+        header["PYROWS"] = "NATIVE"
+    _write(tmp_path / "data.fits", 1.0 + np.arange(49.0).reshape(7, 7), header)
+    array = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=1.0)
+    assert orientation_util.sky_frame_from(array) == "unknown"
+
+    with pytest.raises(aa.exc.OrientationException, match="north_up"):
+        array.apply_mask(mask=_north_up_mask())
+
+    on_mask = aa.Array2D(values=array.native.array, mask=_north_up_mask(), header=array.header)
+    assert orientation_util.sky_frame_from(on_mask) == "unknown"
+    assert aa.Imaging(data=on_mask, noise_map=on_mask).sky_frame == "unknown"
+
+    # A mask of unknown frame applies as before.
+    assert array.apply_mask(mask=_library_mask((7, 7))).header is array.header
+
+
+def test__array_apply_mask__library_array_and_resolved_load_take_the_mask_frame(north_up_files):
+    path, _, _, _, _ = north_up_files
+
+    library = aa.Array2D.no_mask(values=np.ones((7, 7)), pixel_scales=1.0)
+    assert orientation_util.sky_frame_from(library.apply_mask(mask=_north_up_mask())) == "north_up"
+
+    data = _load_imaging(path, orientation="north_up").data
+    mask = aa.Mask2D(
+        mask=np.full(data.shape_native, False), pixel_scales=PIXEL_SCALE, sky_frame="north_up"
+    )
+    assert orientation_util.sky_frame_from(data.apply_mask(mask=mask)) == "north_up"
+
+
 def test__imaging__mixed_known_companion_frames_raise():
     """
     Only one known frame exists today, so a second (a header records any string) shows the check compares known
@@ -169,6 +207,33 @@ def test__frame_survives_noise_scaling_trimming_and_the_small_datasets_cap(tmp_p
     assert trimmed.mask.sky_frame == "north_up"
 
 
+@pytest.mark.parametrize("small_datasets", [False, True])
+def test__implicit_mask_of_north_up_load__carries_the_frame(tmp_path, monkeypatch, small_datasets):
+    """
+    Without an explicit ``apply_mask``, the implicit all-false mask of north-up imaging is in the data's frame
+    (also after the small-datasets cap crops and rebuilds it), so arrays the library computes on it carry the
+    frame. A default load's implicit mask stays ``"unknown"``.
+    """
+    shape = (20, 21)
+    header = _north_up_header()
+    header["CRPIX1"] = (shape[1] + 1) / 2.0
+    header["CRPIX2"] = (shape[0] + 1) / 2.0
+    _write(tmp_path / "data.fits", 1.0 + np.arange(np.prod(shape), dtype=float).reshape(shape), header)
+    _write(tmp_path / "noise_map.fits", np.ones(shape), header)
+    _write(tmp_path / "psf.fits", np.ones((3, 3)), fits.Header())
+
+    if small_datasets:
+        monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+
+    dataset = _load_imaging(tmp_path, orientation="north_up")
+    assert dataset.mask.sky_frame == "north_up"
+
+    model = aa.Array2D(values=np.ones(dataset.mask.pixels_in_mask), mask=dataset.mask)
+    assert orientation_util.sky_frame_from(model) == "north_up"
+
+    assert _load_imaging(tmp_path).mask.sky_frame == "unknown"
+
+
 # --- Mask2D carries the frame ----------------------------------------------------------
 
 
@@ -209,6 +274,27 @@ def test__mask__frame_survives_dict_round_trip():
     old_dict = to_dict(_north_up_mask())
     old_dict["arguments"].pop("sky_frame")
     assert from_dict(old_dict).sky_frame == "unknown"
+
+
+def test__mask__unknown_frame_left_out_of_to_dict():
+    """
+    A default mask's dictionary is byte-identical to one written before frames existed: no ``sky_frame`` key. It
+    still loads, as do dictionaries of arrays on such masks.
+    """
+    import json
+
+    from autonerves.dictable import from_dict, to_dict
+
+    mask = aa.Mask2D.circular(shape_native=(7, 7), pixel_scales=1.0, radius=2.0)
+    mask_dict = to_dict(mask)
+
+    assert "sky_frame" not in mask_dict["arguments"]
+    assert from_dict(json.loads(json.dumps(mask_dict))).sky_frame == "unknown"
+
+    array = aa.Array2D(values=np.ones(mask.pixels_in_mask), mask=mask)
+    assert "sky_frame" not in json.dumps(to_dict(array))
+
+    assert to_dict(_north_up_mask())["arguments"]["sky_frame"] == "north_up"
 
 
 def test__mask__frame_survives_pytree_flatten_and_old_aux_data():
@@ -265,14 +351,20 @@ def test__mask__frame_survives_pickle_and_old_pickle_defaults():
     assert pickle.loads(pickle.dumps(old)).sky_frame == "unknown"
 
 
-def test__mask__resized_from_keeps_both_flags(north_up_files):
+def test__mask__resized_from_keeps_a_known_frame_and_resets_default_provenance(north_up_files):
     path, _, _, _, _ = north_up_files
 
     north_up = _north_up_mask().resized_from(new_shape=(9, 9))
     assert north_up.sky_frame == "north_up"
 
+    assert north_up.rows_native is True
+
+    # A default mask resizes exactly as before frames existed: row provenance reset to native.
     external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
-    assert external.resized_from(new_shape=(5, 5)).rows_native is False
+    assert external.rows_native is False
+    resized = external.resized_from(new_shape=(5, 5))
+    assert resized.rows_native is True
+    assert resized.sky_frame == "unknown"
 
 
 # --- PYFRAME ---------------------------------------------------------------------------
@@ -288,12 +380,12 @@ def _hdu_list(rows_native=True):
 def test__pyframe__stamped_only_for_known_frames_and_read_back():
     hdu_list = orientation_util.stamp_sky_frames(_hdu_list(), ["north_up"])
     assert hdu_list[0].header["PYFRAME"] == "NORTH_UP"
-    assert aa.Header.from_row_card(hdu_list[0].header).sky_frame == "north_up"
-    assert aa.Header.from_row_card(hdu_list[0].header).rows_native is True
+    assert aa.Header.from_row_card(hdu_list[0].header, restore_sky_frame=True).sky_frame == "north_up"
+    assert aa.Header.from_row_card(hdu_list[0].header, restore_sky_frame=True).rows_native is True
 
     hdu_list = orientation_util.stamp_sky_frames(_hdu_list(), ["unknown"])
     assert "PYFRAME" not in hdu_list[0].header
-    assert aa.Header.from_row_card(hdu_list[0].header).sky_frame == "unknown"
+    assert aa.Header.from_row_card(hdu_list[0].header, restore_sky_frame=True).sky_frame == "unknown"
 
 
 def test__pyframe__refused_without_native_rows_or_with_unknown_value():
@@ -303,12 +395,40 @@ def test__pyframe__refused_without_native_rows_or_with_unknown_value():
     header = _hdu_list(rows_native=False)[0].header
     header["PYFRAME"] = "NORTH_UP"
     with pytest.raises(aa.exc.OrientationException, match="PYROWS"):
-        aa.Header.from_row_card(header)
+        aa.Header.from_row_card(header, restore_sky_frame=True)
 
     header = _hdu_list()[0].header
     header["PYFRAME"] = "SOUTH_UP"
     with pytest.raises(aa.exc.OrientationException, match="SOUTH_UP"):
-        aa.Header.from_row_card(header)
+        aa.Header.from_row_card(header, restore_sky_frame=True)
+
+
+def test__pyframe__undefined_or_empty_card_is_refused_not_absent():
+    """
+    A ``PYFRAME`` card that is present but undefined (or empty) is invalid, not absent, with or without ``PYROWS``.
+    """
+    for value in (None, ""):
+        for rows_native in (True, False):
+            header = _hdu_list(rows_native=rows_native)[0].header
+            header["PYFRAME"] = value
+            with pytest.raises(aa.exc.OrientationException):
+                aa.Header.from_row_card(header, restore_sky_frame=True)
+
+
+def test__pyframe__ignored_by_from_row_card_unless_restoring():
+    """
+    Restoring the frame is opt-in (the aggregator): every other ``from_row_card`` caller (e.g. PyAutoLens twins)
+    ignores the card, valid or not, as before ``PYFRAME`` existed.
+    """
+    hdu_list = orientation_util.stamp_sky_frames(_hdu_list(), ["north_up"])
+    assert aa.Header.from_row_card(hdu_list[0].header).sky_frame == "unknown"
+
+    for value in ("SOUTH_UP", None):
+        header = _hdu_list(rows_native=False)[0].header
+        header["PYFRAME"] = value
+        header_obj = aa.Header.from_row_card(header)
+        assert header_obj.sky_frame == "unknown"
+        assert header_obj.rows_native is False
 
 
 def test__pyframe__not_read_by_general_loads(tmp_path):
