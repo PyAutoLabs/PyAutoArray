@@ -90,7 +90,7 @@ def test__apply_mask__default_load_is_unchanged(north_up_files):
     path, _, _, _, _ = north_up_files
 
     dataset = _load_imaging(path)
-    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     masked = dataset.apply_mask(mask=mask)
 
@@ -102,7 +102,7 @@ def test__apply_mask__unresolved_external_mask_under_north_up_data_raises(north_
     path, _, _, _, _ = north_up_files
 
     dataset = _load_imaging(path, orientation="north_up")
-    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     assert mask.rows_native is False
 
     with pytest.raises(aa.exc.OrientationException, match="never resolved"):
@@ -138,7 +138,7 @@ def test__array_apply_mask__north_up_mask_on_unresolved_load_raises(tmp_path, py
     if pyrows:
         header["PYROWS"] = "NATIVE"
     _write(tmp_path / "data.fits", 1.0 + np.arange(49.0).reshape(7, 7), header)
-    array = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=1.0)
+    array = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=1.0, orientation="native")
     assert orientation_util.sky_frame_from(array) == "unknown"
 
     with pytest.raises(aa.exc.OrientationException, match="north_up"):
@@ -245,7 +245,7 @@ def _north_up_mask():
 def test__mask__from_fits_records_frame(north_up_files):
     path, _, _, _, _ = north_up_files
 
-    assert aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE).sky_frame == "unknown"
+    assert aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native").sky_frame == "unknown"
 
     for orientation in ("north_up", "wcs"):
         mask = aa.Mask2D.from_fits(
@@ -360,7 +360,7 @@ def test__mask__resized_from_keeps_a_known_frame_and_resets_default_provenance(n
     assert north_up.rows_native is True
 
     # A default mask resizes exactly as before frames existed: row provenance reset to native.
-    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     assert external.rows_native is False
     resized = external.resized_from(new_shape=(5, 5))
     assert resized.rows_native is True

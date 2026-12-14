@@ -885,14 +885,16 @@ class Convolver:
         pixel_scales,
         origin=(0.0, 0.0),
         normalize: bool = False,
-        orientation: str = "native",
+        orientation: Optional[str] = None,
+        data=None,
     ) -> "Convolver":
         """
         Loads the Convolver from a .fits file.
 
         The ``orientation`` input maps the rows of the file to memory rows exactly as for ``Array2D.from_fits``
         (see ``autoarray.structures.arrays.orientation``), so a PSF loaded with the same ``orientation`` as its
-        image stays registered with it.
+        image stays registered with it. By default (``"wcs"``) a PSF with neither the ``PYROWS`` card nor a WCS is
+        refused unless ``data=`` is given, in which case it follows the row order of its data.
 
         Parameters
         ----------
@@ -909,7 +911,12 @@ class Convolver:
         normalize
             If True, the Convolver's array values are normalized such that they sum to 1.0.
         orientation
-            How the rows on disk map to memory rows: ``"native"`` (default), ``"north_up"`` or ``"wcs"``.
+            How the rows on disk map to memory rows: ``None`` (default, the configured default: ``"wcs"``),
+            ``"wcs"``, ``"native"`` or ``"north_up"``.
+        data
+            The ``Array2D`` the PSF belongs to (e.g. the loaded data). Under ``"wcs"`` a PSF with neither the
+            ``PYROWS`` card nor a WCS follows the data's row order; one with its own WCS is resolved from it (a PSF
+            is a stamp, so it is not checked against the data's pixel grid).
         """
 
         array = Array2D.from_fits(
@@ -918,6 +925,8 @@ class Convolver:
             pixel_scales=pixel_scales,
             origin=origin,
             orientation=orientation,
+            data=data,
+            _check_registered=False,
         )
 
         return Convolver(

@@ -412,6 +412,7 @@ def test__from_fits__output_to_fits__roundtrip_preserves_values_pixel_scales_and
         file_path=Path(test_data_path) / "3x3_ones.fits",
         hdu=0,
         pixel_scales=(1.0, 1.0),
+        orientation="native",
     )
 
     from autonerves.fitsable import output_to_fits
@@ -427,6 +428,7 @@ def test__from_fits__output_to_fits__roundtrip_preserves_values_pixel_scales_and
         hdu=0,
         pixel_scales=(1.0, 1.0),
         origin=(2.0, 2.0),
+        orientation="native",
     )
 
     assert (mask == np.ones((3, 3))).all()
@@ -450,6 +452,7 @@ def test__from_fits__with_resized_mask_shape__output_shape_matches_requested_sha
         hdu=0,
         pixel_scales=(1.0, 1.0),
         resized_mask_shape=resized_shape,
+        orientation="native",
     )
 
     assert mask.shape_native == resized_shape

@@ -128,7 +128,7 @@ def test__known_answer__north_up_file__source_lands_north_and_east(
 def test__known_answer__native__keeps_todays_mirrored_frame(north_up_files):
     path, _, _, _, _ = north_up_files
 
-    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     (y, x), _ = _peak_coordinate(array)
 
@@ -248,8 +248,13 @@ def test__wcs__refusals(tmp_path, header):
             file_path=tmp_path / "a.fits", pixel_scales=PIXEL_SCALE, orientation="wcs"
         )
 
-    # The default is never refused.
-    aa.Array2D.from_fits(file_path=tmp_path / "a.fits", pixel_scales=PIXEL_SCALE)
+    # The default is "wcs", so it is refused too; "native" never is.
+    with pytest.raises(aa.exc.OrientationException):
+        aa.Array2D.from_fits(file_path=tmp_path / "a.fits", pixel_scales=PIXEL_SCALE)
+
+    aa.Array2D.from_fits(
+        file_path=tmp_path / "a.fits", pixel_scales=PIXEL_SCALE, orientation="native"
+    )
 
 
 def test__unknown_orientation__raises(tmp_path):
@@ -305,19 +310,35 @@ def test__round_trip__library_written_file_reloads_unflipped_and_refuses_flip(
     )
     assert (np.asarray(reloaded_mask) == np.asarray(mask)).all()
 
-    for orientation in ("north_up", "wcs"):
-        with pytest.raises(aa.exc.OrientationException):
-            aa.Array2D.from_fits(
-                file_path=out / "data.fits",
-                pixel_scales=PIXEL_SCALE,
-                orientation=orientation,
-            )
-        with pytest.raises(aa.exc.OrientationException):
-            aa.Mask2D.from_fits(
-                file_path=out / "mask.fits",
-                pixel_scales=PIXEL_SCALE,
-                orientation=orientation,
-            )
+    # "north_up" would mirror a library-written file, so it is refused; "wcs" (the default) and "native" load it
+    # as stored.
+    with pytest.raises(aa.exc.OrientationException):
+        aa.Array2D.from_fits(
+            file_path=out / "data.fits",
+            pixel_scales=PIXEL_SCALE,
+            orientation="north_up",
+        )
+    with pytest.raises(aa.exc.OrientationException):
+        aa.Mask2D.from_fits(
+            file_path=out / "mask.fits",
+            pixel_scales=PIXEL_SCALE,
+            orientation="north_up",
+        )
+
+    for orientation in ("wcs", "native"):
+        array = aa.Array2D.from_fits(
+            file_path=out / "data.fits",
+            pixel_scales=PIXEL_SCALE,
+            orientation=orientation,
+        )
+        assert (array.native == dataset.data.native).all()
+        assert array.header.rows_flipped is False
+        reloaded_mask = aa.Mask2D.from_fits(
+            file_path=out / "mask.fits",
+            pixel_scales=PIXEL_SCALE,
+            orientation=orientation,
+        )
+        assert (np.asarray(reloaded_mask) == np.asarray(mask)).all()
 
     # The multi-HDU writer stamps every extension too.
     fits_imaging(dataset=dataset, file_path=out / "imaging.fits")
@@ -333,15 +354,16 @@ def test__round_trip__library_written_file_reloads_unflipped_and_refuses_flip(
 def test__legacy_file_without_card__default_load_is_unchanged(north_up_files):
     path, data, noise_map, psf, mask = north_up_files
 
-    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     assert np.array_equal(np.asarray(array.native.array), data)
     assert np.asarray(array.native.array).tobytes() == data.astype(float).tobytes()
 
-    loaded_mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    loaded_mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     assert np.array_equal(np.asarray(loaded_mask), mask.astype(bool))
 
     kernel = aa.Convolver.from_fits(
-        file_path=path / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE
+        file_path=path / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE,
+        orientation="native",
     )
     assert np.array_equal(np.asarray(kernel.kernel.native.array), psf)
 
@@ -522,21 +544,26 @@ def test__review_1__loads_work_without_the_autonerves_card_helpers(north_up_file
 
     path, data, noise_map, psf, mask = north_up_files
 
-    native = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    native = aa.Array2D.from_fits(
+        file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native"
+    )
     assert np.array_equal(np.asarray(native.native.array), data)
 
-    aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
-    aa.Convolver.from_fits(file_path=path / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE)
+    aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
+    aa.Convolver.from_fits(
+        file_path=path / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE, orientation="native"
+    )
     aa.Imaging.from_fits(
         data_path=path / "data.fits",
         noise_map_path=path / "noise_map.fits",
         psf_path=path / "psf.fits",
         pixel_scales=PIXEL_SCALE,
+        orientation="native",
     )
 
     # Round 2, finding 5: such an autonerves would save files without the card, so a reload could flip them a
-    # second time. The opt-in loads are refused instead.
-    for orientation in ("north_up", "wcs"):
+    # second time. The resolving loads, the default included, are refused instead.
+    for orientation in ("north_up", "wcs", None):
         with pytest.raises(aa.exc.OrientationException):
             aa.Array2D.from_fits(
                 file_path=path / "data.fits",
@@ -697,6 +724,7 @@ def test__review_4__small_datasets_cap_crops_the_covariance_with_the_data(tmp_pa
         noise_map_path=tmp_path / "noise_map.fits",
         pixel_scales=PIXEL_SCALE,
         noise_covariance_matrix=np.diag(1.0 + capped_ids),
+        orientation="native",
     )
     assert np.diag(dataset.noise_covariance_matrix) == pytest.approx(
         1.0 + np.asarray(dataset.data.native.array).ravel()
@@ -754,6 +782,7 @@ def test__review_6__array_over_sampling_refused_when_rows_flip(north_up_files):
         noise_map_path=path / "noise_map.fits",
         pixel_scales=PIXEL_SCALE,
         over_sample_size_lp=over_sample_size,
+        orientation="native",
     )
     aa.Imaging.from_fits(
         data_path=path / "data.fits",
@@ -809,7 +838,7 @@ def test__round2_4__mask_from_fits_default_reads_a_one_shot_stream(north_up_file
 
     stream = io.BytesIO((path / "mask.fits").read_bytes())
 
-    loaded = aa.Mask2D.from_fits(file_path=stream, pixel_scales=PIXEL_SCALE)
+    loaded = aa.Mask2D.from_fits(file_path=stream, pixel_scales=PIXEL_SCALE, orientation="native")
 
     assert np.array_equal(np.asarray(loaded).astype(float), mask)
 
@@ -1075,7 +1104,7 @@ def test__typed_writers__witness__native_load_of_external_file_writes_no_card(
     path, _, _, _, _ = north_up_files
 
     dataset = _load_imaging(path)
-    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     assert dataset.data.header.rows_native is False
     assert mask.rows_native is False
@@ -1151,7 +1180,7 @@ def test__typed_writers__witness__aa_output_to_fits_reads_array_provenance(
 ):
     path, _, _, _, _ = north_up_files
 
-    external = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    external = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     aa.output_to_fits(values=external.native, file_path=tmp_path / "out" / "copy.fits")
     aa.output_to_fits(values=external.native, file_path=tmp_path / "out" / "copy_native.fits", overwrite=True)
@@ -1199,7 +1228,7 @@ def test__typed_writers__library_written_copy_of_external_file_is_reloaded_nativ
 def test__typed_writers__negative_cd2_2_wcs_load_keeps_the_card(tmp_path):
     """
     Review finding 1: a WCS with negative CD2_2 resolves north-up with no flip. Its rows are native, so a copy
-    must carry the card and refuse a second flip, while a native reload leaves its pixels unchanged.
+    must carry the card and refuse a second flip, while every other reload leaves its pixels unchanged.
     """
     deg = PIXEL_SCALE / 3600.0
     header = _north_up_header(cd2_2=-deg)
@@ -1230,16 +1259,19 @@ def test__typed_writers__negative_cd2_2_wcs_load_keeps_the_card(tmp_path):
         assert _has_card(out / f"{name}.fits")
 
     for name in ("array", "data"):
-        for orientation in ("north_up", "wcs"):
-            with pytest.raises(aa.exc.OrientationException):
-                aa.Array2D.from_fits(
-                    file_path=out / f"{name}.fits",
-                    pixel_scales=PIXEL_SCALE,
-                    orientation=orientation,
-                )
+        with pytest.raises(aa.exc.OrientationException):
+            aa.Array2D.from_fits(
+                file_path=out / f"{name}.fits",
+                pixel_scales=PIXEL_SCALE,
+                orientation="north_up",
+            )
 
-        native = aa.Array2D.from_fits(file_path=out / f"{name}.fits", pixel_scales=PIXEL_SCALE)
-        assert (np.asarray(native.native.array) == values).all()
+        # The card beats the (copied) WCS: "wcs", the default and "native" all load the copy as stored.
+        for orientation in ("wcs", None, "native"):
+            reloaded = aa.Array2D.from_fits(
+                file_path=out / f"{name}.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+            )
+            assert (np.asarray(reloaded.native.array) == values).all()
 
 
 def test__typed_writers__mixed_bundles__each_component_declares_its_own_order(
@@ -1251,11 +1283,12 @@ def test__typed_writers__mixed_bundles__each_component_declares_its_own_order(
     """
     path, _, _, _, _ = north_up_files
 
-    external_data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    external_data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     external_noise = aa.Array2D.from_fits(
-        file_path=path / "noise_map.fits", pixel_scales=PIXEL_SCALE
+        file_path=path / "noise_map.fits", pixel_scales=PIXEL_SCALE,
+        orientation="native",
     )
-    external_psf = aa.Array2D.from_fits(file_path=path / "psf.fits", pixel_scales=PIXEL_SCALE)
+    external_psf = aa.Array2D.from_fits(file_path=path / "psf.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     library_data = aa.Array2D.no_mask(
         values=np.asarray(external_data.native.array), pixel_scales=PIXEL_SCALE
@@ -1386,7 +1419,7 @@ def test__typed_writers__provenance_survives_the_small_datasets_cap(
 def test__typed_writers__mask_from_fits_records_provenance(north_up_files, tmp_path):
     path, _, _, _, _ = north_up_files
 
-    assert aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE).rows_native is False
+    assert aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native").rows_native is False
 
     for orientation in ("north_up", "wcs"):
         assert (
@@ -1404,7 +1437,7 @@ def test__typed_writers__mask_from_fits_records_provenance(north_up_files, tmp_p
 
     # A file the library wrote reloads as native.
     assert (
-        aa.Mask2D.from_fits(file_path=tmp_path / "out" / "mask.fits", pixel_scales=PIXEL_SCALE).rows_native
+        aa.Mask2D.from_fits(file_path=tmp_path / "out" / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native").rows_native
         is True
     )
 
@@ -1414,7 +1447,7 @@ def test__typed_writers__mask_rows_native_survives_dict_round_trip(north_up_file
 
     path, _, _, _, _ = north_up_files
 
-    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
     assert external.rows_native is False
 
     reloaded = from_dict(to_dict(external))
@@ -1435,7 +1468,7 @@ def test__typed_writers__mask_rows_native_survives_pytree_flatten(north_up_files
     # NumPy-only (no JAX in unit tests): exercise the classmethods the registered JAX pytree delegates to.
     path, _, _, _, _ = north_up_files
 
-    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    external = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, orientation="native")
 
     leaves, aux_data = aa.Mask2D.instance_flatten(external)
 
@@ -1454,3 +1487,591 @@ def test__typed_writers__mask_rows_native_survives_pytree_flatten(north_up_files
 
     library = aa.Mask2D.all_false(shape_native=(2, 2), pixel_scales=1.0)
     assert aa.Mask2D.instance_unflatten(*reversed(aa.Mask2D.instance_flatten(library))).rows_native is True
+
+
+# --- North-up B: the default load is north-up (orientation="wcs") ----------------------------------------------
+
+
+def _push_default_orientation(monkeypatch, tmp_path, value):
+    """
+    Push a config whose `general.yaml` sets `fits: default_orientation: <value>`, restoring the config stack when
+    the test ends (`conf.instance.push` keeps earlier configs as fall-backs, so it must not leak).
+    """
+    from autonerves import conf
+
+    config_path = tmp_path / f"config_{value}"
+    config_path.mkdir()
+    (config_path / "general.yaml").write_text(f"fits:\n  default_orientation: {value}\n")
+
+    monkeypatch.setattr(conf.instance, "configs", list(conf.instance.configs))
+    conf.instance.push(new_path=str(config_path))
+
+
+def _bare_files(path):
+    """The north-up dataset with every header stripped: a dataset simulated by an older version."""
+    path.mkdir()
+    for name in ("data", "noise_map", "psf", "mask"):
+        values = fits.getdata(path.parent / f"{name}.fits")
+        _write(path / f"{name}.fits", values, fits.Header())
+    return path
+
+
+ESCAPE_HATCH_PHRASES = (
+    'orientation="native"',
+    "fits: {default_orientation: native}",
+    "config/general.yaml",
+    "a dataset simulated by an older version: delete its folder to re-simulate",
+)
+
+
+def test__default__no_argument_loads_north_up_file_with_plus_y_north_plus_x_west(north_up_files):
+    path, _, _, psf, mask = north_up_files
+
+    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    (y, x), (iy, ix) = _peak_coordinate(array)
+
+    # +y is north and +x is west, so east is -x.
+    assert y == pytest.approx(BLOB_NORTH, abs=1.0e-9)
+    assert x == pytest.approx(-BLOB_EAST, abs=1.0e-9)
+    assert array.native[iy - 1, ix] == 50.0
+    assert array.header.rows_flipped is True
+    assert array.header.sky_frame == "north_up"
+
+    # The imaging loader too: the WCS-less PSF follows the data, so its north wing is above the peak in memory.
+    dataset = aa.Imaging.from_fits(
+        data_path=path / "data.fits",
+        noise_map_path=path / "noise_map.fits",
+        psf_path=path / "psf.fits",
+        pixel_scales=PIXEL_SCALE,
+    )
+    assert dataset.sky_frame == "north_up"
+    kernel = np.asarray(dataset.psf.kernel.native.array)
+    assert kernel / kernel.sum() == pytest.approx(psf[::-1] / psf.sum())
+
+    loaded_mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+    assert np.array_equal(np.asarray(loaded_mask), mask[::-1].astype(bool))
+    assert loaded_mask.sky_frame == "north_up"
+
+
+def test__default__library_written_file_with_north_up_wcs_loads_as_stored(tmp_path):
+    header = _north_up_header()
+    header["PYROWS"] = "NATIVE"
+    values = np.arange(SHAPE[0] * SHAPE[1], dtype=float).reshape(SHAPE) + 1.0
+    _write(tmp_path / "data.fits", values, header)
+
+    for orientation in (None, "wcs", "native"):
+        array = aa.Array2D.from_fits(
+            file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+        )
+        assert np.asarray(array.native.array).tobytes() == values.tobytes()
+        assert array.header.rows_flipped is False
+        assert array.header.rows_native is True
+
+        mask = aa.Mask2D.from_fits(
+            file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+        )
+        assert mask.rows_native is True
+
+    with pytest.raises(aa.exc.OrientationException):
+        aa.Array2D.from_fits(
+            file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="north_up"
+        )
+
+
+def test__default__bare_file_is_refused_with_the_escape_hatches(north_up_files):
+    path = _bare_files(north_up_files[0] / "bare")
+
+    loads = (
+        lambda: aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE),
+        lambda: aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE),
+        lambda: aa.Convolver.from_fits(file_path=path / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE),
+        lambda: aa.Imaging.from_fits(
+            data_path=path / "data.fits",
+            noise_map_path=path / "noise_map.fits",
+            psf_path=path / "psf.fits",
+            pixel_scales=PIXEL_SCALE,
+        ),
+    )
+
+    for load in loads:
+        with pytest.raises(aa.exc.OrientationException) as e:
+            load()
+        for phrase in ESCAPE_HATCH_PHRASES:
+            assert phrase in str(e.value)
+
+
+def test__native__and_the_native_config_option_are_byte_identical_to_the_file(
+    north_up_files, tmp_path, monkeypatch
+):
+    path, data, noise_map, psf, mask = north_up_files
+    bare = _bare_files(path / "bare")
+
+    def loads(directory, orientation):
+        dataset = aa.Imaging.from_fits(
+            data_path=directory / "data.fits",
+            noise_map_path=directory / "noise_map.fits",
+            psf_path=directory / "psf.fits",
+            pixel_scales=PIXEL_SCALE,
+            orientation=orientation,
+        )
+        return [
+            np.asarray(
+                aa.Array2D.from_fits(
+                    file_path=directory / "data.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+                ).native.array
+            ).tobytes(),
+            np.asarray(
+                aa.Mask2D.from_fits(
+                    file_path=directory / "mask.fits", pixel_scales=PIXEL_SCALE, orientation=orientation
+                )
+            ).tobytes(),
+            np.asarray(
+                aa.Convolver.from_fits(
+                    file_path=directory / "psf.fits", hdu=0, pixel_scales=PIXEL_SCALE, orientation=orientation
+                ).kernel.native.array
+            ).tobytes(),
+            np.asarray(dataset.data.native.array).tobytes(),
+            np.asarray(dataset.noise_map.native.array).tobytes(),
+            np.asarray(dataset.psf.kernel.native.array).tobytes(),
+        ]
+
+    # The rows exactly as stored on disk (the imaging PSF is normalised, so it is compared with the native load).
+    expected = [
+        data.astype(float).tobytes(),
+        mask.astype(bool).tobytes(),
+        psf.astype(float).tobytes(),
+        data.astype(float).tobytes(),
+        noise_map.astype(float).tobytes(),
+    ]
+
+    native = {directory: loads(directory, "native") for directory in (path, bare)}
+
+    for directory in (path, bare):
+        assert native[directory][:5] == expected
+
+    _push_default_orientation(monkeypatch, tmp_path, "native")
+
+    for directory in (path, bare):
+        assert loads(directory, None) == native[directory]
+
+
+def test__config__north_up_cannot_be_the_default(north_up_files, tmp_path, monkeypatch):
+    path = north_up_files[0]
+
+    _push_default_orientation(monkeypatch, tmp_path, "north_up")
+
+    with pytest.raises(aa.exc.OrientationException, match="north_up"):
+        aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    # An explicit argument does not read the default.
+    aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
+
+
+def test__explicit_wcs_equals_the_default(north_up_files, tmp_path):
+    path = north_up_files[0]
+
+    stamped = tmp_path / "stamped.fits"
+    header = _north_up_header()
+    header["PYROWS"] = "NATIVE"
+    _write(stamped, fits.getdata(path / "data.fits"), header)
+
+    for file_path in (path / "data.fits", path / "mask.fits", stamped):
+        default = aa.Array2D.from_fits(file_path=file_path, pixel_scales=PIXEL_SCALE)
+        wcs = aa.Array2D.from_fits(file_path=file_path, pixel_scales=PIXEL_SCALE, orientation="wcs")
+        assert np.asarray(default.native.array).tobytes() == np.asarray(wcs.native.array).tobytes()
+        assert default.header.rows_flipped == wcs.header.rows_flipped
+        assert default.header.sky_frame == wcs.header.sky_frame
+
+    default = aa.Imaging.from_fits(
+        data_path=path / "data.fits",
+        noise_map_path=path / "noise_map.fits",
+        psf_path=path / "psf.fits",
+        pixel_scales=PIXEL_SCALE,
+    )
+    wcs = _load_imaging(path, orientation="wcs")
+    for name in ("data", "noise_map"):
+        assert np.array_equal(
+            np.asarray(getattr(default, name).native.array), np.asarray(getattr(wcs, name).native.array)
+        )
+    assert np.array_equal(
+        np.asarray(default.psf.kernel.native.array), np.asarray(wcs.psf.kernel.native.array)
+    )
+
+
+def test__data_keyword__wcs_less_q1_style_mask_follows_its_data(north_up_files, tmp_path):
+    """
+    A Euclid Q1-style mask: a bare array with no header, drawn on the data's grid in the file's row order. Alone it
+    is refused; with `data=` it follows the data's row order and frame, and masks the same sky pixels.
+    """
+    path, _, _, psf, mask = north_up_files
+    _write(tmp_path / "q1_mask.fits", mask, fits.Header())
+    _write(tmp_path / "q1_psf.fits", psf, fits.Header())
+
+    dataset = aa.Imaging.from_fits(
+        data_path=path / "data.fits",
+        noise_map_path=path / "noise_map.fits",
+        pixel_scales=PIXEL_SCALE,
+    )
+
+    with pytest.raises(aa.exc.OrientationException):
+        aa.Mask2D.from_fits(file_path=tmp_path / "q1_mask.fits", pixel_scales=PIXEL_SCALE)
+
+    q1_mask = aa.Mask2D.from_fits(
+        file_path=tmp_path / "q1_mask.fits", pixel_scales=PIXEL_SCALE, data=dataset.data
+    )
+    wcs_mask = aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE)
+
+    assert np.array_equal(np.asarray(q1_mask), np.asarray(wcs_mask))
+    assert q1_mask.sky_frame == "north_up"
+    assert q1_mask.rows_native is True
+
+    masked = dataset.apply_mask(mask=q1_mask)
+    (y, x), _ = _peak_coordinate(masked.data)
+    assert y == pytest.approx(BLOB_NORTH, abs=1.0e-9)
+    assert x == pytest.approx(-BLOB_EAST, abs=1.0e-9)
+
+    # A standalone PSF or array follows its data the same way.
+    kernel = aa.Convolver.from_fits(
+        file_path=tmp_path / "q1_psf.fits", hdu=0, pixel_scales=PIXEL_SCALE, data=dataset.data
+    )
+    assert np.array_equal(np.asarray(kernel.kernel.native.array), psf[::-1])
+
+    array = aa.Array2D.from_fits(
+        file_path=tmp_path / "q1_mask.fits", pixel_scales=PIXEL_SCALE, data=dataset.data
+    )
+    assert array.header.rows_flipped is True
+    assert array.header.sky_frame == "north_up"
+
+    # Following library-written data (loaded as stored) keeps the mask's rows as stored.
+    stamped = tmp_path / "stamped.fits"
+    stamped_header = fits.Header()
+    stamped_header["PYROWS"] = "NATIVE"
+    _write(stamped, fits.getdata(path / "data.fits"), stamped_header)
+    stamped_data = aa.Array2D.from_fits(file_path=stamped, pixel_scales=PIXEL_SCALE)
+
+    follows_stamped = aa.Mask2D.from_fits(
+        file_path=tmp_path / "q1_mask.fits", pixel_scales=PIXEL_SCALE, data=stamped_data
+    )
+    assert np.array_equal(np.asarray(follows_stamped), mask.astype(bool))
+
+
+def test__data_keyword__companion_with_its_own_wcs_is_checked_against_the_data(north_up_files, tmp_path):
+    path, _, _, _, mask = north_up_files
+
+    data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    # Offset by one pixel on the sky: refused.
+    offset = _north_up_header()
+    offset["CRPIX1"] += 1.0
+    _write(tmp_path / "offset_mask.fits", mask, offset)
+
+    with pytest.raises(aa.exc.OrientationException, match="away from the data"):
+        aa.Mask2D.from_fits(file_path=tmp_path / "offset_mask.fits", pixel_scales=PIXEL_SCALE, data=data)
+
+    # Card-less with its own WCS, while the data carries the card: refused.
+    stamped_header = _north_up_header()
+    stamped_header["PYROWS"] = "NATIVE"
+    _write(tmp_path / "stamped.fits", fits.getdata(path / "data.fits"), stamped_header)
+    stamped_data = aa.Array2D.from_fits(file_path=tmp_path / "stamped.fits", pixel_scales=PIXEL_SCALE)
+
+    with pytest.raises(aa.exc.OrientationException, match="cannot be related"):
+        aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, data=stamped_data)
+
+
+def test__interferometer__primary_beam_follows_the_default_and_native_is_unchanged(
+    tmp_path, mask_2d_7x7
+):
+    from autoarray.dataset.interferometer.primary_beam import primary_beam_gaussian_from
+
+    beam = np.asarray(
+        primary_beam_gaussian_from(
+            mask=mask_2d_7x7, frequency_hz=1.0e11, dish_diameter_m=12.0, centre=(1.0, 0.5)
+        ).native.array
+    )
+
+    rng = np.random.default_rng(1)
+    visibilities = rng.normal(size=(7, 2))
+    uv = rng.normal(size=(7, 2)) * 1.0e4
+
+    _write(tmp_path / "data.fits", visibilities, fits.Header())
+    _write(tmp_path / "noise_map.fits", np.ones((7, 2)), fits.Header())
+    _write(tmp_path / "uv_wavelengths.fits", uv, fits.Header())
+
+    header = _north_up_header()
+    header["CRPIX1"], header["CRPIX2"] = 4.0, 4.0
+    _write(tmp_path / "beam_wcs.fits", beam, header)
+    _write(tmp_path / "beam_bare.fits", beam, fits.Header())
+
+    def load(beam_name, orientation=None):
+        return aa.Interferometer.from_fits(
+            data_path=tmp_path / "data.fits",
+            noise_map_path=tmp_path / "noise_map.fits",
+            uv_wavelengths_path=tmp_path / "uv_wavelengths.fits",
+            real_space_mask=mask_2d_7x7,
+            primary_beam_path=tmp_path / beam_name,
+            transformer_class=aa.TransformerDFT,
+            orientation=orientation,
+        )
+
+    # North-up WCS: flipped by default; the visibility tables are untouched.
+    dataset = load("beam_wcs.fits")
+    assert np.array_equal(np.asarray(dataset.primary_beam), beam[::-1])
+    assert np.array_equal(np.asarray(dataset.uv_wavelengths), uv)
+
+    with pytest.raises(aa.exc.OrientationException):
+        load("beam_bare.fits")
+
+    for name in ("beam_wcs.fits", "beam_bare.fits"):
+        native = load(name, orientation="native")
+        assert np.asarray(native.primary_beam).tobytes() == beam.tobytes()
+
+
+# --- North-up B review: registration on resized data, unresolved data, streams, YAML snippet --------------------
+
+
+def _tan_header(shape, crpix, cd2_2_sign=1.0):
+    """An unrotated, east-left TAN WCS for an image of ``shape`` (ny, nx) with the given (CRPIX1, CRPIX2)."""
+    deg = PIXEL_SCALE / 3600.0
+    header = fits.Header()
+    header["CTYPE1"] = "RA---TAN"
+    header["CTYPE2"] = "DEC--TAN"
+    header["CRVAL1"] = 150.0
+    header["CRVAL2"] = 2.0
+    header["CRPIX1"] = float(crpix[0])
+    header["CRPIX2"] = float(crpix[1])
+    header["CD1_1"] = -deg
+    header["CD1_2"] = 0.0
+    header["CD2_1"] = 0.0
+    header["CD2_2"] = cd2_2_sign * deg
+    return header
+
+
+def _disk_block_start(ny, nx, new_shape, rows_flipped):
+    """
+    The disk (row, column) of the first stored pixel of the block a centre resize to ``new_shape`` keeps, worked
+    out from the window on the memory rows (flipped on load when ``rows_flipped``) independently of the library.
+    """
+    y0 = ny // 2 - new_shape[0] // 2
+    x0 = nx // 2 - new_shape[1] // 2
+    row = ny - y0 - new_shape[0] if rows_flipped else y0
+    return row, x0
+
+
+@pytest.mark.parametrize("cd2_2_sign", [1.0, -1.0])
+@pytest.mark.parametrize(
+    "shape, new_shape",
+    [((9, 9), (5, 5)), ((10, 10), (6, 6)), ((10, 9), (5, 4)), ((9, 9), (11, 12))],
+)
+def test__review_b1__mask_on_resized_data_is_registered_against_the_kept_pixels(
+    tmp_path, shape, new_shape, cd2_2_sign
+):
+    ny, nx = shape
+    crpix = ((nx + 1) / 2.0, (ny + 1) / 2.0)
+    rows_flipped = cd2_2_sign > 0
+
+    _write(tmp_path / "data.fits", np.arange(ny * nx, dtype=float).reshape(shape), _tan_header(shape, crpix, cd2_2_sign))
+    data = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE)
+    assert data.header.rows_flipped is rows_flipped
+    resized = data.resized_from(new_shape=new_shape)
+
+    row, col = _disk_block_start(ny, nx, new_shape, rows_flipped)
+    mask_values = np.zeros(new_shape)
+
+    # A mask cut from the same grid as the kept pixels: accepted.
+    _write(tmp_path / "cut.fits", mask_values, _tan_header(new_shape, (crpix[0] - col, crpix[1] - row), cd2_2_sign))
+    aa.Mask2D.from_fits(file_path=tmp_path / "cut.fits", pixel_scales=PIXEL_SCALE, data=resized)
+
+    # The same mask with the source's CRPIX unchanged (displaced unless nothing was cut): refused.
+    if (row, col) != (0, 0):
+        _write(tmp_path / "stale.fits", mask_values, _tan_header(new_shape, crpix, cd2_2_sign))
+        with pytest.raises(aa.exc.OrientationException, match="away from the data"):
+            aa.Mask2D.from_fits(file_path=tmp_path / "stale.fits", pixel_scales=PIXEL_SCALE, data=resized)
+
+    # A full-size mask matching the data, resized on load to the data's new shape: accepted.
+    _write(tmp_path / "full.fits", np.zeros(shape), _tan_header(shape, crpix, cd2_2_sign))
+    aa.Mask2D.from_fits(
+        file_path=tmp_path / "full.fits",
+        pixel_scales=PIXEL_SCALE,
+        data=resized,
+        resized_mask_shape=new_shape,
+    )
+
+    # A full-size mask one pixel off, resized on load: refused.
+    _write(tmp_path / "full_off.fits", np.zeros(shape), _tan_header(shape, (crpix[0] + 1.0, crpix[1]), cd2_2_sign))
+    with pytest.raises(aa.exc.OrientationException, match="away from the data"):
+        aa.Mask2D.from_fits(
+            file_path=tmp_path / "full_off.fits",
+            pixel_scales=PIXEL_SCALE,
+            data=resized,
+            resized_mask_shape=new_shape,
+        )
+
+
+def test__review_b1__review_case__9x9_cropped_to_5x5(tmp_path):
+    """The reviewer's case: a north-up 9x9 TAN image at CRPIX (5, 5), centre-cropped to 5x5."""
+    _write(tmp_path / "data.fits", np.ones((9, 9)), _tan_header((9, 9), (5, 5)))
+    data = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE)
+    resized = data.resized_from(new_shape=(5, 5))
+
+    _write(tmp_path / "displaced.fits", np.zeros((5, 5)), _tan_header((5, 5), (5, 5)))
+    with pytest.raises(aa.exc.OrientationException, match="away from the data"):
+        aa.Mask2D.from_fits(file_path=tmp_path / "displaced.fits", pixel_scales=PIXEL_SCALE, data=resized)
+
+    _write(tmp_path / "centred.fits", np.zeros((5, 5)), _tan_header((5, 5), (3, 3)))
+    aa.Mask2D.from_fits(file_path=tmp_path / "centred.fits", pixel_scales=PIXEL_SCALE, data=resized)
+
+    # A companion array is checked the same way.
+    with pytest.raises(aa.exc.OrientationException, match="away from the data"):
+        aa.Array2D.from_fits(file_path=tmp_path / "displaced.fits", pixel_scales=PIXEL_SCALE, data=resized)
+    aa.Array2D.from_fits(file_path=tmp_path / "centred.fits", pixel_scales=PIXEL_SCALE, data=resized)
+
+
+def test__review_b1__unrecorded_crop_is_refused_as_stale(tmp_path):
+    _write(tmp_path / "data.fits", np.ones((9, 9)), _tan_header((9, 9), (5, 5)))
+    data = aa.Array2D.from_fits(file_path=tmp_path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    # Rebuilt at another shape with the source header, but no record of where it was cut.
+    stale = aa.Array2D.no_mask(
+        values=np.asarray(data.native.array)[2:7, 2:7], pixel_scales=PIXEL_SCALE, header=data.header
+    )
+
+    _write(tmp_path / "centred.fits", np.zeros((5, 5)), _tan_header((5, 5), (3, 3)))
+    with pytest.raises(aa.exc.OrientationException, match="was not recorded"):
+        aa.Mask2D.from_fits(file_path=tmp_path / "centred.fits", pixel_scales=PIXEL_SCALE, data=stale)
+
+
+def _psf_with_off_centre_wing():
+    psf = np.full((5, 5), 0.01)
+    psf[2, 2] = 1.0
+    psf[3, 1] = 0.5  # one row above and one column left of the peak on disk: not symmetric under a row flip
+    return psf
+
+
+def test__review_b2__own_wcs_psf_with_native_data_is_refused(north_up_files, tmp_path):
+    path, _, _, _, _ = north_up_files
+    psf = _psf_with_off_centre_wing()
+    _write(tmp_path / "psf_wcs.fits", psf, _tan_header((5, 5), (3, 3)))
+
+    data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
+    assert data.header.sky_frame == "unknown"
+
+    with pytest.raises(aa.exc.OrientationException, match="never resolved"):
+        aa.Convolver.from_fits(file_path=tmp_path / "psf_wcs.fits", hdu=0, pixel_scales=PIXEL_SCALE, data=data)
+
+    with pytest.raises(aa.exc.OrientationException, match="never resolved"):
+        aa.Mask2D.from_fits(file_path=path / "mask.fits", pixel_scales=PIXEL_SCALE, data=data)
+
+    # The guidance works: native for both keeps the wing where it is stored, as the data is.
+    kernel = aa.Convolver.from_fits(
+        file_path=tmp_path / "psf_wcs.fits", hdu=0, pixel_scales=PIXEL_SCALE, orientation="native"
+    )
+    assert np.array_equal(np.asarray(kernel.kernel.native.array), psf)
+
+
+def test__review_b2__imaging_refuses_native_data_with_a_flipped_psf(north_up_files, tmp_path):
+    path, _, _, _, _ = north_up_files
+    psf = _psf_with_off_centre_wing()
+    _write(tmp_path / "psf_wcs.fits", psf, _tan_header((5, 5), (3, 3)))
+
+    data = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE, orientation="native")
+    noise_map = aa.Array2D.from_fits(
+        file_path=path / "noise_map.fits", pixel_scales=PIXEL_SCALE, orientation="native"
+    )
+
+    flipped_psf = aa.Convolver.from_fits(file_path=tmp_path / "psf_wcs.fits", hdu=0, pixel_scales=PIXEL_SCALE)
+    assert np.array_equal(np.asarray(flipped_psf.kernel.native.array), psf[::-1])
+
+    with pytest.raises(aa.exc.OrientationException, match="mirrored"):
+        aa.Imaging(data=data, noise_map=noise_map, psf=flipped_psf)
+
+    native_psf = aa.Convolver.from_fits(
+        file_path=tmp_path / "psf_wcs.fits", hdu=0, pixel_scales=PIXEL_SCALE, orientation="native"
+    )
+    dataset = aa.Imaging(data=data, noise_map=noise_map, psf=native_psf)
+    kernel = np.asarray(dataset.psf.kernel.native.array)
+    assert kernel / kernel.sum() == pytest.approx(psf / psf.sum())
+
+
+def test__review_b4__primary_beam_reads_from_a_one_shot_stream(tmp_path, mask_2d_7x7):
+    import io
+
+    beam = np.arange(49, dtype=float).reshape(7, 7) + 1.0
+    _write(tmp_path / "data.fits", np.ones((7, 2)), fits.Header())
+    _write(tmp_path / "noise_map.fits", np.ones((7, 2)), fits.Header())
+    _write(tmp_path / "uv_wavelengths.fits", np.ones((7, 2)) * 1.0e4, fits.Header())
+
+    header = _tan_header((7, 7), (4, 4))
+
+    def stream(values, hdr):
+        buffer = io.BytesIO()
+        fits.PrimaryHDU(values, header=hdr).writeto(buffer)
+        buffer.seek(0)
+        return buffer
+
+    def load(beam_stream, orientation=None):
+        return aa.Interferometer.from_fits(
+            data_path=tmp_path / "data.fits",
+            noise_map_path=tmp_path / "noise_map.fits",
+            uv_wavelengths_path=tmp_path / "uv_wavelengths.fits",
+            real_space_mask=mask_2d_7x7,
+            primary_beam_path=beam_stream,
+            transformer_class=aa.TransformerDFT,
+            orientation=orientation,
+        )
+
+    default = load(stream(beam, header))
+    assert np.array_equal(np.asarray(default.primary_beam), beam[::-1])
+
+    native = load(stream(beam, header), orientation="native")
+    assert np.asarray(native.primary_beam).tobytes() == beam.tobytes()
+
+
+def test__review_b5__suggested_config_line_is_valid_yaml(north_up_files, tmp_path, monkeypatch):
+    import re
+
+    import yaml
+
+    path = _bare_files(north_up_files[0] / "bare")
+
+    with pytest.raises(aa.exc.OrientationException) as e:
+        aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+
+    snippets = re.findall(r"`(fits:[^`]*)`", str(e.value))
+    assert snippets
+
+    for snippet in snippets:
+        assert yaml.safe_load(snippet) == {"fits": {"default_orientation": "native"}}
+
+    # Pasted into a workspace's general.yaml, it makes every load native.
+    from autonerves import conf
+
+    config_path = tmp_path / "config_snippet"
+    config_path.mkdir()
+    (config_path / "general.yaml").write_text(snippets[0] + "\n")
+    monkeypatch.setattr(conf.instance, "configs", list(conf.instance.configs))
+    conf.instance.push(new_path=str(config_path))
+
+    array = aa.Array2D.from_fits(file_path=path / "data.fits", pixel_scales=PIXEL_SCALE)
+    assert np.array_equal(np.asarray(array.native.array), fits.getdata(path / "data.fits"))
+
+
+def test__review_b_extra__wcs_less_array_following_stamped_data_keeps_the_card(north_up_files, tmp_path):
+    path, _, _, _, mask = north_up_files
+
+    stamped_header = fits.Header()
+    stamped_header["PYROWS"] = "NATIVE"
+    _write(tmp_path / "stamped.fits", fits.getdata(path / "data.fits"), stamped_header)
+    _write(tmp_path / "bare.fits", mask, fits.Header())
+
+    stamped_data = aa.Array2D.from_fits(file_path=tmp_path / "stamped.fits", pixel_scales=PIXEL_SCALE)
+    follower = aa.Array2D.from_fits(file_path=tmp_path / "bare.fits", pixel_scales=PIXEL_SCALE, data=stamped_data)
+
+    assert follower.header.rows_native is True
+    assert orientation_util.rows_native_from(follower) is True
+
+    aa.output_to_fits(values=follower.native, file_path=tmp_path / "copy.fits")
+    assert _has_card(tmp_path / "copy.fits")
+
+    reloaded = aa.Array2D.from_fits(file_path=tmp_path / "copy.fits", pixel_scales=PIXEL_SCALE)
+    assert np.array_equal(np.asarray(reloaded.native.array), mask)

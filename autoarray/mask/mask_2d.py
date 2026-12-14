@@ -4,7 +4,7 @@ import os
 from enum import Enum
 import numpy as np
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, List, Tuple, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
 from autonerves import cached_property
 
@@ -743,14 +743,18 @@ class Mask2D(Mask):
         origin: Tuple[float, float] = (0.0, 0.0),
         resized_mask_shape: Tuple[int, int] = None,
         invert: bool = False,
-        orientation: str = "native",
+        orientation: Optional[str] = None,
+        data=None,
     ) -> "Mask2D":
         """
         Load a ``Mask2D`` from a 2D boolean array stored in a ``.fits`` file.
 
         The ``orientation`` input maps the rows of the file to memory rows exactly as for ``Array2D.from_fits``
         (see ``autoarray.structures.arrays.orientation``), so a mask loaded with the same ``orientation`` as its
-        image has its rows running the same way. Any row flip is applied before ``resized_mask_shape``.
+        image has its rows running the same way. Any row flip is applied before ``resized_mask_shape``. By default
+        (``"wcs"``) a mask written by PyAutoArray loads as stored and one with a WCS is resolved from it; a mask with
+        neither (e.g. one drawn on a cut-out with no header) is refused unless ``data=`` is given, in which case it
+        follows the row order and sky frame of its data.
 
         The orientation fixes the direction of the rows only, not registration: a mask file whose WCS is offset from
         the image's (a different cut-out or ``CRPIX``) still loads, and would mask the wrong sky pixels. Cut the mask
@@ -774,8 +778,14 @@ class Mask2D(Mask):
             If `True`, the `bool`'s of the loaded mask are inverted, so `False` entries become `True`
             and vice versa.
         orientation
-            How the rows on disk map to memory rows: ``"native"`` (default, rows as stored), ``"north_up"`` (a
-            standard-order FITS with north up; rows are flipped) or ``"wcs"`` (the file's CD matrix decides).
+            How the rows on disk map to memory rows: ``None`` (default, the configured default: ``"wcs"``, the
+            file's card or WCS decides), ``"wcs"``, ``"native"`` (rows as stored) or ``"north_up"`` (a
+            standard-order FITS with north up; rows are flipped).
+        data
+            The ``Array2D`` the mask belongs to (e.g. the loaded data, or ``dataset.data``). Under ``"wcs"`` a mask
+            with neither the ``PYROWS`` card nor a WCS follows the data's row order and sky frame; one with its own
+            WCS is resolved from it and must sit on the data's pixel grid. Ignored by ``"native"`` and
+            ``"north_up"``.
 
         Returns
         -------
@@ -794,9 +804,20 @@ class Mask2D(Mask):
             mask = ndarray_via_hdu_from(hdu_list[hdu])
             header = hdu_list[hdu].header.copy()
 
+        orientation = orientation_util.resolve_orientation(orientation)
+
         rows_flipped, sky_frame = orientation_util.rows_flipped_and_sky_frame_from(
             orientation=orientation,
             header=header,
+            data=data,
+        )
+
+        # A mask that followed its data has rows resolved with it, like the data's.
+        followed_data = (
+            data is not None
+            and orientation == orientation_util.ORIENTATION_WCS
+            and not orientation_util.rows_are_native_from(header)
+            and orientation_util.celestial_wcs_from(header) is None
         )
 
         if rows_flipped:
@@ -811,8 +832,40 @@ class Mask2D(Mask):
             origin=origin,
         )
 
+        # Where the mask's memory pixel (0, 0) sits on its file's pixel grid, followed through the resize, so a
+        # mask with its own WCS is checked against the data's pixels as both finally are.
+        check_registered = data is not None and orientation_util.resolved_by_own_wcs(
+            orientation, header
+        )
+
+        if check_registered:
+            disk_pixel_origin = orientation_util.disk_pixel_origin_from(
+                header_hdu_obj=header,
+                rows_flipped=rows_flipped,
+                shape_native=mask.shape_native,
+                name="mask",
+            )
+
         if resized_mask_shape is not None:
+            if check_registered:
+                disk_pixel_origin = orientation_util.disk_pixel_origin_shifted_from(
+                    disk_pixel_origin=disk_pixel_origin,
+                    rows_flipped=rows_flipped,
+                    memory_offset=orientation_util.resized_memory_offset_from(
+                        shape_native=mask.shape_native, new_shape=resized_mask_shape
+                    ),
+                )
             mask = mask.resized_from(new_shape=resized_mask_shape)
+
+        if check_registered:
+            orientation_util.check_companion_follows_data(
+                data=data,
+                companion_header=header,
+                companion_rows_flipped=rows_flipped,
+                companion_shape_native=mask.shape_native,
+                name="mask",
+                companion_disk_pixel_origin=disk_pixel_origin,
+            )
 
         # Row provenance, read by the FITS writers (``orientation.rows_native_from``): native when the orientation
         # was resolved on load or the file carries ``PYROWS = 'NATIVE'``; not native for a ``"native"`` load of a
@@ -820,6 +873,7 @@ class Mask2D(Mask):
         mask.rows_native = bool(
             sky_frame != orientation_util.SKY_FRAME_UNKNOWN
             or orientation_util.rows_are_native_from(header)
+            or (followed_data and getattr(data.header, "rows_native", False))
         )
         mask.sky_frame = sky_frame
 
