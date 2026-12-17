@@ -897,9 +897,57 @@ class AbstractInversion:
 
         return source_quantity_dict
 
-    @property
-    def mapped_reconstructed_operated_data_dict(self) -> Dict[LinearObj, Array2D]:
+    def mapped_reconstructed_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict[LinearObj, Array2D]:
+        """
+        The image of every linear object (without the data's operator, e.g. the PSF convolution) for an input
+        `reconstruction`, which need not be this inversion's own solution.
+
+        A joint inversion of many datasets (`aa.JointInversion`) uses this to map its joint solution to each dataset.
+
+        Parameters
+        ----------
+        reconstruction
+            The values of every linear object's parameters, in the order of `linear_obj_list`.
+        """
         raise NotImplementedError
+
+    def mapped_reconstructed_operated_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict[LinearObj, Union[Array2D, Visibilities]]:
+        """
+        The model data of every linear object (with the data's operator, e.g. the PSF convolution or Fourier
+        transform) for an input `reconstruction`, which need not be this inversion's own solution.
+
+        Parameters
+        ----------
+        reconstruction
+            The values of every linear object's parameters, in the order of `linear_obj_list`.
+        """
+        raise NotImplementedError
+
+    @property
+    def mapped_reconstructed_data_dict(self) -> Dict[LinearObj, Array2D]:
+        """
+        The image of every linear object for this inversion's `reconstruction` (see
+        `mapped_reconstructed_data_dict_from`).
+        """
+        return self.mapped_reconstructed_data_dict_from(
+            reconstruction=self.reconstruction
+        )
+
+    @property
+    def mapped_reconstructed_operated_data_dict(
+        self,
+    ) -> Dict[LinearObj, Union[Array2D, Visibilities]]:
+        """
+        The model data of every linear object for this inversion's `reconstruction` (see
+        `mapped_reconstructed_operated_data_dict_from`).
+        """
+        return self.mapped_reconstructed_operated_data_dict_from(
+            reconstruction=self.reconstruction
+        )
 
     @property
     def mapped_reconstructed_data(self) -> Union[Array2D, Visibilities]:

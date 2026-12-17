@@ -101,6 +101,7 @@ class InversionImagingMapping(AbstractInversionImaging):
 
     def _mapped_reconstructed_data_dict_from(
         self,
+        reconstruction,
         mapping_matrix_list,
     ) -> Dict["LinearObj", "Array2D"]:
         """
@@ -110,7 +111,7 @@ class InversionImagingMapping(AbstractInversionImaging):
         mapped_reconstructed_data_dict = {}
 
         reconstruction_dict = self.source_quantity_dict_from(
-            source_quantity=self.reconstruction
+            source_quantity=reconstruction
         )
 
         for index, linear_obj in enumerate(self.linear_obj_list):
@@ -135,8 +136,9 @@ class InversionImagingMapping(AbstractInversionImaging):
 
         return mapped_reconstructed_data_dict
 
-    @property
-    def mapped_reconstructed_data_dict(self) -> Dict["LinearObj", "Array2D"]:
+    def mapped_reconstructed_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict["LinearObj", "Array2D"]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
         linear object (e.g. their `mapping_matrix`) are combined into single ndarrays via stacking. This does not track
@@ -163,11 +165,13 @@ class InversionImagingMapping(AbstractInversionImaging):
             individual mapper (in the image-plane).
         """
         return self._mapped_reconstructed_data_dict_from(
-            mapping_matrix_list=self.mapping_matrix_list
+            reconstruction=reconstruction,
+            mapping_matrix_list=self.mapping_matrix_list,
         )
 
-    @property
-    def mapped_reconstructed_operated_data_dict(self) -> Dict["LinearObj", "Array2D"]:
+    def mapped_reconstructed_operated_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict["LinearObj", "Array2D"]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
         linear object (e.g. their `mapping_matrix`) are combined into single ndarrays via stacking. This does not track
@@ -194,5 +198,6 @@ class InversionImagingMapping(AbstractInversionImaging):
             individual mapper (in the image-plane).
         """
         return self._mapped_reconstructed_data_dict_from(
-            mapping_matrix_list=self.operated_mapping_matrix_list
+            reconstruction=reconstruction,
+            mapping_matrix_list=self.operated_mapping_matrix_list,
         )

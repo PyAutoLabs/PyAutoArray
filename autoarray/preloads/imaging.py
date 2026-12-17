@@ -2,7 +2,12 @@ from autoarray.preloads.abstract import AbstractPreloads
 
 
 class PreloadsImaging(AbstractPreloads):
-    def __init__(self, source_plane_mesh_grid=None, image_plane_mesh_grid=None):
+    def __init__(
+        self,
+        source_plane_mesh_grid=None,
+        image_plane_mesh_grid=None,
+        source_plane_mesh_grid_relocated: bool = False,
+    ):
         """
         Preloaded quantities for an imaging fit / inversion (see `AbstractPreloads`).
 
@@ -28,8 +33,13 @@ class PreloadsImaging(AbstractPreloads):
             `AbstractPreloads`.
         image_plane_mesh_grid
             Its image-plane counterpart in the lead exposure's frame. See `AbstractPreloads`.
+        source_plane_mesh_grid_relocated
+            Whether `source_plane_mesh_grid` has already been relocated against the border of the dataset it was
+            computed from. If `True`, consumers pass `relocate_mesh_grid=False` to `AbstractMesh.interpolator_from`, so
+            every dataset uses identical mesh vertices.
         """
         super().__init__(
             source_plane_mesh_grid=source_plane_mesh_grid,
             image_plane_mesh_grid=image_plane_mesh_grid,
+            source_plane_mesh_grid_relocated=source_plane_mesh_grid_relocated,
         )

@@ -698,6 +698,7 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
     def _mapped_reconstructed_data_dict_from(
         self,
         *,
+        reconstruction: np.ndarray,
         use_operated_for_linear_func: bool,
     ) -> Dict["LinearObj", "Array2D"]:
         """
@@ -709,7 +710,7 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         mapped_dict: Dict["LinearObj", "Array2D"] = {}
 
         reconstruction_dict = self.source_quantity_dict_from(
-            source_quantity=self.reconstruction
+            source_quantity=reconstruction
         )
 
         for linear_obj in self.linear_obj_list:
@@ -750,8 +751,9 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
 
         return mapped_dict
 
-    @property
-    def mapped_reconstructed_data_dict(self) -> Dict[LinearObj, Array2D]:
+    def mapped_reconstructed_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict[LinearObj, Array2D]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
         linear object (e.g. their `mapping_matrix`) are combined into single ndarrays via stacking. This does not track
@@ -779,11 +781,13 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
             individual mapper (in the image-plane).
         """
         return self._mapped_reconstructed_data_dict_from(
-            use_operated_for_linear_func=False
+            reconstruction=reconstruction,
+            use_operated_for_linear_func=False,
         )
 
-    @property
-    def mapped_reconstructed_operated_data_dict(self) -> Dict[LinearObj, Array2D]:
+    def mapped_reconstructed_operated_data_dict_from(
+        self, reconstruction: np.ndarray
+    ) -> Dict[LinearObj, Array2D]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
         linear object (e.g. their `mapping_matrix`) are combined into single ndarrays via stacking. This does not track
@@ -811,5 +815,6 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
             individual mapper (in the image-plane).
         """
         return self._mapped_reconstructed_data_dict_from(
-            use_operated_for_linear_func=True
+            reconstruction=reconstruction,
+            use_operated_for_linear_func=True,
         )

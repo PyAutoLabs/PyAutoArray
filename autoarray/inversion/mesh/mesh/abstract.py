@@ -185,6 +185,7 @@ class AbstractMesh:
         border_relocator: Optional[BorderRelocator] = None,
         adapt_data: np.ndarray = None,
         xp=np,
+        relocate_mesh_grid: bool = True,
     ):
         raise NotImplementedError
 

@@ -141,9 +141,8 @@ class AbstractInversionInterferometer(AbstractInversion):
 
         return operated_mapping_matrix_list
 
-    @property
-    def mapped_reconstructed_data_dict(
-        self,
+    def mapped_reconstructed_data_dict_from(
+        self, reconstruction: np.ndarray
     ) -> Dict[LinearObj, Array2D]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
@@ -171,7 +170,7 @@ class AbstractInversionInterferometer(AbstractInversion):
         mapped_reconstructed_data_dict = {}
 
         reconstruction_dict = self.source_quantity_dict_from(
-            source_quantity=self.reconstruction
+            source_quantity=reconstruction
         )
 
         for linear_obj in self.linear_obj_list:
