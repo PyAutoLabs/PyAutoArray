@@ -397,8 +397,9 @@ def group_inversion_summed_from(
     ):
         inversion = inversion_list[inversion_index]
 
-        curvature_matrix_i = inversion.curvature_matrix
-        data_vector_i = inversion.data_vector
+        # A NumPy-only inversion (e.g. numba) may be a child of a JAX joint inversion.
+        curvature_matrix_i = xp.asarray(inversion.curvature_matrix)
+        data_vector_i = xp.asarray(inversion.data_vector)
         floor = inversion.settings.no_regularization_add_to_curvature_diag_value
 
         if flux_scale_list is not None:

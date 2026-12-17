@@ -48,13 +48,13 @@ class JointInversion:
             Which linear objects are shared and how the datasets are solved.
         flux_scale_list
             A factor `f_i` for every dataset which multiplies its whole model, for datasets whose flux calibrations
-            differ. It is identical to dividing the dataset's data and noise map by `f_i`. By default every factor is
-            one.
+            differ. The solution and chi-squared are those of the dataset's data and noise map divided by `f_i`. The
+            noise normalization is not: it stays that of the original noise map. By default every factor is one.
         settings
             The settings the combined system is solved with. By default those of the first inversion.
         xp
-            The array module to use (`numpy` by default; pass `jax.numpy` for JAX support). It must match the
-            inversions.
+            The array module to use (`numpy` by default; pass `jax.numpy` for JAX support). It must be
+            `jax.numpy` if any inversion uses JAX.
         """
         plan.validate(inversion_list=inversion_list)
 

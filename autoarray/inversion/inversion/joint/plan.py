@@ -428,6 +428,11 @@ def _linear_obj_mismatch_from(
     if (linear_obj_0.regularization is None) != (linear_obj_1.regularization is None):
         return "one has a regularization and the other does not"
 
+    if isinstance(linear_obj_0, Mapper) and not np.array_equal(
+        linear_obj_0.zeroed_pixels, linear_obj_1.zeroed_pixels
+    ):
+        return "their mappers hold different (edge) pixels at zero"
+
     if isinstance(linear_obj_0, Mapper) and (
         _mesh_array_from(linear_obj_0) is not _mesh_array_from(linear_obj_1)
     ):

@@ -560,6 +560,33 @@ def test__summed__inputs_are_not_modified():
         assert (inversion.curvature_matrix == curvature_matrix).all()
 
 
+def test__one_dataset__joint_floor_does_not_modify_its_inversion():
+    """
+    With one dataset the combined matrix is the inversion's own cached array until the floor is changed.
+    """
+    inversion, _ = _child(
+        "mapping", REGULARIZATIONS["constant"], POSITIVE_NEGATIVE, with_func_list=True
+    )
+    before = np.array(inversion.curvature_matrix)
+
+    joint = aa.JointInversion(
+        [inversion],
+        _plan([["light", "source"]]),
+        settings=aa.Settings(
+            use_positive_only_solver=False,
+            no_regularization_add_to_curvature_diag_value=0.5,
+        ),
+    )
+
+    difference = np.diag(joint.group_inversion_list[0].curvature_matrix - before)
+
+    assert difference[:2] == pytest.approx(
+        0.5 - inversion.settings.no_regularization_add_to_curvature_diag_value
+    )
+    assert (difference[2:] == 0.0).all()
+    assert (inversion.curvature_matrix == before).all()
+
+
 # ===================================================================
 # 3. Independent datasets
 # ===================================================================
@@ -682,6 +709,60 @@ def test__independent__jax__settings_which_read_the_regularization_are_not_batch
     )
 
     joint = aa.JointInversion(inversion_list=inversion_list, plan=_plan(BANDS), xp=jnp)
+
+    for term in TERMS:
+        _assert_close(
+            getattr(joint, term),
+            sum(getattr(inversion, term) for inversion in inversion_list),
+            1.0e-8,
+        )
+
+
+@pytest.mark.parametrize(
+    "regularization, zeroed_pixels",
+    [
+        (aa.reg.GaussianKernel(coefficient=2.0, scale=0.3), 10),
+        (aa.reg.Constant(coefficient=2.0), 0),
+    ],
+)
+def test__independent__jax__bands_which_are_solved_differently_are_not_batched(
+    regularization, zeroed_pixels
+):
+    """
+    The second band has either a regularization with no null mode or different zeroed pixels, so a batch would solve
+    it as the first band and return the wrong evidence.
+    """
+    jnp = _jnp()
+    dataset = _imaging()
+
+    if isinstance(regularization, aa.reg.GaussianKernel):
+        assert not regularization.has_constant_null_mode
+
+    inversion_list = [
+        aa.Inversion(
+            dataset=dataset,
+            linear_obj_list=[
+                _mapper(
+                    dataset,
+                    _mesh_grid(),
+                    reg,
+                    zeroed_pixels=zeroed_pixels_of_band,
+                    xp=jnp,
+                )
+            ],
+            settings=POSITIVE_ONLY,
+            xp=jnp,
+        )
+        for reg, zeroed_pixels_of_band in (
+            (aa.reg.Constant(coefficient=2.0), 10),
+            (regularization, zeroed_pixels),
+        )
+    ]
+
+    joint = aa.JointInversion(inversion_list, _plan([["g"], ["r"]]), xp=jnp)
+
+    for reconstruction, inversion in zip(joint.reconstruction_list, inversion_list):
+        _assert_close(reconstruction, inversion.reconstruction, 1.0e-8)
 
     for term in TERMS:
         _assert_close(
@@ -821,6 +902,40 @@ def test__validate__structure_must_match():
             [["a", "b"], ["b", "a"]],
             [dataset, dataset],
         )
+
+
+def test__validate__regularization_and_zeroed_pixels_must_match():
+    dataset = _imaging()
+    mesh_grid = _mesh_grid()
+
+    unregularized = _mapper(dataset, mesh_grid)
+    unregularized.regularization = None
+
+    for other, match in (
+        (unregularized, "'source'.*one has a regularization"),
+        (_mapper(dataset, mesh_grid, zeroed_pixels=0), "'source'.*pixels at zero"),
+    ):
+        with pytest.raises(exc.InversionException, match=match):
+            _joint_of_two(
+                [_mapper(dataset, mesh_grid)],
+                [other],
+                [["source"], ["source"]],
+                [dataset, dataset],
+            )
+
+
+def test__numpy_inversion_in_a_jax_joint_inversion():
+    jnp = _jnp()
+
+    inversion, dataset = _child(
+        "mapping", REGULARIZATIONS["constant"], POSITIVE_NEGATIVE, with_func_list=True
+    )
+
+    joint = aa.JointInversion(
+        [inversion], _plan([["light", "source"]]), flux_scale_list=[1.0], xp=jnp
+    )
+
+    _assert_parity(joint, inversion, dataset, rel=1.0e-8)
 
 
 def test__validate__counts_must_match_the_plan():
