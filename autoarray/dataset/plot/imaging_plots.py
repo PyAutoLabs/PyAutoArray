@@ -62,6 +62,7 @@ def subplot_imaging_dataset(
         title=_pf("Data"),
         colormap=colormap,
         use_log10=use_log10,
+        north_arrow=True,
         grid=grid,
         positions=positions,
         lines=lines,
@@ -72,6 +73,7 @@ def subplot_imaging_dataset(
         title=_pf("Data (log10)"),
         colormap=colormap,
         use_log10=True,
+        north_arrow=True,
         grid=grid,
         positions=positions,
         lines=lines,
@@ -221,10 +223,15 @@ def subplot_imaging_dataset_intro(
     ]
     prepared = [(_intro_panel(array, radius, excluded_pixels), title, scale, unit)
                 for array, title, scale, unit in panels]
+    # The crop is a plain array, so the image panel is given the dataset's sky frame for its north arrow.
+    north_arrows = [True, False, False]
     fig, axes = subplots(2, 2, figsize=conf_subplot_figsize(2, 2))
-    for ax, ((values, extent), title, scale, unit) in zip(axes.flat, prepared):
+    for ax, ((values, extent), title, scale, unit), north_arrow in zip(
+        axes.flat, prepared, north_arrows
+    ):
         plot_array(values, ax=ax, extent=extent, title=title,
-                   colormap=colormap, stretch=scale, cb_unit=unit)
+                   colormap=colormap, stretch=scale, cb_unit=unit,
+                   north_arrow=north_arrow, sky_frame=dataset.sky_frame)
     if dataset.psf is not None:
         plot_array(dataset.psf.kernel, ax=axes[1, 1], title="PSF",
                    colormap=colormap, stretch=0.003, cb_unit="")
@@ -274,7 +281,7 @@ def subplot_imaging_dataset_list(
     if n == 1:
         axes = [axes]
     for i, dataset in enumerate(dataset_list):
-        plot_array(dataset.data, ax=axes[i][0], title=_pf("Data"))
+        plot_array(dataset.data, ax=axes[i][0], title=_pf("Data"), north_arrow=True)
         plot_array(dataset.noise_map, ax=axes[i][1], title=_pf("Noise Map"))
         plot_array(dataset.signal_to_noise_map, ax=axes[i][2], title=_pf("Signal-To-Noise Map"))
     tight_layout()

@@ -1127,6 +1127,102 @@ def _overlay_yx_for_origin(yx, extent, origin_imshow):
     return yx
 
 
+NORTH_ARROW_GID = "north_arrow"
+
+
+def _conf_north_arrow() -> bool:
+    """Return the ``general.north_arrow`` switch from config (``True`` when the key is absent)."""
+    try:
+        from autonerves import conf
+        from autonerves.exc import ConfigException
+    except ImportError:
+        return True
+
+    try:
+        return bool(conf.instance["visualize"]["general"]["general"]["north_arrow"])
+    except (KeyError, ConfigException):
+        return True
+
+
+def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
+    """
+    Draw a compass, a north (N) and an east (E) arrow, inset from a corner of a north-up image.
+
+    The image is in the north-up sky frame (``sky_frame == "north_up"``): +y is north and +x is west, so east
+    is -x. Both arrows start at a point inset from the bottom-right corner of ``extent``; N points to +y and E
+    to -x. Their coordinates go through :func:`_overlay_yx_for_origin`, so under ``imshow_origin: lower`` the
+    compass is reflected with the raster and N still points at the north edge of the image.
+
+    Every artist is tagged ``gid="north_arrow"`` (``NORTH_ARROW_GID``) so tests and callers can find it.
+
+    Parameters
+    ----------
+    ax
+        The matplotlib ``Axes`` the image is drawn on.
+    extent
+        ``(xmin, xmax, ymin, ymax)`` of the image in data coordinates.
+    origin_imshow
+        The ``origin`` passed to ``imshow`` (``"upper"`` or ``"lower"``).
+    """
+    import matplotlib.patheffects as path_effects
+
+    xmin, xmax, ymin, ymax = extent
+    size = min(abs(xmax - xmin), abs(ymax - ymin))
+    if size <= 0:
+        return
+
+    length = 0.18 * size
+    inset = 0.08 * size
+
+    anchor = np.array([ymin + inset, xmax - inset])
+    north_tip = anchor + np.array([length, 0.0])
+    east_tip = anchor + np.array([0.0, -length])
+    north_label = anchor + np.array([1.3 * length, 0.0])
+    east_label = anchor + np.array([0.0, -1.3 * length])
+
+    points = _overlay_yx_for_origin(
+        np.array([anchor, north_tip, east_tip, north_label, east_label]),
+        extent,
+        origin_imshow,
+    )
+    anchor, north_tip, east_tip, north_label, east_label = points
+
+    outline = [path_effects.withStroke(linewidth=2.5, foreground="k")]
+
+    for tip, label_yx, label in (
+        (north_tip, north_label, "N"),
+        (east_tip, east_label, "E"),
+    ):
+        arrow = ax.annotate(
+            "",
+            xy=(tip[1], tip[0]),
+            xytext=(anchor[1], anchor[0]),
+            xycoords="data",
+            arrowprops=dict(
+                arrowstyle="-|>",
+                color="w",
+                linewidth=1.5,
+                mutation_scale=12,
+                path_effects=outline,
+            ),
+            zorder=7,
+        )
+        arrow.set_gid(NORTH_ARROW_GID)
+        text = ax.text(
+            label_yx[1],
+            label_yx[0],
+            label,
+            color="w",
+            ha="center",
+            va="center",
+            fontsize=12,
+            fontweight="bold",
+            path_effects=outline,
+            zorder=7,
+        )
+        text.set_gid(NORTH_ARROW_GID)
+
+
 def _vector_yx_for_origin(vector_yx, extent, origin_imshow):
     """
     Quiver sibling of :func:`_overlay_yx_for_origin` for ``(y, x, dy, dx)`` rows.
