@@ -35,6 +35,7 @@ def _subplot_natural_dataset(
         colormap=colormap,
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
+        north_arrow=True,
     )
     plot_array(
         dataset.dirty_beam,
@@ -135,6 +136,7 @@ def subplot_interferometer_dataset(
         colormap=colormap,
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
+        north_arrow=True,
     )
     plot_array(
         dataset.dirty_signal_to_noise_map,
@@ -201,6 +203,7 @@ def subplot_interferometer_dirty_images(
         colormap=colormap,
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
+        north_arrow=True,
     )
     plot_array(
         dataset.dirty_beam,

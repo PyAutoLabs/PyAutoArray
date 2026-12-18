@@ -24,7 +24,11 @@ from autoarray.plot.utils import (
     _overlay_yx_for_origin,
     _vector_yx_for_origin,
     plot_regions,
+    draw_north_arrow,
+    _conf_north_arrow,
 )
+
+from autoarray.structures.arrays.orientation import SKY_FRAME_NORTH_UP
 
 _zoom_array_2d = zoom_array
 _mask_edge_coords = auto_mask_edge
@@ -64,6 +68,8 @@ def plot_array(
     line_colors: Optional[List] = None,
     origin_imshow: Optional[str] = None,
     arcsec_after_decimal: Optional[bool] = None,
+    north_arrow: bool = False,
+    sky_frame: Optional[str] = None,
     # --- figure control (used only when ax is None) -----------------------------
     figsize: Optional[Tuple[int, int]] = None,
     output_path: Optional[str] = None,
@@ -139,6 +145,15 @@ def plot_array(
         When ``True`` the arcsecond tick labels place the ``″`` symbol over the
         decimal point (``3.″8``) instead of suffixing it (``3.8"``); when ``False``
         the suffix form is forced.  ``None`` (the default) reads the config.
+    north_arrow
+        Ask for a north (N) and east (E) arrow on the image. Set it only on a plot of the data itself, not a
+        model image, residual or source reconstruction. The arrow is drawn only when the image's sky frame is
+        ``"north_up"`` (so it never shows a direction it cannot vouch for), an ``extent`` is known and the
+        config switch ``general.north_arrow`` in ``visualize/general.yaml`` is on.
+    sky_frame
+        The sky frame of ``array``. ``None`` (the default) reads it from the array
+        (``orientation.sky_frame_from``: its header's frame, else its mask's). Pass it for a plain ``ndarray``,
+        which carries no frame.
     figsize
         Figure size in inches.
     output_path
@@ -153,6 +168,12 @@ def plot_array(
         origin_imshow = _conf_imshow_origin()
 
     # --- autoarray extraction --------------------------------------------------
+    # Read the sky frame before the array is converted to numpy, which drops its header and mask.
+    if north_arrow and sky_frame is None:
+        from autoarray.structures.arrays.orientation import sky_frame_from
+
+        sky_frame = sky_frame_from(array)
+
     array = zoom_array(array)
     try:
         if extent is None:
@@ -366,6 +387,14 @@ def plot_array(
             use_log10=use_log10,
             n=contours if (contours is not None and contours > 0) else None,
         )
+
+    if (
+        north_arrow
+        and sky_frame == SKY_FRAME_NORTH_UP
+        and extent is not None
+        and _conf_north_arrow()
+    ):
+        draw_north_arrow(ax, extent, origin_imshow)
 
     # --- labels / ticks --------------------------------------------------------
     apply_labels(
