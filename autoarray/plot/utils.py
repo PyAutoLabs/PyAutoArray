@@ -1134,9 +1134,13 @@ def _conf_north_arrow() -> bool:
     """Return the ``general.north_arrow`` switch from config (``True`` when the key is absent)."""
     try:
         from autonerves import conf
+        from autonerves.exc import ConfigException
+    except ImportError:
+        return True
 
+    try:
         return bool(conf.instance["visualize"]["general"]["general"]["north_arrow"])
-    except Exception:
+    except (KeyError, ConfigException):
         return True
 
 

@@ -9,6 +9,11 @@ from autoarray.plot.utils import subplots, subplot_save, hide_unused_axes, conf_
 from autoarray.plot.utils import cb_unit_interferometer_dirty
 from autoarray.structures.grids.irregular_2d import Grid2DIrregular
 
+# Dirty-image panels ask for a north arrow with the dataset's own sky frame (``Interferometer.sky_frame``), not the
+# frame of the dirty image's real-space mask: the library does not yet vouch for an interferometer's orientation
+# (``Interferometer.sky_frame`` is ``"unknown"`` until north-up phase 2c), so no dirty image shows an arrow until it
+# does.
+
 
 def _subplot_natural_dataset(
     dataset,
@@ -36,6 +41,7 @@ def _subplot_natural_dataset(
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
         north_arrow=True,
+        sky_frame=dataset.sky_frame,
     )
     plot_array(
         dataset.dirty_beam,
@@ -137,6 +143,7 @@ def subplot_interferometer_dataset(
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
         north_arrow=True,
+        sky_frame=dataset.sky_frame,
     )
     plot_array(
         dataset.dirty_signal_to_noise_map,
@@ -204,6 +211,7 @@ def subplot_interferometer_dirty_images(
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
         north_arrow=True,
+        sky_frame=dataset.sky_frame,
     )
     plot_array(
         dataset.dirty_beam,

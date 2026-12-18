@@ -125,10 +125,27 @@ def test__north_up_imaging_intro_and_list_image_panels_draw_the_arrow(captured):
     assert all(_arrow_artists(ax) == [] for ax in list_axes[1:])
 
 
-def test__north_up_interferometer_dirty_image_draws_the_arrow(captured):
+def test__interferometer_dirty_image_follows_the_dataset_sky_frame(captured):
+    """
+    The dirty image of a dataset whose mask is north-up has no arrow: ``Interferometer.sky_frame`` stays
+    ``"unknown"`` until north-up phase 2c, and the arrow follows the dataset's frame, not the mask's.
+    """
     dataset = _interferometer("north_up")
 
     assert sky_frame_from(dataset.dirty_image_natural) == "north_up"
+    assert dataset.sky_frame == "unknown"
+
+    interferometer_plots.subplot_interferometer_dataset(dataset)
+
+    assert all(_arrow_artists(ax) == [] for ax in captured[0].axes)
+
+
+def test__north_up_interferometer_dirty_image_draws_the_arrow(captured, monkeypatch):
+    """Once an interferometer dataset is north-up (phase 2c), its dirty-image panels draw the arrow."""
+    monkeypatch.setattr(
+        aa.Interferometer, "sky_frame", property(lambda self: "north_up")
+    )
+    dataset = _interferometer("north_up")
 
     interferometer_plots.subplot_interferometer_dataset(dataset)
     interferometer_plots.subplot_interferometer_dirty_images(dataset)
@@ -158,7 +175,10 @@ def test__unknown_frame_draws_no_arrow(captured):
         assert all(_arrow_artists(ax) == [] for ax in fig.axes)
 
 
-def test__config_switch_off_draws_no_arrow(captured, north_arrow_off):
+def test__config_switch_off_draws_no_arrow(captured, north_arrow_off, monkeypatch):
+    monkeypatch.setattr(
+        aa.Interferometer, "sky_frame", property(lambda self: "north_up")
+    )
     imaging_plots.subplot_imaging_dataset(_imaging("north_up"))
     interferometer_plots.subplot_interferometer_dataset(_interferometer("north_up"))
 
