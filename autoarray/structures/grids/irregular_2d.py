@@ -300,14 +300,15 @@ class Grid2DIrregular(AbstractNDArray):
         return Grid2DIrregular(self.array - offset_array)
 
     def subtracted_and_rotated_from(
-        self, offset, angle: float, xp=np
+        self, offset, angle: float, xp=np, linear_map=None
     ) -> "Grid2DIrregular":
         """
         Return a new Grid2DIrregular where the (y, x) coordinates of this grid have an offset
         subtracted and are then rotated counter-clockwise by ``angle`` (in degrees) about the
         offset point.
 
-        Order matches :meth:`Grid2D.subtracted_and_rotated_from`: shift, then rotate.
+        Order matches :meth:`Grid2D.subtracted_and_rotated_from`: shift, then the optional 2x2
+        ``linear_map`` (in ``(y, x)`` order), then rotate.
 
         Parameters
         ----------
@@ -315,6 +316,8 @@ class Grid2DIrregular(AbstractNDArray):
             The (y, x) offset subtracted from every grid coordinate before rotation.
         angle
             The rotation angle in degrees. Positive values rotate counter-clockwise.
+        linear_map
+            An optional 2x2 matrix in ``(y, x)`` order applied after the shift and before the rotation.
         """
         offset_array = xp.array(offset)
         angle_rad = xp.deg2rad(angle)
@@ -322,6 +325,8 @@ class Grid2DIrregular(AbstractNDArray):
         sin_a = xp.sin(angle_rad)
 
         shifted = self.array - offset_array
+        if linear_map is not None:
+            shifted = shifted @ xp.asarray(linear_map).T
         sy = shifted[:, 0]
         sx = shifted[:, 1]
         ry = sx * sin_a + sy * cos_a

@@ -22,10 +22,11 @@ from autoarray import type as ty
 from autoarray import validate
 
 
-def _shift_and_rotate_is_constant(offset: Any, angle: Any) -> bool:
+def _shift_and_rotate_is_constant(offset: Any, angle: Any, linear_map: Any = None) -> bool:
     """
-    Whether a shift-and-rotate of a grid by ``offset`` / ``angle`` is a constant --
-    that is, whether both are concrete numbers rather than traced model parameters.
+    Whether a shift-and-rotate of a grid by ``offset`` / ``angle`` (and the optional 2x2
+    ``linear_map``) is a constant -- that is, whether all are concrete numbers rather than
+    traced model parameters.
 
     ``grid_offset`` and ``grid_rotation_angle`` come from a ``DatasetModel``, so they
     are Python floats in the overwhelmingly common case (no dataset model, or a fixed
@@ -39,10 +40,33 @@ def _shift_and_rotate_is_constant(offset: Any, angle: Any) -> bool:
     if not isinstance(offset, (tuple, list, np.ndarray)) or len(offset) != 2:
         return False
 
-    return all(validate.is_concrete_scalar(value) for value in offset)
+    if not all(validate.is_concrete_scalar(value) for value in offset):
+        return False
+
+    return linear_map is None or _linear_map_is_constant(linear_map)
 
 
-def _compile_time_eval_context(offset: Any, angle: Any, xp):
+def _linear_map_is_constant(linear_map: Any) -> bool:
+    """
+    Whether a 2x2 ``linear_map`` is concrete: a numpy array, or a nested tuple / list whose
+    four entries are concrete scalars. Anything else (a JAX array or tracer) is treated as
+    possibly traced, so the transform falls back to the ordinary staged path.
+    """
+    if isinstance(linear_map, np.ndarray):
+        return linear_map.shape == (2, 2) and np.issubdtype(linear_map.dtype, np.number)
+
+    if not isinstance(linear_map, (tuple, list)) or len(linear_map) != 2:
+        return False
+
+    return all(
+        isinstance(row, (tuple, list, np.ndarray))
+        and len(row) == 2
+        and all(validate.is_concrete_scalar(value) for value in row)
+        for row in linear_map
+    )
+
+
+def _compile_time_eval_context(offset: Any, angle: Any, xp, linear_map: Any = None):
     """
     The context a constant shift-and-rotate is evaluated in.
 
@@ -66,7 +90,7 @@ def _compile_time_eval_context(offset: Any, angle: Any, xp):
     Numpy is unaffected (numpy has no trace to stage into), and a traced ``offset`` or
     ``angle`` falls back to the ordinary staged path, where it belongs.
     """
-    if xp is np or not _shift_and_rotate_is_constant(offset, angle):
+    if xp is np or not _shift_and_rotate_is_constant(offset, angle, linear_map):
         return contextlib.nullcontext()
 
     import jax
@@ -822,7 +846,7 @@ class Grid2D(Structure):
         )
 
     def subtracted_and_rotated_from(
-        self, offset: Tuple[float, float], angle: float, xp=np
+        self, offset: Tuple[float, float], angle: float, xp=np, linear_map=None
     ) -> "Grid2D":
         """
         Return a new Grid2D where the (y, x) coordinates of this grid have an offset subtracted
@@ -833,6 +857,10 @@ class Grid2D(Structure):
           (y', x') = (y - oy, x - ox)
           y'' = y' cos(theta) + x' sin(theta)
           x'' = x' cos(theta) - y' sin(theta)
+
+        If a 2x2 ``linear_map`` ``L`` (in ``(y, x)`` order) is given, it is applied to the shifted
+        coordinates before the rotation, ``p'' = R(theta) L (p - offset)``. ``linear_map=None`` is
+        the identity and leaves the arithmetic exactly as above.
 
         __Trace-time constant__
 
@@ -850,15 +878,24 @@ class Grid2D(Structure):
             The (y, x) offset subtracted from every grid coordinate before rotation.
         angle
             The rotation angle in degrees. Positive values rotate counter-clockwise.
+        linear_map
+            An optional 2x2 matrix in ``(y, x)`` order applied after the shift and before the rotation.
         """
-        with _compile_time_eval_context(offset=offset, angle=angle, xp=xp):
+        with _compile_time_eval_context(
+            offset=offset, angle=angle, xp=xp, linear_map=linear_map
+        ):
             offset_array = xp.array(offset)
             angle_rad = xp.deg2rad(angle)
             cos_a = xp.cos(angle_rad)
             sin_a = xp.sin(angle_rad)
 
+            if linear_map is not None:
+                linear_map_transpose = xp.asarray(linear_map).T
+
             def _shift_and_rotate(grid_array):
                 shifted = grid_array - offset_array
+                if linear_map is not None:
+                    shifted = shifted @ linear_map_transpose
                 sy = shifted[:, 0]
                 sx = shifted[:, 1]
                 ry = sx * sin_a + sy * cos_a

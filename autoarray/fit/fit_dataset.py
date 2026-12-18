@@ -186,23 +186,19 @@ class FitDataset(AbstractFit):
     @functools.cached_property
     def grids(self) -> GridsInterface:
         """
-        The grids of (y,x) coordinates associated with the dataset, adjusted by any `grid_offset` and
-        `grid_rotation_angle` specified in the `dataset_model`. Each grid (`lp`, `pixelization`, `blurring`)
-        has the offset subtracted from it and is then rotated counter-clockwise by `grid_rotation_angle`
-        about the offset point before being returned.
+        The grids of (y,x) coordinates associated with the dataset, mapped into the reference frame by the
+        `dataset_model`: each grid (`lp`, `pixelization`, `blurring`) and its over-sampled grid has the
+        `grid_offset` subtracted, the `grid_linear_map` applied (if any) and is rotated counter-clockwise by
+        `grid_rotation_angle`, through `DatasetModel.transformed_grid_from`, the one code path simulators
+        also use. Data, noise-map and PSF stay in native pixels.
         """
 
-        offset = self.dataset_model.grid_offset
-        angle = self.dataset_model.grid_rotation_angle
+        def transform(grid):
+            return self.dataset_model.transformed_grid_from(grid=grid, xp=self._xp)
 
-        def shift_and_rotate(grid):
-            if grid is None:
-                return None
-            return grid.subtracted_and_rotated_from(offset=offset, angle=angle, xp=self._xp)
-
-        lp = shift_and_rotate(self.dataset.grids.lp)
-        pixelization = shift_and_rotate(self.dataset.grids.pixelization)
-        blurring = shift_and_rotate(self.dataset.grids.blurring)
+        lp = transform(self.dataset.grids.lp)
+        pixelization = transform(self.dataset.grids.pixelization)
+        blurring = transform(self.dataset.grids.blurring)
 
         return GridsInterface(
             lp=lp,
