@@ -54,6 +54,7 @@ def subplot_fit_imaging(
         grid=grid,
         positions=positions,
         lines=lines,
+        north_arrow=True,
     )
     plot_array(
         fit.signal_to_noise_map,
