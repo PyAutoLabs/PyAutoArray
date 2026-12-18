@@ -46,6 +46,8 @@ def _subplot_fit_natural(
         colormap=colormap,
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
+        north_arrow=True,
+        sky_frame=fit.dataset.sky_frame,
     )
 
     if model_image is not None:
@@ -264,6 +266,8 @@ def subplot_fit_interferometer_dirty_images(
         colormap=colormap,
         use_log10=use_log10,
         cb_unit=cb_unit_interferometer_dirty(),
+        north_arrow=True,
+        sky_frame=fit.dataset.sky_frame,
     )
     plot_array(
         fit.dirty_signal_to_noise_map,
