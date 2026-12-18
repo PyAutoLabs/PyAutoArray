@@ -289,7 +289,8 @@ def test__from_wcs__offset_is_target_in_native_grid():
 
     # target_pixel (x, y) = (4, 1) is native row 1, column 4.
     assert dataset_model.grid_offset == pytest.approx(tuple(grid.native[1, 4]), abs=1.0e-12)
-    # An unrotated, east-left, north-up frame with square pixels is the identity map.
+    # An unrotated, east-left, north-up frame with square pixels on a native-order load (FITS row 0 at the top,
+    # so +y is south) needs only the y-flip back to north up.
     assert np.array(dataset_model.grid_linear_map) == pytest.approx(
         np.array([[-1.0, 0.0], [0.0, 1.0]]), abs=1.0e-12
     )
