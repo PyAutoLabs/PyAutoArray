@@ -113,9 +113,8 @@ class InversionInterferometerMapping(AbstractInversionInterferometer):
 
         return curvature_matrix
 
-    @property
-    def mapped_reconstructed_operated_data_dict(
-        self,
+    def mapped_reconstructed_operated_data_dict_from(
+        self, reconstruction: np.ndarray
     ) -> Dict[LinearObj, Visibilities]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
@@ -133,11 +132,17 @@ class InversionInterferometerMapping(AbstractInversionInterferometer):
         To perform this mapping the `mapping_matrix` is used, which straightforwardly describes how every value of
         the `reconstruction` maps to pixels in the data-frame after the 2D non-uniform fast Fourier transformer
         operation has been performed.
+
+        Parameters
+        ----------
+        reconstruction
+            The reconstruction (in the source frame) whose values are mapped to a dictionary of values for each
+            individual mapper (in the image-plane).
         """
         mapped_reconstructed_operated_data_dict = {}
 
         reconstruction_dict = self.source_quantity_dict_from(
-            source_quantity=self.reconstruction
+            source_quantity=reconstruction
         )
 
         operated_mapping_matrix_list = self.operated_mapping_matrix_list

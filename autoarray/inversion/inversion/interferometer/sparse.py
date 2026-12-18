@@ -541,9 +541,8 @@ class InversionInterferometerSparse(AbstractInversionInterferometer):
 
         return curvature_matrix
 
-    @property
-    def mapped_reconstructed_data_dict(
-        self,
+    def mapped_reconstructed_data_dict_from(
+        self, reconstruction: np.ndarray
     ) -> Dict[LinearObj, Array2D]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
@@ -568,11 +567,17 @@ class InversionInterferometerSparse(AbstractInversionInterferometer):
 
         The result is used by `mapped_reconstructed_operated_data_dict` (model visibilities) and by fit
         outputs such as galaxy image dictionaries.
+
+        Parameters
+        ----------
+        reconstruction
+            The reconstruction (in the source frame) whose values are mapped to a dictionary of values for each
+            individual mapper (in the image-plane).
         """
         mapped_reconstructed_data_dict = {}
 
         reconstruction_dict = self.source_quantity_dict_from(
-            source_quantity=self.reconstruction
+            source_quantity=reconstruction
         )
 
         for linear_obj in self.linear_obj_list:
@@ -632,9 +637,8 @@ class InversionInterferometerSparse(AbstractInversionInterferometer):
 
         return self._xp.zeros(n_slim, dtype=contrib.dtype).at[rows].add(contrib)
 
-    @property
-    def mapped_reconstructed_operated_data_dict(
-        self,
+    def mapped_reconstructed_operated_data_dict_from(
+        self, reconstruction: np.ndarray
     ) -> Dict[LinearObj, Visibilities]:
         """
         When constructing the simultaneous linear equations (via vectors and matrices) the quantities of each individual
@@ -671,7 +675,9 @@ class InversionInterferometerSparse(AbstractInversionInterferometer):
 
         mapped_reconstructed_operated_data_dict = {}
 
-        image_dict = self.mapped_reconstructed_data_dict
+        image_dict = self.mapped_reconstructed_data_dict_from(
+            reconstruction=reconstruction
+        )
 
         for linear_obj in self.linear_obj_list:
             visibilities = self.transformer.visibilities_from(

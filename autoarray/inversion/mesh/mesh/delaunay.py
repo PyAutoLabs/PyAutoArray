@@ -157,6 +157,7 @@ class Delaunay(AbstractMesh):
         border_relocator: Optional[BorderRelocator] = None,
         adapt_data: np.ndarray = None,
         xp=np,
+        relocate_mesh_grid: bool = True,
     ):
         """
         Mapper objects describe the mappings between pixels in the masked 2D data and the pixels in a mesh,
@@ -196,6 +197,11 @@ class Delaunay(AbstractMesh):
             transformation applied to it to create the `source_plane_mesh_grid`.
         adapt_data
             Not used for a rectangular mesh.
+        relocate_mesh_grid
+            If `False`, the `source_plane_mesh_grid` is used exactly as it is given, because it has already been
+            relocated (`relocated_mesh_grid_from`) against the border of a reference dataset. Datasets which share a
+            mesh need this: relocating the mesh against each dataset's own border gives each slightly different
+            vertices. The `source_plane_data_grid` is always relocated against its own border.
         """
         # Adaptive meshes require an image-plane mesh grid (supplied via `adapt_images`)
         # and do not compute one themselves. Checked here, at the entry point the whole
@@ -211,12 +217,15 @@ class Delaunay(AbstractMesh):
             xp=xp,
         )
 
-        relocated_mesh_grid = self.relocated_mesh_grid_from(
-            border_relocator=border_relocator,
-            source_plane_data_grid=source_plane_data_grid,
-            source_plane_mesh_grid=source_plane_mesh_grid,
-            xp=xp,
-        )
+        if relocate_mesh_grid:
+            relocated_mesh_grid = self.relocated_mesh_grid_from(
+                border_relocator=border_relocator,
+                source_plane_data_grid=source_plane_data_grid,
+                source_plane_mesh_grid=source_plane_mesh_grid,
+                xp=xp,
+            )
+        else:
+            relocated_mesh_grid = source_plane_mesh_grid
 
         return self.interpolator_cls(
             mesh=self,

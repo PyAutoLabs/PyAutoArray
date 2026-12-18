@@ -5,6 +5,7 @@ class AbstractPreloads:
         mapper_galaxy_dict=None,
         source_plane_mesh_grid=None,
         image_plane_mesh_grid=None,
+        source_plane_mesh_grid_relocated: bool = False,
     ):
         """
         Container for quantities that are *preloaded* into a fit / inversion: computed once and
@@ -64,8 +65,13 @@ class AbstractPreloads:
             The image-plane counterpart of `source_plane_mesh_grid` (the mesh centres before
             ray-tracing, in the lead dataset's frame), carried alongside it as metadata for
             downstream consumers (e.g. mapper plotting). Same opaque plane-grouped structure.
+        source_plane_mesh_grid_relocated
+            Whether `source_plane_mesh_grid` has already been relocated against the border of the dataset it was
+            computed from. If `True`, consumers pass `relocate_mesh_grid=False` to `AbstractMesh.interpolator_from`, so
+            every dataset uses identical mesh vertices.
         """
         self.curvature_matrix = curvature_matrix
         self.mapper_galaxy_dict = mapper_galaxy_dict
         self.source_plane_mesh_grid = source_plane_mesh_grid
         self.image_plane_mesh_grid = image_plane_mesh_grid
+        self.source_plane_mesh_grid_relocated = source_plane_mesh_grid_relocated

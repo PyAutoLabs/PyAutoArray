@@ -232,6 +232,7 @@ class RectangularRTUAdaptDensity(AbstractMesh):
         border_relocator: Optional[BorderRelocator] = None,
         adapt_data: np.ndarray = None,
         xp=np,
+        relocate_mesh_grid: bool = True,
     ):
         """
         Mapper objects describe the mappings between pixels in the masked 2D data and the pixels in a pixelization,
@@ -263,7 +264,18 @@ class RectangularRTUAdaptDensity(AbstractMesh):
             Not used for a rectangular pixelization.
         adapt_data
             Not used for a rectangular pixelization.
+        relocate_mesh_grid
+            Must be `True`. A rectangular mesh is rebuilt from each dataset's own grid, so it cannot use a mesh which
+            was already relocated for another dataset, and `False` raises an `InversionException`.
         """
+        if not relocate_mesh_grid:
+            raise exc.InversionException(
+                f"`relocate_mesh_grid=False` was passed to the mesh `{type(self).__name__}`. Rectangular meshes "
+                f"build their mesh from each dataset's own source-plane grid and ignore `source_plane_mesh_grid`, "
+                f"so they cannot share an already relocated mesh between datasets. Use a mesh of the Delaunay "
+                f"family (e.g. `Delaunay`, `KNNBarycentric`)."
+            )
+
         relocated_grid = self.relocated_grid_from(
             border_relocator=border_relocator,
             source_plane_data_grid=source_plane_data_grid,
