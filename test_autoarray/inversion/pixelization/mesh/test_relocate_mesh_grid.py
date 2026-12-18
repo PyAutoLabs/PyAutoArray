@@ -1,10 +1,25 @@
+import importlib.util
+
 import numpy as np
 import pytest
 
 import autoarray as aa
 from autoarray import exc
 
-DELAUNAY_FAMILY = ["Delaunay", "DelaunayNN", "KNearestNeighbor", "KNNBarycentric"]
+KNN_FAMILY = ["KNearestNeighbor", "KNNBarycentric"]
+
+DELAUNAY_FAMILY = ["Delaunay", "DelaunayNN", *KNN_FAMILY]
+
+# The KNN interpolators compute their mappings and weights with jax, absent on the NumPy-only matrix env.
+_requires_jax = pytest.mark.skipif(
+    importlib.util.find_spec("jax") is None, reason="KNN mappings need jax"
+)
+
+DELAUNAY_FAMILY_MAPPINGS = [
+    "Delaunay",
+    "DelaunayNN",
+    *(pytest.param(name, marks=_requires_jax) for name in KNN_FAMILY),
+]
 
 RECTANGULAR_FAMILY = [
     "RectangularUniform",
@@ -48,7 +63,7 @@ def _vertices(interpolator):
     return np.asarray(interpolator.source_plane_mesh_grid.array)
 
 
-@pytest.mark.parametrize("name", DELAUNAY_FAMILY)
+@pytest.mark.parametrize("name", DELAUNAY_FAMILY_MAPPINGS)
 def test__relocated_mesh_given__mapper_is_bit_identical(name):
     grid, border_relocator = _grid_and_relocator(radius=1.2)
 
