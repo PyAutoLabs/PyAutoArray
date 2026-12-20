@@ -13,10 +13,12 @@ import pytest
 from scipy.spatial import Delaunay
 
 from autoarray.inversion.mesh.interpolator import sibson
-from autoarray.inversion.mesh.interpolator import _sibson_numba
-
 requires_jax = pytest.mark.skipif(
     importlib.util.find_spec("jax") is None, reason="JAX path requires jax"
+)
+# numba is an optional extra: without it only the numba body is skipped, not the file.
+requires_numba = pytest.mark.skipif(
+    importlib.util.find_spec("numba") is None, reason="numba path requires numba"
 )
 
 
@@ -162,7 +164,11 @@ def max_difference(a, b):
     return max(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in set(a) | set(b))
 
 
-BACKENDS = ["numpy", "numba", pytest.param("jax", marks=requires_jax)]
+BACKENDS = [
+    "numpy",
+    pytest.param("numba", marks=requires_numba),
+    pytest.param("jax", marks=requires_jax),
+]
 
 SQUARE = np.array(
     [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]]
@@ -406,6 +412,7 @@ def _parity_queries():
 
 
 @requires_jax
+@requires_numba
 def test__numpy_numba_and_jax_jit__agree():
     """One algorithm, three bodies: identical mappings / sizes / flags and weights to 1e-12."""
     points, queries = _parity_queries()
@@ -417,7 +424,10 @@ def test__numpy_numba_and_jax_jit__agree():
         np.testing.assert_allclose(outputs[2], reference[2], rtol=1.0e-12, atol=1.0e-12)
 
 
+@requires_numba
 def test__numba_area_tolerances_match_reference_module():
+    from autoarray.inversion.mesh.interpolator import _sibson_numba
+
     assert _sibson_numba.ZERO_AREA_TOLERANCE == sibson.SIBSON_ZERO_AREA_TOLERANCE
     assert (
         _sibson_numba.NEGATIVE_AREA_TOLERANCE == sibson.SIBSON_NEGATIVE_AREA_TOLERANCE
