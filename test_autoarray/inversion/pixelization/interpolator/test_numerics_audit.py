@@ -568,12 +568,13 @@ def test_adaptive_geometry_guard_nodes_and_edge_order_fault():
     active = np.unique(mappings[weights > 0])
     assert np.array_equal(np.unique(active // n), np.arange(2, n))
     assert np.array_equal(np.unique(active % n), np.arange(1, n - 1))
-    # Zeroed perimeter pixels are a boundary condition, not the inactive guard
-    # set: positive support overlaps the last row only. Preserve that fact
-    # without claiming the intended inversion boundary condition is correct.
-    overlap = np.intersect1d(active, mesh.zeroed_pixels)
-    assert len(overlap) > 0
-    np.testing.assert_array_equal(overlap // n, np.full(len(overlap), n - 1))
+    # The zeroed pixels are exactly the inactive guard set (rows 0 and 1, columns
+    # 0 and n - 1): no node with positive support is zeroed, and the live last
+    # row is not.
+    assert len(np.intersect1d(active, mesh.zeroed_pixels)) == 0
+    np.testing.assert_array_equal(
+        np.sort(mesh.zeroed_pixels), np.setdiff1d(np.arange(n * n), active)
+    )
     rows = np.arange(n + 1)
     edge_u = np.column_stack([(n - rows - 0.5) / (n - 3), (rows - 1.5) / (n - 3)])
     knots = np.column_stack([np.linspace(-1, 1, mesh.n_knots)] * 2)

@@ -40,6 +40,26 @@ class RectangularUniform(RectangularRTUAdaptDensity):
     """
 
     @property
+    def zeroed_pixels(self):
+        """
+        Return the **positive** 1D pixel indices of the symmetric one-pixel edge ring
+        of the uniform mesh (row-major, 0 = top-left).
+
+        The uniform mapper has no guard ring (every node, edge nodes included, is
+        reached by the data), so the zeroed ring here is a boundary condition on live
+        pixels rather than the adaptive meshes' unmapped guard cells.
+        """
+        import numpy as np
+
+        from autoarray.inversion.mesh.mesh_geometry.rectangular import (
+            rectangular_edge_pixel_list_from,
+        )
+
+        return np.array(
+            rectangular_edge_pixel_list_from(shape_native=self.shape), dtype=int
+        )
+
+    @property
     def interpolator_cls(self):
         from autoarray.inversion.mesh.interpolator.rectangular_uniform import (
             InterpolatorRectangularUniform,

@@ -171,11 +171,18 @@ class RectangularRTUAdaptDensity(AbstractMesh):
     @property
     def zeroed_pixels(self):
         """
-        Return the **positive** 1D pixel indices of the edge pixels in a rectangular mesh.
+        Return the **positive** 1D pixel indices of the guard pixels of the adaptive
+        rectangular mesh, which are fixed to zero in the inversion.
 
         Indices are in row-major (C-order) flattened form for the rectangular pixel grid:
             - 0 corresponds to the top-left pixel (row=0, col=0)
             - indices increase across rows
+
+        The adaptive mapper's guard ring is lopsided in y: rows 0 and 1 and columns 0
+        and n - 1 are never reached by the data, while the bottom row is live (see
+        `rectangular_adaptive_guard_pixel_list_from`). Zeroing exactly these pixels
+        keeps every live node free in the solve. `RectangularUniform` has no guard
+        ring and overrides this with the symmetric edge ring.
 
         These indices are defined purely within the rectangular mesh's pixel indexing
         scheme (size = rows * cols) and are intended to be shifted / mapped to the full
@@ -184,15 +191,17 @@ class RectangularRTUAdaptDensity(AbstractMesh):
         Returns
         -------
         np.ndarray
-            A 1D array of positive indices corresponding to edge pixels.
+            A 1D array of positive indices corresponding to guard pixels.
         """
         from autoarray.inversion.mesh.mesh_geometry.rectangular import (
-            rectangular_edge_pixel_list_from,
+            rectangular_adaptive_guard_pixel_list_from,
         )
 
-        edge_pixel_list = rectangular_edge_pixel_list_from(shape_native=self.shape)
+        guard_pixel_list = rectangular_adaptive_guard_pixel_list_from(
+            shape_native=self.shape
+        )
 
-        return np.array(edge_pixel_list, dtype=int)
+        return np.array(guard_pixel_list, dtype=int)
 
     @property
     def interpolator_cls(self):

@@ -233,8 +233,7 @@ def test__rectangular_adaptive__guard_cells_have_zero_area_and_no_flux(name):
     space: rows 0 and 1 (above U_y = 1) and columns 0 and n - 1 (outside
     [0, 1] in U_x) never receive mapping weight, and their hats are never reached
     by the transformed coordinate so their area is exactly zero. Every other cell is live and
-    carries a positive area — including the bottom row (U_y = 0), which is live
-    although it sits in the `zeroed_pixels` edge ring.
+    carries a positive area — including the bottom row (U_y = 0).
     """
     _, mapper, areas, quadrature, _ = _setup(name)
 
@@ -250,6 +249,23 @@ def test__rectangular_adaptive__guard_cells_have_zero_area_and_no_flux(name):
     np.testing.assert_array_equal(mapped, ~guard)
     np.testing.assert_array_equal(area[guard], 0.0)
     assert np.all(area[~guard] > 0.0)
+
+
+@pytest.mark.parametrize("name", RECTANGULAR_ADAPTIVE)
+def test__rectangular_adaptive__zeroed_pixels_are_exactly_the_unmapped_guard_cells(
+    name,
+):
+    """
+    The adaptive meshes' `zeroed_pixels` must zero exactly the guard cells the mapper
+    never reaches (rows 0 and 1, columns 0 and n - 1): zeroing the live bottom row
+    (U_y = 0) would force real source flux to zero, and leaving guard row 1 out would
+    leave a dead row free in the solve.
+    """
+    _, mapper, _, quadrature, _ = _setup(name)
+
+    unmapped = np.flatnonzero(quadrature == 0.0)
+
+    np.testing.assert_array_equal(np.sort(np.asarray(mapper.zeroed_pixels)), unmapped)
 
 
 def test__rectangular_uniform__every_cell_is_one_node_spacing():

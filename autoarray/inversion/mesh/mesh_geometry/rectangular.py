@@ -387,6 +387,41 @@ def rectangular_edge_pixel_list_from(
     return np.sort(edge_pixel_indices).tolist()
 
 
+def rectangular_adaptive_guard_pixel_list_from(
+    shape_native: Tuple[int, int],
+) -> List[int]:
+    """
+    Returns a list of the 1D indices of the guard pixels of an adaptive rectangular
+    mesh (`RectangularBilinearAdapt*`, `RectangularRTUAdapt*`).
+
+    The adaptive mapper is node-based: node ``(row r, col c)`` sits at
+    ``U_y = (n_y - r - 1)/(n_y - 3)``, ``U_x = (c - 1)/(n_x - 3)`` in unit CDF space
+    (see `MeshGeometryRectangular.edges_transformed`). The data only spans
+    ``U in [0, 1]``, so the nodes it never reaches are rows 0 and 1 (``U_y > 1``) and
+    columns 0 and ``n_x - 1`` (``U_x < 0`` and ``U_x > 1``). The bottom row
+    (``U_y = 0``) is live. The guard ring is therefore lopsided in y and is not the
+    symmetric one-pixel edge ring of `rectangular_edge_pixel_list_from`, although it
+    has the same number of pixels.
+
+    Parameters
+    ----------
+    shape_native
+        The (rows, cols) shape of the rectangular 2D pixel grid.
+
+    Returns
+    -------
+    A sorted list of the 1D indices of all guard pixels.
+    """
+    rows, cols = shape_native
+
+    guard = np.zeros((rows, cols), dtype=bool)
+    guard[:2, :] = True
+    guard[:, 0] = True
+    guard[:, -1] = True
+
+    return np.flatnonzero(guard).tolist()
+
+
 class MeshGeometryRectangular(AbstractMeshGeometry):
 
     @property
