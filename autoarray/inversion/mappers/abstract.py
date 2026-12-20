@@ -223,13 +223,20 @@ class Mapper(LinearObj):
         (e.g. `mesh_grid[2,:]`) has a mapping to a data sub-pixel with index 10 (e.g. `grid_slim[10, :]).
 
         This is effectively a reversal of the array `pix_indexes_for_sub_slim_index`.
+
+        Only the first `pix_sizes_for_sub_slim_index[i]` entries of each row are read: rows are padded (e.g. with
+        -1 for Delaunay out-of-hull fallbacks and DelaunayNN), and Python's negative indexing would otherwise add
+        those sub-pixels to the last pixel's list.
         """
         sub_slim_indexes_for_pix_index = [[] for _ in range(self.pixels)]
 
-        pix_indexes_for_sub_slim_index = self.pix_indexes_for_sub_slim_index
+        pix_indexes_for_sub_slim_index = np.asarray(self.pix_indexes_for_sub_slim_index)
+        pix_sizes_for_sub_slim_index = np.asarray(self.pix_sizes_for_sub_slim_index)
 
-        for slim_index, pix_indexes in enumerate(pix_indexes_for_sub_slim_index):
-            for pix_index in pix_indexes:
+        for slim_index, (pix_indexes, pix_size) in enumerate(
+            zip(pix_indexes_for_sub_slim_index, pix_sizes_for_sub_slim_index)
+        ):
+            for pix_index in pix_indexes[: int(pix_size)]:
                 sub_slim_indexes_for_pix_index[int(pix_index)].append(slim_index)
 
         return sub_slim_indexes_for_pix_index
