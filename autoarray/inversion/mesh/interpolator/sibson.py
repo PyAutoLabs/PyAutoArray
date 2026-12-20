@@ -730,8 +730,10 @@ def sibson_numba_kernel(parallel: bool = True):
     containment tolerance, the same cavity-boundary area terms (PyAutoArray#610)
     in the same edge order, the same on-vertex / hull-edge / outside-mesh fallbacks,
     degeneracy and overflow diagnostics, and the same padding of unused slots.
-    Each query owns its scratch arrays and writes only its own output row, so
-    the parallel loop needs neither a reduction nor a lock.
+    Each block of queries owns its scratch arrays (allocated once per block, reset
+    per query, so the ``parallel=False`` build does not allocate per query) and each
+    query writes only its own output row, so the parallel loop needs neither a
+    reduction nor a lock.
 
     Two details are reproduced deliberately rather than approximated:
 
