@@ -1544,7 +1544,7 @@ class AbstractInversion:
         Pixels the solve never estimated are `NaN`
         ------------------------------------------
         Under `use_edge_zeroed_pixels` (the shipped default, and unconditional for the
-        `Rectangular*AdaptDensity` mesh family, whose `zeroed_pixels` is the whole edge ring) the solve excludes
+        `Rectangular*AdaptDensity` mesh family, whose `zeroed_pixels` is its unmapped guard ring) the solve excludes
         the mesh's boundary vertices and writes an exact `0.0` into `reconstruction` for them. This noise map
         reports **`NaN`** at exactly those pixels, meaning "never estimated" -- they have no uncertainty because
         they have no fitted value.
