@@ -44,7 +44,7 @@ def test__sub_slim_indexes_for_pix_index__multi_pixel_mappings__groups_slim_inde
             mappings=np.array(
                 [[0, 4], [1, 4], [2, 4], [0, 4], [1, 4], [3, 4], [0, 4], [3, 4]]
             ).astype("int"),
-            sizes=np.ones(8).astype("int"),
+            sizes=np.full(8, 2).astype("int"),
             weights=np.array(
                 [
                     [0.1, 0.9],

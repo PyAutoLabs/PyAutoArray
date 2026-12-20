@@ -100,6 +100,41 @@ def test__pix_indexes_for_sub_slim_index__delaunay_mesh__matches_util_and_expect
     ).all()
 
 
+
+def test__sub_slim_indexes_for_pix_index__delaunay_mesh__ignores_minus_one_padding(
+    grid_2d_sub_1_7x7,
+):
+    """
+    Out-of-hull sub-pixels use the nearest-vertex fallback `[v, -1, -1]` (size 1). The padded `-1` slots must
+    not be read as pixel indexes: Python's negative indexing would otherwise append those sub-pixels to the last
+    mesh pixel's list.
+    """
+    mesh_grid = aa.Grid2D.no_mask(
+        values=[[0.1, 0.1], [1.1, 0.6], [2.1, 0.1], [0.4, 1.1], [1.1, 7.1], [2.1, 1.1]],
+        shape_native=(3, 2),
+        pixel_scales=1.0,
+        over_sample_size=1,
+    )
+
+    mesh = aa.mesh.Delaunay(pixels=6)
+
+    interpolator = mesh.interpolator_from(
+        source_plane_data_grid=grid_2d_sub_1_7x7,
+        source_plane_mesh_grid=mesh_grid,
+    )
+
+    mapper = aa.Mapper(interpolator=interpolator)
+
+    assert mapper.sub_slim_indexes_for_pix_index == [
+        [0, 3, 4, 6, 7],
+        [1, 2],
+        [],
+        [2, 5, 8],
+        [],
+        [2],
+    ]
+
+
 # ----------------------------------------------------------------------------
 # Magnification quadrature (PyAutoArray#524).
 #
