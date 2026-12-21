@@ -176,13 +176,13 @@ def test__plot_mapper__failure_is_logged_as_a_warning(
 def test__regions_extent_from__empty_or_degenerate_regions_give_none():
     import numpy as np
 
-    from autoarray.plot.inversion import regions_extent_from
+    from autoarray.plot.inversion import _regions_extent_from
 
-    assert regions_extent_from(regions=[]) is None
-    assert regions_extent_from(regions=[None]) is None
-    assert regions_extent_from(regions=[[np.zeros((5, 2))]]) is None
+    assert _regions_extent_from(regions=[]) is None
+    assert _regions_extent_from(regions=[None]) is None
+    assert _regions_extent_from(regions=[[np.zeros((5, 2))]]) is None
 
-    extent = regions_extent_from(
+    extent = _regions_extent_from(
         regions=[[np.array([[1.0, 0.0], [1.0, 2.0], [0.0, 2.0], [1.0, 0.0]])]]
     )
 

@@ -632,9 +632,9 @@ def test__connected_polygon_groups_from__touching_cells_merge_and_separate_ones_
     cells = [_cell(0, 0), _cell(0, 1), _cell(1, 1), _cell(5, 5), _cell(6, 6)]
 
     # (0, 0)-(0, 1) share an edge, (0, 1)-(1, 1) share an edge, (5, 5)-(6, 6) share a corner.
-    assert plot_utils.connected_polygon_groups_from(cells) == [[0, 1, 2], [3, 4]]
+    assert plot_utils._connected_polygon_groups_from(cells) == [[0, 1, 2], [3, 4]]
 
-    assert plot_utils.connected_polygon_groups_from([_cell(0, 0), _cell(0, 2)]) == [
+    assert plot_utils._connected_polygon_groups_from([_cell(0, 0), _cell(0, 2)]) == [
         [0],
         [1],
     ]

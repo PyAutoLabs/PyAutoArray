@@ -22,7 +22,7 @@ from autoarray.plot.utils import (
 )
 
 
-def regions_extent_from(
+def _regions_extent_from(
     regions: List, zoom_extent_scale: float = 1.0, padding: float = 1.5
 ) -> Optional[Tuple[float, float, float, float]]:
     """
@@ -147,8 +147,8 @@ def plot_inversion_reconstruction(
         Unit appended to the middle colour-bar label. ``None`` reads it from config; ``""`` shows no unit.
     zoom_to_brightest
         Pass through to ``mapper.extent_from``. When ``pixel_values`` is ``None`` there is nothing
-        bright to zoom to, so if ``regions`` are given the figure zooms to them instead (see
-        :func:`regions_extent_from`); otherwise the whole mesh is shown.
+        bright to zoom to, so if ``regions`` are given the figure zooms to them instead (their
+        bounding box, padded by 1.5); otherwise the whole mesh is shown.
     arcsec_after_decimal
         Per-call override of the ``ticks.symbol_over_decimal`` config flag.
         When ``True`` the arcsecond tick labels place the ``″`` symbol over the
@@ -213,7 +213,7 @@ def plot_inversion_reconstruction(
     zoom_to_regions = pixel_values is None and zoom_to_brightest and regions is not None
 
     extent = (
-        regions_extent_from(regions=regions, zoom_extent_scale=zoom_extent_scale)
+        _regions_extent_from(regions=regions, zoom_extent_scale=zoom_extent_scale)
         if zoom_to_regions
         else None
     )
@@ -311,7 +311,7 @@ def plot_inversion_reconstruction(
 
         if zoom_to_regions:
             # Zoom to the regions where they are drawn, after the display reflection.
-            extent = regions_extent_from(
+            extent = _regions_extent_from(
                 regions=regions, zoom_extent_scale=zoom_extent_scale
             )
 

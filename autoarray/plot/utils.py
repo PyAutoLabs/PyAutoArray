@@ -1419,7 +1419,7 @@ def apply_extent(
 REGION_COLORS_DEFAULT = ["r", "g", "b", "m", "c", "y"]
 
 
-def connected_polygon_groups_from(polygons: List[np.ndarray]) -> List[List[int]]:
+def _connected_polygon_groups_from(polygons: List[np.ndarray]) -> List[List[int]]:
     """
     Group polygons into connected pieces, where two polygons are connected if they share a vertex.
 
@@ -1541,7 +1541,7 @@ def plot_regions(
         The alpha of each region's fill; the outline is always drawn opaque.
     region_labels
         A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece
-        of the region (see :func:`connected_polygon_groups_from`). A region whose polygons are
+        of the region (polygons sharing a vertex are one piece). A region whose polygons are
         the multiple images of one lensed source gets its label once per image, so every image is
         labelled and no label lands on the empty sky between them; a source-plane region made of
         many touching mesh cells gets a single label rather than one per cell. ``None`` draws no
@@ -1586,7 +1586,7 @@ def plot_regions(
             # region is the union of its mesh cells, so a label per polygon stamps it once per
             # cell. Polygons sharing a vertex are one piece: touching mesh cells merge, separate
             # images do not.
-            for group in connected_polygon_groups_from(points):
+            for group in _connected_polygon_groups_from(points):
                 y_label, x_label = _label_position_from([points[j] for j in group])
 
                 ax.annotate(
