@@ -78,7 +78,8 @@ def plot_mapper(
     title
         Figure title.
     zoom_to_brightest
-        Zoom the source plane to the brightest region.
+        Zoom the source plane to the brightest region. With ``solution_vector=None`` there is no
+        brightest region, so the figure zooms to ``regions`` when they are given.
     interpolated
         For Delaunay / kNN / natural-neighbour meshes, draw the interpolant the
         likelihood uses (the mapper's own interpolator evaluated on a uniform
@@ -118,7 +119,11 @@ def plot_mapper(
             cb_unit=cb_unit,
         )
     except Exception as exc:
-        logger.info(f"Could not plot the source-plane via the Mapper: {exc}")
+        # Not re-raised: plot_mapper runs inside model-fit visualizers, where a plotting failure
+        # must not stop the fit. A warning with the traceback keeps the failure visible.
+        logger.warning(
+            f"Could not plot the source-plane via the Mapper: {exc}", exc_info=True
+        )
 
 
 def subplot_image_and_mapper(
