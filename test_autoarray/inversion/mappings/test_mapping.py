@@ -235,3 +235,52 @@ def test__mapper_mappings_from__flat_pix_indexes_is_one_mapping(
 
     assert len(mappings) == 1
     assert (mappings[0].pix_indexes == np.array([0, 1])).all()
+
+
+def make_bilinear_adapt_density_mapper():
+    """
+    A `RectangularBilinearAdaptDensity` mapper, whose mesh has zero-extent guard cells on its
+    edges which no traced coordinate lands in.
+    """
+    grid = aa.Grid2D.uniform(shape_native=(30, 30), pixel_scales=0.1, over_sample_size=2)
+
+    interpolator = aa.mesh.RectangularBilinearAdaptDensity(
+        shape=(8, 8)
+    ).interpolator_from(source_plane_data_grid=grid, source_plane_mesh_grid=None)
+
+    return aa.Mapper(interpolator=interpolator)
+
+
+def test__mapper_mappings_from__unmapped_guard_cell_raises():
+    mapper = make_bilinear_adapt_density_mapper()
+
+    weights = np.asarray(mapper.mapping_matrix).sum(axis=0)
+
+    # The top-left cell is a guard cell: nothing maps to it.
+    assert weights[0] == 0.0
+
+    with pytest.raises(ValueError, match="No data pixel maps to the mesh pixels \\[0\\]"):
+        mapper.mappings_from(pix_indexes=[[0]])
+
+    # One unmapped group among mapped ones still raises, rather than dropping out of the figure.
+    mapped_index = int(np.argmax(weights))
+
+    with pytest.raises(ValueError):
+        mapper.mappings_from(pix_indexes=[[mapped_index], [0]])
+
+
+def test__mapper_mappings_from__every_mapped_cell_has_an_image_region():
+    mapper = make_bilinear_adapt_density_mapper()
+
+    weights = np.asarray(mapper.mapping_matrix).sum(axis=0)
+
+    mapped = np.flatnonzero(weights > 0.0)
+
+    mappings = mapper.mappings_from(pix_indexes=[[int(index)] for index in mapped])
+
+    assert all(len(mapping.image_regions) > 0 for mapping in mappings)
+
+    # A group mixing a guard cell with mapped cells maps to the image of its mapped cells.
+    mappings = mapper.mappings_from(pix_indexes=[[0, int(mapped[0])]])
+
+    assert len(mappings[0].image_regions) > 0
