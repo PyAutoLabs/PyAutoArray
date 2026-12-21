@@ -79,7 +79,8 @@ def plot_mapper(
         Figure title.
     zoom_to_brightest
         Zoom the source plane to the brightest region. With ``solution_vector=None`` there is no
-        brightest region, so the figure zooms to ``regions`` when they are given.
+        brightest region, so on a rectangular mesh the figure zooms to ``regions`` when they are
+        given (Delaunay / kNN meshes need a ``solution_vector`` to draw).
     interpolated
         For Delaunay / kNN / natural-neighbour meshes, draw the interpolant the
         likelihood uses (the mapper's own interpolator evaluated on a uniform
