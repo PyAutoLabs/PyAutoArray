@@ -1078,13 +1078,17 @@ def test__sparse_lin_alg_imaging_numba__index_arrays_are_int32_and_lossless(kern
 
 @pytest.mark.parametrize("kernel", KERNELS_ODD, ids=KERNEL_IDS)
 @pytest.mark.parametrize("pix_pixels", [7, 64])
+@pytest.mark.parametrize(
+    "two_stage_max_pix_pixels", [4096, 0], ids=["two_stage", "direct"]
+)
 def test__sparse_lin_alg_imaging_numba__int32_indexes_give_bit_identical_curvature(
-    kernel, pix_pixels
+    kernel, pix_pixels, two_stage_max_pix_pixels
 ):
     """
     The numba kernels only index with `indexes` and `lengths`, so the int32 storage must
     give the curvature matrix (diagonal and off-diagonal blocks) bit-for-bit equal to the
-    int64 route it replaces.
+    int64 route it replaces. `two_stage_max_pix_pixels` selects each of the two diagonal
+    kernels (two-stage below the threshold, direct above it).
     """
     operator, indexes_int64, lengths_int64, mappings = (
         _sparse_operator_int32_and_int64(kernel=kernel, pix_pixels=pix_pixels)
@@ -1097,6 +1101,7 @@ def test__sparse_lin_alg_imaging_numba__int32_indexes_give_bit_identical_curvatu
         psf_precision_indexes=operator.indexes,
         psf_precision_lengths=operator.lengths,
         pix_pixels=pix_pixels,
+        two_stage_max_pix_pixels=two_stage_max_pix_pixels,
         **mappings,
     )
     curvature_int64 = util.curvature_matrix_via_sparse_operator_from(
@@ -1104,6 +1109,7 @@ def test__sparse_lin_alg_imaging_numba__int32_indexes_give_bit_identical_curvatu
         psf_precision_indexes=indexes_int64,
         psf_precision_lengths=lengths_int64,
         pix_pixels=pix_pixels,
+        two_stage_max_pix_pixels=two_stage_max_pix_pixels,
         **mappings,
     )
 
