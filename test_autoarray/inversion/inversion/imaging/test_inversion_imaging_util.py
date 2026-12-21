@@ -1017,3 +1017,142 @@ def test__curvature_matrix_via_sparse_operator_from__dispatches_on_the_two_stage
             **kwargs
         ),
     )
+
+
+def _sparse_operator_int32_and_int64(kernel, pix_pixels=7):
+    (
+        noise_map,
+        native_index_for_slim_index,
+        data_to_pix_unique,
+        data_weights,
+        pix_lengths,
+    ) = _sparse_operator_mappings(pix_pixels=pix_pixels)
+
+    (
+        psf_precision_operator,
+        psf_precision_indexes,
+        psf_precision_lengths,
+    ) = aa.util.inversion_imaging_numba.psf_precision_operator_sparse_from(
+        noise_map_native=noise_map,
+        kernel_native=kernel,
+        native_index_for_slim_index=native_index_for_slim_index,
+    )
+
+    operator = aa.util.inversion_imaging_numba.SparseLinAlgImagingNumba(
+        psf_precision_operator_sparse=psf_precision_operator,
+        indexes=psf_precision_indexes,
+        lengths=psf_precision_lengths,
+        noise_map=None,
+        psf=None,
+        mask=None,
+    )
+
+    mappings = dict(
+        data_to_pix_unique=data_to_pix_unique,
+        data_weights=data_weights,
+        pix_lengths=pix_lengths,
+    )
+
+    return (
+        operator,
+        psf_precision_indexes.astype(np.int64),
+        psf_precision_lengths.astype(np.int64),
+        mappings,
+    )
+
+
+@pytest.mark.parametrize("kernel", KERNELS_ODD, ids=KERNEL_IDS)
+def test__sparse_lin_alg_imaging_numba__index_arrays_are_int32_and_lossless(kernel):
+    operator, indexes_int64, lengths_int64, _ = _sparse_operator_int32_and_int64(
+        kernel=kernel
+    )
+
+    assert operator.indexes.dtype == np.int32
+    assert operator.lengths.dtype == np.int32
+    assert operator.indexes.flags["C_CONTIGUOUS"]
+    assert operator.lengths.flags["C_CONTIGUOUS"]
+
+    np.testing.assert_array_equal(operator.indexes, indexes_int64)
+    np.testing.assert_array_equal(operator.lengths, lengths_int64)
+
+
+@pytest.mark.parametrize("kernel", KERNELS_ODD, ids=KERNEL_IDS)
+@pytest.mark.parametrize("pix_pixels", [7, 64])
+@pytest.mark.parametrize(
+    "two_stage_max_pix_pixels", [4096, 0], ids=["two_stage", "direct"]
+)
+def test__sparse_lin_alg_imaging_numba__int32_indexes_give_bit_identical_curvature(
+    kernel, pix_pixels, two_stage_max_pix_pixels
+):
+    """
+    The numba kernels only index with `indexes` and `lengths`, so the int32 storage must
+    give the curvature matrix (diagonal and off-diagonal blocks) bit-for-bit equal to the
+    int64 route it replaces. `two_stage_max_pix_pixels` selects each of the two diagonal
+    kernels (two-stage below the threshold, direct above it).
+    """
+    operator, indexes_int64, lengths_int64, mappings = (
+        _sparse_operator_int32_and_int64(kernel=kernel, pix_pixels=pix_pixels)
+    )
+
+    util = aa.util.inversion_imaging_numba
+
+    curvature_int32 = util.curvature_matrix_via_sparse_operator_from(
+        psf_precision_operator=operator.psf_precision_operator_sparse,
+        psf_precision_indexes=operator.indexes,
+        psf_precision_lengths=operator.lengths,
+        pix_pixels=pix_pixels,
+        two_stage_max_pix_pixels=two_stage_max_pix_pixels,
+        **mappings,
+    )
+    curvature_int64 = util.curvature_matrix_via_sparse_operator_from(
+        psf_precision_operator=operator.psf_precision_operator_sparse,
+        psf_precision_indexes=indexes_int64,
+        psf_precision_lengths=lengths_int64,
+        pix_pixels=pix_pixels,
+        two_stage_max_pix_pixels=two_stage_max_pix_pixels,
+        **mappings,
+    )
+
+    np.testing.assert_array_equal(curvature_int32, curvature_int64)
+
+    off_diag = {}
+
+    for name, indexes, lengths in (
+        ("int32", operator.indexes, operator.lengths),
+        ("int64", indexes_int64, lengths_int64),
+    ):
+        off_diag[name] = util.curvature_matrix_off_diags_via_sparse_operator_from(
+            psf_precision_operator=operator.psf_precision_operator_sparse,
+            psf_precision_indexes=indexes,
+            psf_precision_lengths=lengths,
+            data_to_pix_unique_0=mappings["data_to_pix_unique"],
+            data_weights_0=mappings["data_weights"],
+            pix_lengths_0=mappings["pix_lengths"],
+            pix_pixels_0=pix_pixels,
+            data_to_pix_unique_1=mappings["data_to_pix_unique"],
+            data_weights_1=mappings["data_weights"],
+            pix_lengths_1=mappings["pix_lengths"],
+            pix_pixels_1=pix_pixels,
+        )
+
+    np.testing.assert_array_equal(off_diag["int32"], off_diag["int64"])
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([0, 2**31], dtype=np.int64),
+        np.array([-1, 3], dtype=np.int64),
+    ],
+    ids=["above_int32_max", "negative"],
+)
+def test__sparse_lin_alg_imaging_numba__index_array_outside_int32_raises(values):
+    with pytest.raises(aa.exc.InversionException, match="int32"):
+        aa.util.inversion_imaging_numba.SparseLinAlgImagingNumba(
+            psf_precision_operator_sparse=np.ones(2),
+            indexes=values,
+            lengths=np.array([2]),
+            noise_map=None,
+            psf=None,
+            mask=None,
+        )

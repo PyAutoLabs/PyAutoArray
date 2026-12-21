@@ -1233,6 +1233,46 @@ def mapped_reconstructed_data_via_image_to_pix_unique_from(
     return mapped_reconstructed_operated_data
 
 
+INDEX_INT32_MAX = np.iinfo(np.int32).max
+
+
+def index_array_int32_from(array: np.ndarray, name: str) -> np.ndarray:
+    """
+    Returns an index array of the sparse operator as a contiguous int32 array, after checking every value fits.
+
+    The index arrays of `SparseLinAlgImagingNumba` (`indexes`, `lengths`) hold slim image-pixel indexes and per-pixel
+    pair counts, which are far below 2**31 for any dataset that fits in memory. Storing them as int32 rather than
+    int64 halves the `indexes` array, which is as large as the precision operator itself (~89 MB each at HST
+    resolution with a 3.5" mask), reducing per-process memory and the size of a pickled dataset. The numba kernels
+    that consume these arrays only index with them, so results are unchanged.
+
+    Parameters
+    ----------
+    array
+        The index array, of any integer or integer-valued float dtype.
+    name
+        The attribute name, used in the error message.
+
+    Raises
+    ------
+    InversionException
+        If a value is negative or exceeds the int32 maximum, so the array cannot be stored as int32 losslessly.
+    """
+    array = np.asarray(array)
+
+    if array.size > 0 and (array.min() < 0 or array.max() > INDEX_INT32_MAX):
+        from autoarray import exc
+
+        raise exc.InversionException(
+            f"The sparse operator index array `{name}` has values in the range "
+            f"[{array.min()}, {array.max()}], which do not fit in int32 (maximum "
+            f"{INDEX_INT32_MAX}). This dataset is too large for the int32 index "
+            f"storage of `SparseLinAlgImagingNumba`."
+        )
+
+    return np.ascontiguousarray(array, dtype=np.int32)
+
+
 class SparseLinAlgImagingNumba:
     def __init__(
         self,
@@ -1258,15 +1298,15 @@ class SparseLinAlgImagingNumba:
             curvature matrix as possible.
         indexes
             The image-pixel indexes of the curvature preload matrix, which are used to compute the curvature matrix
-            efficiently when performing an inversion.
+            efficiently when performing an inversion. Stored as int32 (see `index_array_int32_from`).
         lengths
             The lengths of how many indexes each curvature preload contains, again used to compute the curvature
-            matrix efficienctly.
+            matrix efficienctly. Stored as int32 (see `index_array_int32_from`).
         """
 
         self.psf_precision_operator_sparse = psf_precision_operator_sparse
-        self.indexes = indexes
-        self.lengths = lengths
+        self.indexes = index_array_int32_from(indexes, name="indexes")
+        self.lengths = index_array_int32_from(lengths, name="lengths")
         self.noise_map = noise_map
         self.psf = psf
         self.mask = mask
