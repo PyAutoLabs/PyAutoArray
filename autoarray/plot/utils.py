@@ -1419,6 +1419,101 @@ def apply_extent(
 REGION_COLORS_DEFAULT = ["r", "g", "b", "m", "c", "y"]
 
 
+def _connected_polygon_groups_from(polygons: List[np.ndarray]) -> List[List[int]]:
+    """
+    Group polygons into connected pieces, where two polygons are connected if they share a vertex.
+
+    Adjacent cells of a mesh (rectangular cells, Voronoi cells) share their corner vertices exactly,
+    so the cells of one source-plane region form a single piece. The separate image-plane regions
+    a source region maps to are separate connected components of the data pixels, so they share no
+    pixel corner and each stays its own piece.
+
+    Parameters
+    ----------
+    polygons
+        The polygons, each an ``(N, 2)`` array of ``(y, x)`` coordinates.
+
+    Returns
+    -------
+    The indexes of the polygons in each piece, with pieces ordered by their first polygon.
+    """
+    total = len(polygons)
+
+    parent = list(range(total))
+
+    def _root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    scale = max(
+        (float(np.max(np.abs(polygon))) for polygon in polygons if polygon.size > 0),
+        default=0.0,
+    )
+    tolerance = 1.0e-9 * scale if scale > 0.0 else 1.0e-12
+
+    owner = {}
+
+    for index, polygon in enumerate(polygons):
+        for key in map(tuple, np.round(polygon / tolerance).astype(np.int64)):
+            other = owner.setdefault(key, index)
+
+            if other != index:
+                parent[_root(index)] = _root(other)
+
+    groups = {}
+
+    for index in range(total):
+        groups.setdefault(_root(index), []).append(index)
+
+    return sorted(groups.values(), key=lambda group: group[0])
+
+
+def _label_position_from(polygons: List[np.ndarray]) -> Tuple[float, float]:
+    """
+    The ``(y, x)`` position of the label of one connected piece of a region.
+
+    A single polygon is labelled at the mean of its vertices. A piece of several polygons is
+    labelled at the centre of its polygon nearest the piece's area-weighted centre, so the label
+    always lands on the piece even when the piece is not convex.
+
+    Parameters
+    ----------
+    polygons
+        The polygons of the piece, each an ``(N, 2)`` array of ``(y, x)`` coordinates.
+
+    Returns
+    -------
+    The ``(y, x)`` label position.
+    """
+    centres = np.asarray([np.mean(polygon, axis=0) for polygon in polygons])
+
+    if len(polygons) == 1:
+        return float(centres[0, 0]), float(centres[0, 1])
+
+    areas = np.asarray(
+        [
+            0.5
+            * abs(
+                float(
+                    np.dot(polygon[:, 1], np.roll(polygon[:, 0], -1))
+                    - np.dot(polygon[:, 0], np.roll(polygon[:, 1], -1))
+                )
+            )
+            for polygon in polygons
+        ]
+    )
+
+    weights = areas if np.sum(areas) > 0.0 else np.ones(len(polygons))
+
+    centre = np.sum(centres * weights[:, None], axis=0) / np.sum(weights)
+
+    nearest = int(np.argmin(np.sum((centres - centre) ** 2, axis=1)))
+
+    return float(centres[nearest, 0]), float(centres[nearest, 1])
+
+
 def plot_regions(
     ax,
     regions,
@@ -1445,10 +1540,12 @@ def plot_regions(
     region_alpha
         The alpha of each region's fill; the outline is always drawn opaque.
     region_labels
-        A text label drawn at the centre of each polygon of each region, e.g. ``["1", "2"]``.
-        A region with several polygons -- the multiple images of one lensed source -- gets its
-        label repeated once per image, so every image is labelled and no label lands on the
-        empty sky between them. ``None`` draws no labels.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece
+        of the region (polygons sharing a vertex are one piece). A region whose polygons are
+        the multiple images of one lensed source gets its label once per image, so every image is
+        labelled and no label lands on the empty sky between them; a source-plane region made of
+        many touching mesh cells gets a single label rather than one per cell. ``None`` draws no
+        labels.
     """
     if regions is None:
         return
@@ -1482,19 +1579,19 @@ def plot_regions(
             ax.plot(polygon[:, 1], polygon[:, 0], color=color, linewidth=1, zorder=5)
 
         if region_labels is not None and i < len(region_labels) and len(points) > 0:
-            # One label per polygon, at that polygon's own centre -- not one label at the
-            # centre of all of them. A region whose polygons are the multiple images of a
-            # lensed source has its polygons on opposite sides of the lens, so a single
-            # label at their combined mean lands between them, on empty sky, labelling
-            # nothing. A single-polygon region is unaffected: its polygon's mean is the
-            # region's mean.
-            for polygon in points:
+            # One label per connected piece of the region -- not one at the centre of all its
+            # polygons, and not one per polygon. A region whose polygons are the multiple images
+            # of a lensed source has its polygons on opposite sides of the lens, so a single
+            # label at their combined mean lands between them, on empty sky. A source-plane
+            # region is the union of its mesh cells, so a label per polygon stamps it once per
+            # cell. Polygons sharing a vertex are one piece: touching mesh cells merge, separate
+            # images do not.
+            for group in _connected_polygon_groups_from(points):
+                y_label, x_label = _label_position_from([points[j] for j in group])
+
                 ax.annotate(
                     str(region_labels[i]),
-                    xy=(
-                        float(np.mean(polygon[:, 1])),
-                        float(np.mean(polygon[:, 0])),
-                    ),
+                    xy=(x_label, y_label),
                     color=color,
                     fontsize=12,
                     fontweight="bold",

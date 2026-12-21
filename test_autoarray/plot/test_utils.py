@@ -621,6 +621,83 @@ def test__plot_regions__single_polygon_region_is_labelled_once():
         plt.close(figure)
 
 
+def _cell(row, col):
+    """A unit square mesh cell, as a closed ``(y, x)`` loop like `source_contours_from` returns."""
+    y0, y1 = float(-row), float(-row - 1)
+    x0, x1 = float(col), float(col + 1)
+    return np.asarray([[y0, x0], [y0, x1], [y1, x1], [y1, x0], [y0, x0]])
+
+
+def test__connected_polygon_groups_from__touching_cells_merge_and_separate_ones_do_not():
+    cells = [_cell(0, 0), _cell(0, 1), _cell(1, 1), _cell(5, 5), _cell(6, 6)]
+
+    # (0, 0)-(0, 1) share an edge, (0, 1)-(1, 1) share an edge, (5, 5)-(6, 6) share a corner.
+    assert plot_utils._connected_polygon_groups_from(cells) == [[0, 1, 2], [3, 4]]
+
+    assert plot_utils._connected_polygon_groups_from([_cell(0, 0), _cell(0, 2)]) == [
+        [0],
+        [1],
+    ]
+
+
+def test__plot_regions__source_clump_of_many_cells_is_labelled_once():
+    """
+    A source-plane region is the union of its mesh cells, one polygon per cell. Labelling every
+    polygon stamped the label once per cell, so a clump of touching cells gets one label.
+    """
+    import matplotlib.pyplot as plt
+
+    clump = [_cell(row, col) for row in range(3) for col in range(3)]
+    other = [_cell(10, 10)]
+
+    figure, ax = plt.subplots()
+
+    try:
+        plot_utils.plot_regions(
+            ax=ax, regions=[clump + other], region_labels=["1"]
+        )
+
+        texts = [text for text in ax.texts if text.get_text() == "1"]
+
+        # One label for the 3x3 clump, one for the separate cell.
+        assert len(texts) == 2
+
+        positions = sorted(
+            (float(text.get_position()[1]), float(text.get_position()[0]))
+            for text in texts
+        )
+
+        # The clump's label sits on its centre cell, at that cell's vertex mean.
+        assert positions[1] == pytest.approx(tuple(np.mean(_cell(1, 1), axis=0)))
+    finally:
+        plt.close(figure)
+
+
+def test__plot_regions__l_shaped_clump_label_lands_on_the_clump():
+    import matplotlib.pyplot as plt
+
+    clump = [_cell(0, 0), _cell(1, 0), _cell(2, 0), _cell(2, 1), _cell(2, 2)]
+
+    figure, ax = plt.subplots()
+
+    try:
+        plot_utils.plot_regions(ax=ax, regions=[clump], region_labels=["1"])
+
+        texts = [text for text in ax.texts if text.get_text() == "1"]
+
+        assert len(texts) == 1
+
+        x, y = (float(value) for value in texts[0].get_position())
+
+        centres = [tuple(np.mean(cell, axis=0)) for cell in clump]
+
+        assert any(
+            (y, x) == pytest.approx(centre) for centre in centres
+        )
+    finally:
+        plt.close(figure)
+
+
 def test__round_ticks__two_significant_figures_by_default():
     from autoarray.plot.utils import _round_ticks
 

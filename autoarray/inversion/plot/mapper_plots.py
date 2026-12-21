@@ -72,11 +72,15 @@ def plot_mapper(
     region_alpha
         The alpha of each region's fill.
     region_labels
-        A text label drawn at the centre of each region.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     title
         Figure title.
     zoom_to_brightest
-        Zoom the source plane to the brightest region.
+        Zoom the source plane to the brightest region. With ``solution_vector=None`` there is no
+        brightest region, so on a rectangular mesh the figure zooms to ``regions`` when they are
+        given (Delaunay / kNN meshes need a ``solution_vector`` to draw).
     interpolated
         For Delaunay / kNN / natural-neighbour meshes, draw the interpolant the
         likelihood uses (the mapper's own interpolator evaluated on a uniform
@@ -116,7 +120,11 @@ def plot_mapper(
             cb_unit=cb_unit,
         )
     except Exception as exc:
-        logger.info(f"Could not plot the source-plane via the Mapper: {exc}")
+        # Not re-raised: plot_mapper runs inside model-fit visualizers, where a plotting failure
+        # must not stop the fit. A warning with the traceback keeps the failure visible.
+        logger.warning(
+            f"Could not plot the source-plane via the Mapper: {exc}", exc_info=True
+        )
 
 
 def subplot_image_and_mapper(
@@ -163,7 +171,9 @@ def subplot_image_and_mapper(
     region_colors
         The colour of each region, cycled if there are more regions than colours.
     region_labels
-        A text label drawn at the centre of each region, e.g. ``["1", "2"]``.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     """
     fig, axes = subplots(1, 2, figsize=conf_subplot_figsize(1, 2))
 

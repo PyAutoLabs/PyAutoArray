@@ -22,6 +22,72 @@ from autoarray.plot.utils import (
 )
 
 
+def _regions_extent_from(
+    regions: List, zoom_extent_scale: float = 1.0, padding: float = 1.5
+) -> Optional[Tuple[float, float, float, float]]:
+    """
+    A square ``(x_min, x_max, y_min, y_max)`` extent centred on a set of regions.
+
+    Used to zoom a source-plane figure with no reconstruction to the regions drawn on it, so a
+    region of one small adaptive-mesh cell fills the panel rather than drawing as a speck.
+
+    Parameters
+    ----------
+    regions
+        A list of regions, each a list of ``(N, 2)`` arrays of ``(y, x)`` coordinates (or a single
+        ``(N, 2)`` array, or ``None``).
+    zoom_extent_scale
+        Multiplies the half-width of the extent; values above 1 zoom out.
+    padding
+        The half-width of the extent over the half-width of the regions' bounding box, so the
+        regions do not touch the panel edges.
+
+    Returns
+    -------
+    The extent, or ``None`` if the regions have no points or no spatial extent.
+    """
+    points = []
+
+    for region in regions:
+        if region is None:
+            continue
+
+        polygons = (
+            [region]
+            if isinstance(region, np.ndarray) and region.ndim == 2
+            else list(region)
+        )
+
+        for polygon in polygons:
+            polygon = np.asarray(polygon, dtype=float).reshape(-1, 2)
+
+            if polygon.shape[0] > 0:
+                points.append(polygon)
+
+    if len(points) == 0:
+        return None
+
+    points = np.concatenate(points)
+
+    y_min, x_min = np.min(points, axis=0)
+    y_max, x_max = np.max(points, axis=0)
+
+    half = 0.5 * max(y_max - y_min, x_max - x_min) * padding * zoom_extent_scale
+
+    if not np.isfinite(half) or half <= 0.0:
+        return None
+
+    y_centre = 0.5 * (y_min + y_max)
+    x_centre = 0.5 * (x_min + x_max)
+
+    return (
+        float(x_centre - half),
+        float(x_centre + half),
+        float(y_centre - half),
+        float(y_centre + half),
+    )
+
+
 def plot_inversion_reconstruction(
     pixel_values: np.ndarray,
     mapper,
@@ -80,7 +146,9 @@ def plot_inversion_reconstruction(
     cb_unit
         Unit appended to the middle colour-bar label. ``None`` reads it from config; ``""`` shows no unit.
     zoom_to_brightest
-        Pass through to ``mapper.extent_from``.
+        Pass through to ``mapper.extent_from``. When ``pixel_values`` is ``None`` there is nothing
+        bright to zoom to, so if ``regions`` are given the figure zooms to them instead (their
+        bounding box, padded by 1.5); otherwise the whole mesh is shown.
     arcsec_after_decimal
         Per-call override of the ``ticks.symbol_over_decimal`` config flag.
         When ``True`` the arcsecond tick labels place the ``″`` symbol over the
@@ -112,7 +180,9 @@ def plot_inversion_reconstruction(
     region_alpha
         The alpha of each region's fill; the outline is always drawn opaque.
     region_labels
-        A text label drawn at the centre of each region, e.g. ``["1", "2"]``.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     figsize, output_path, output_filename, output_format
         Figure output controls.
     """
@@ -140,11 +210,22 @@ def plot_inversion_reconstruction(
     # --- colour normalisation --------------------------------------------------
     norm = norm_from(array=pixel_values, use_log10=use_log10, vmin=vmin, vmax=vmax)
 
-    extent = mapper.extent_from(
-        values=pixel_values,
-        zoom_to_brightest=zoom_to_brightest,
-        zoom_extent_scale=zoom_extent_scale,
+    zoom_to_regions = pixel_values is None and zoom_to_brightest and regions is not None
+
+    extent = (
+        _regions_extent_from(regions=regions, zoom_extent_scale=zoom_extent_scale)
+        if zoom_to_regions
+        else None
     )
+
+    if extent is None:
+        zoom_to_regions = False
+
+        extent = mapper.extent_from(
+            values=pixel_values,
+            zoom_to_brightest=zoom_to_brightest,
+            zoom_extent_scale=zoom_extent_scale,
+        )
 
     is_subplot = not owns_figure
 
@@ -227,6 +308,12 @@ def plot_inversion_reconstruction(
                 for region in regions
             ]
         grid = _for_origin(numpy_grid(grid))
+
+        if zoom_to_regions:
+            # Zoom to the regions where they are drawn, after the display reflection.
+            extent = _regions_extent_from(
+                regions=regions, zoom_extent_scale=zoom_extent_scale
+            )
 
     if lines is not None:
         for i, line in enumerate(lines):

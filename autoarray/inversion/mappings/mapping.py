@@ -722,8 +722,29 @@ def mappings_from(
     Returns
     -------
     One `Mapping` per group of mesh pixels.
+
+    Raises
+    ------
+    ValueError
+        If no data pixel maps to any mesh pixel of a group (its summed mapping weight is zero). Such
+        a group has no image-plane region at all, so it would vanish silently from a `regions=`
+        figure. On an adaptive rectangular mesh (e.g. `RectangularBilinearAdaptDensity`) these are
+        the guard cells on the edge of the mesh, which have zero extent and receive no traced
+        coordinates by design.
     """
     groups = pix_index_groups_from(pix_indexes=pix_indexes)
+
+    mapping_matrix = np.asarray(mapper.mapping_matrix)
+
+    for group in groups:
+        if not np.any(mapping_matrix[:, group] > 0.0):
+            raise ValueError(
+                f"No data pixel maps to the mesh pixels {group.tolist()}, so their mapping has no "
+                "image-plane region. On an adaptive rectangular mesh (e.g. "
+                "RectangularBilinearAdaptDensity) the cells on the edge of the mesh are guard "
+                "cells of zero extent which no traced coordinate lands in; choose mesh pixels "
+                "the data maps to (e.g. where mapper.mapping_matrix.sum(axis=0) > 0)."
+            )
 
     mesh_grid = np.asarray(
         mapper.source_plane_mesh_grid.array

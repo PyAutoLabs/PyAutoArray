@@ -79,3 +79,112 @@ def test__subplot_image_and_mapper__with_regions(
     )
 
     assert str(Path(plot_path) / "image_and_mapper_regions.png") in plot_patch.paths
+
+
+def _axes_limits(ax):
+    x_min, x_max = sorted(ax.get_xlim())
+    y_min, y_max = sorted(ax.get_ylim())
+    return x_min, x_max, y_min, y_max
+
+
+def test__plot_mapper__no_solution_vector__zooms_to_the_regions(
+    rectangular_mapper_7x7_3x3,
+):
+    """
+    With no reconstruction there is no brightest region to zoom to, so a figure of one mesh cell
+    used to show the whole mesh with the cell as a speck. It now zooms to the regions drawn.
+    """
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    mapping = rectangular_mapper_7x7_3x3.mappings_from(pix_indexes=[[0]])[0]
+
+    figure, ax = plt.subplots()
+
+    try:
+        aplt.plot_mapper(
+            mapper=rectangular_mapper_7x7_3x3,
+            regions=[mapping.source_contours],
+            ax=ax,
+        )
+
+        x_min, x_max, y_min, y_max = _axes_limits(ax)
+
+        cell = mapping.source_contours[0]
+        cell_width = float(np.ptp(cell[:, 1]))
+
+        # The panel is the cell padded by 1.5, not the 3x3 mesh.
+        assert x_max - x_min == pytest.approx(1.5 * cell_width)
+        assert y_max - y_min == pytest.approx(1.5 * cell_width)
+
+        # The drawn cell (after any display reflection) lies inside the panel.
+        drawn = ax.patches[0].get_xy()
+
+        assert np.all((drawn[:, 0] >= x_min - 1e-9) & (drawn[:, 0] <= x_max + 1e-9))
+        assert np.all((drawn[:, 1] >= y_min - 1e-9) & (drawn[:, 1] <= y_max + 1e-9))
+    finally:
+        plt.close(figure)
+
+
+def test__plot_mapper__no_solution_vector_no_regions__shows_the_whole_mesh(
+    rectangular_mapper_7x7_3x3,
+):
+    import matplotlib.pyplot as plt
+
+    from autoarray.geometry import geometry_util
+
+    figure, ax = plt.subplots()
+
+    try:
+        aplt.plot_mapper(mapper=rectangular_mapper_7x7_3x3, ax=ax)
+
+        expected = geometry_util.extent_symmetric_from(
+            extent=rectangular_mapper_7x7_3x3.source_plane_mesh_grid.geometry.extent
+        )
+
+        x_min, x_max, _, _ = _axes_limits(ax)
+
+        assert x_max - x_min == pytest.approx(expected[1] - expected[0])
+    finally:
+        plt.close(figure)
+
+
+def test__plot_mapper__failure_is_logged_as_a_warning(
+    rectangular_mapper_7x7_3x3, monkeypatch, caplog
+):
+    import logging
+
+    from autoarray.inversion.plot import mapper_plots
+
+    def _raise(**kwargs):
+        raise RuntimeError("source panel broke")
+
+    monkeypatch.setattr(mapper_plots, "plot_inversion_reconstruction", _raise)
+
+    with caplog.at_level(logging.WARNING, logger=mapper_plots.logger.name):
+        aplt.plot_mapper(mapper=rectangular_mapper_7x7_3x3, output_path="unused")
+
+    records = [
+        record for record in caplog.records if "source panel broke" in record.getMessage()
+    ]
+
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].exc_info is not None
+
+
+def test__regions_extent_from__empty_or_degenerate_regions_give_none():
+    import numpy as np
+
+    from autoarray.plot.inversion import _regions_extent_from
+
+    assert _regions_extent_from(regions=[]) is None
+    assert _regions_extent_from(regions=[None]) is None
+    assert _regions_extent_from(regions=[[np.zeros((5, 2))]]) is None
+
+    extent = _regions_extent_from(
+        regions=[[np.array([[1.0, 0.0], [1.0, 2.0], [0.0, 2.0], [1.0, 0.0]])]]
+    )
+
+    # Bounding box y [0, 1], x [0, 2]: half-width 1 padded to 1.5, centred on (0.5, 1.0).
+    assert extent == pytest.approx((-0.5, 2.5, -1.0, 2.0))
