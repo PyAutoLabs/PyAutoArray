@@ -1012,8 +1012,8 @@ class Imaging(AbstractDataset):
 
         sparse_operator = inversion_imaging_numba_util.SparseLinAlgImagingNumba(
             psf_precision_operator_sparse=psf_precision_operator_sparse,
-            indexes=indexes.astype("int"),
-            lengths=lengths.astype("int"),
+            indexes=indexes,
+            lengths=lengths,
             noise_map=self.noise_map,
             psf=self.psf,
             mask=self.mask,
