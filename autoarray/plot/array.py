@@ -123,7 +123,9 @@ def plot_array(
     region_alpha
         The alpha of each region's fill; the outline is always drawn opaque.
     region_labels
-        A text label drawn at the centre of each region, e.g. ``["1", "2"]``.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     title
         Figure title string.
     xlabel, ylabel

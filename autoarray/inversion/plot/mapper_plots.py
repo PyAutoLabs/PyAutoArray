@@ -72,7 +72,9 @@ def plot_mapper(
     region_alpha
         The alpha of each region's fill.
     region_labels
-        A text label drawn at the centre of each region.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     title
         Figure title.
     zoom_to_brightest
@@ -163,7 +165,9 @@ def subplot_image_and_mapper(
     region_colors
         The colour of each region, cycled if there are more regions than colours.
     region_labels
-        A text label drawn at the centre of each region, e.g. ``["1", "2"]``.
+        A text label for each region, e.g. ``["1", "2"]``, drawn once on every connected piece of
+        the region (once per multiple image, once per clump of touching mesh cells; see
+        ``plot_regions``).
     """
     fig, axes = subplots(1, 2, figsize=conf_subplot_figsize(1, 2))
 
