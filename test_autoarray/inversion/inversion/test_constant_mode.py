@@ -372,7 +372,8 @@ def test__threshold__terms_are_continuous_across_it(monkeypatch):
 
         assert inversion.constant_mode_separated is (factor < 1.0)
 
-    assert terms_list[0] == pytest.approx(terms_list[1], rel=1.0e-6)
+    # Absolute, because `s^T H s` is ~1e-7 here and the unseparated route has rounding error at the threshold.
+    assert terms_list[0] == pytest.approx(terms_list[1], rel=1.0e-6, abs=1.0e-9)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
