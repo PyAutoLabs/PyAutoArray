@@ -694,6 +694,77 @@ def test__padded_grid_from():
     assert (padded_grid == padded_grid_util).all()
 
 
+PADDING_TRANSFORMS = {
+    "shift": aa.DatasetModel(grid_offset=(0.3, -0.2)),
+    "rotation": aa.DatasetModel(grid_rotation_angle=20.0),
+    "linear_map": aa.DatasetModel(grid_linear_map=((1.0, 0.1), (-0.05, -0.9))),
+    "all": aa.DatasetModel(
+        grid_offset=(0.3, -0.2),
+        grid_rotation_angle=20.0,
+        grid_linear_map=((1.0, 0.1), (-0.05, -0.9)),
+    ),
+}
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("name", PADDING_TRANSFORMS)
+def test__padded_grid_from__transformed_grid__same_as_transforming_the_padded_grid(
+    name, masked
+):
+    transform = PADDING_TRANSFORMS[name].transformed_grid_from
+
+    if masked:
+        mask = aa.Mask2D.circular(shape_native=(7, 6), pixel_scales=0.5, radius=1.2)
+    else:
+        mask = aa.Mask2D.all_false(shape_native=(7, 6), pixel_scales=0.5)
+
+    grid_2d = aa.Grid2D.from_mask(mask=mask, over_sample_size=2)
+
+    padded_grid = transform(grid_2d).padded_grid_from(kernel_shape_native=(3, 5))
+    expected = transform(grid_2d.padded_grid_from(kernel_shape_native=(3, 5)))
+
+    assert padded_grid.shape_native == (9, 10)
+    assert padded_grid.array == pytest.approx(expected.array, abs=1.0e-12)
+    assert padded_grid.over_sampled.array == pytest.approx(
+        expected.over_sampled.array, abs=1.0e-12
+    )
+
+
+def test__padded_grid_from__grid_minus_offset__offset_kept():
+    grid_2d = aa.Grid2D.uniform(shape_native=(4, 5), pixel_scales=1.0)
+
+    padded_grid = (grid_2d - 0.3).padded_grid_from(kernel_shape_native=(3, 3))
+    expected = grid_2d.padded_grid_from(kernel_shape_native=(3, 3))
+
+    assert padded_grid.array == pytest.approx(expected.array - 0.3, abs=1.0e-12)
+
+
+def test__padded_grid_from__coordinates_which_cannot_be_extended__raises():
+    grid_2d = aa.Grid2D.uniform(shape_native=(5, 5), pixel_scales=1.0)
+
+    ray_traced_like = aa.Grid2D(
+        values=np.asarray(grid_2d.array) ** 3, mask=grid_2d.mask, over_sample_size=1
+    )
+
+    with pytest.raises(aa.exc.GridException, match="can only be padded"):
+        ray_traced_like.padded_grid_from(kernel_shape_native=(3, 3))
+
+
+def test__padded_grid_from__over_sample_size_pad():
+    grid_2d = aa.Grid2D.uniform(
+        shape_native=(3, 4), pixel_scales=1.0, over_sample_size=4
+    )
+
+    padded_grid = grid_2d.padded_grid_from(
+        kernel_shape_native=(3, 5), over_sample_size_pad=2
+    )
+
+    over_sample_size = np.full((5, 8), 2)
+    over_sample_size[1:4, 2:6] = 4
+
+    assert (padded_grid.over_sample_size.native.array == over_sample_size).all()
+
+
 def test__squared_distances_to_coordinate_from():
     mask = aa.Mask2D(
         [[True, False], [False, False]], pixel_scales=1.0, origin=(0.0, 1.0)
