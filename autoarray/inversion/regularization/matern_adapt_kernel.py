@@ -90,6 +90,9 @@ class MaternAdaptKernel(MaternKernel):
         jitter
             The small value added to the covariance diagonal for numerical stability.
             ``None`` (default) uses the historical value 1e-8.
+            It is used only where the regularization matrix ``H = C^-1`` is formed: an inversion whose regularized
+            objects all have a covariance matrix reconstructs the source and computes the evidence without it (see
+            ``autoarray.inversion.inversion.kernel_covariance``).
         jitter_relative
             If ``True`` (default) the jitter is applied *relative* to each pixel's own
             variance (``C_ii *= 1 + jitter``). ``False`` adds a fixed absolute ``jitter * I``,
@@ -98,9 +101,6 @@ class MaternAdaptKernel(MaternKernel):
             coefficients, where the coefficient then has almost no effect, and is lost in
             rounding at small ones, where the Cholesky can fail. See :func:`apply_jitter`.
 
-            At a large ``scale`` with a smooth kernel (``nu`` above about 1.5) the pixels are
-            almost perfectly correlated and the evidence depends on the size of the jitter in
-            either convention.
         """
         super().__init__(
             coefficient=0.0,
@@ -142,6 +142,21 @@ class MaternAdaptKernel(MaternKernel):
             inner_coefficient=self.inner_coefficient,
             outer_coefficient=self.outer_coefficient,
             pixel_signals=pixel_signals,
+        )
+
+    def covariance_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the weighted covariance matrix of the source pixels, with no jitter on its diagonal: see
+        `AbstractRegularization.covariance_matrix_from`.
+        """
+        return matern_cov_matrix_from(
+            scale=self.scale,
+            pixel_points=regularization_mesh_grid_from(linear_obj).array,
+            nu=self.nu,
+            weights=1.0
+            / self.regularization_weights_from(linear_obj=linear_obj, xp=xp),
+            jitter=0.0,
+            xp=xp,
         )
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:

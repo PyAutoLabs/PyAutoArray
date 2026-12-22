@@ -66,6 +66,9 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
         jitter
             The small value added to the covariance diagonal for numerical stability. ``None`` (default) uses the
             historical value 1e-8.
+            It is used only where the regularization matrix ``H = C^-1`` is formed: an inversion whose regularized
+            objects all have a covariance matrix reconstructs the source and computes the evidence without it (see
+            ``autoarray.inversion.inversion.kernel_covariance``).
         jitter_relative
             If ``True`` (default) the jitter is applied *relative* to each pixel's own variance
             (``C_ii *= 1 + jitter``). ``False`` adds a fixed absolute ``jitter * I``, which was the default of

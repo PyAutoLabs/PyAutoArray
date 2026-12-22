@@ -12,6 +12,8 @@ from autoarray.settings import Settings
 
 
 class InversionJointGroup(AbstractInversion):
+    has_kernel_covariance_route = False
+
     def __init__(
         self,
         curvature_matrix: np.ndarray,

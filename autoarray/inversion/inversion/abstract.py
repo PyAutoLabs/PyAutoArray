@@ -22,6 +22,7 @@ from autoarray.structures.visibilities import Visibilities
 
 from autoarray.util import misc_util
 from autoarray.inversion.inversion import constant_mode
+from autoarray.inversion.inversion import kernel_covariance
 from autoarray.inversion.inversion import inversion_util
 
 CONSTANT_MODE_ROUNDING_FRACTION_MAX = 1.0e-6
@@ -669,6 +670,104 @@ class AbstractInversion:
 
         return "|".join(parts)
 
+    has_kernel_covariance_route = True
+    """
+    Whether this class may use `kernel_covariance_used`. A class which is given a regularization matrix that is not the block
+    diagonal of those of its linear objects sets it to `False`.
+    """
+
+    @cached_property
+    def kernel_covariance_used(self) -> bool:
+        """
+        Whether the reconstruction and the evidence are computed from the covariance matrices of the regularization schemes,
+        without their inverse and the jitter it requires (see `autoarray.inversion.inversion.kernel_covariance`).
+
+        This is so if every regularized linear object is a `Mapper` whose scheme supplies a covariance matrix. Alongside
+        any other scheme the regularization matrices of all of them are formed, as for an inversion without a kernel.
+        """
+        if not self.has_kernel_covariance_route:
+            return False
+
+        regularized = [
+            linear_obj
+            for linear_obj in self.linear_obj_list
+            if linear_obj.regularization is not None
+        ]
+
+        return len(regularized) > 0 and all(
+            isinstance(linear_obj, Mapper)
+            and int(linear_obj.params) > 0
+            and getattr(linear_obj.regularization, "has_covariance_matrix", False)
+            for linear_obj in regularized
+        )
+
+    @cached_property
+    def _kernel_covariance_system(self) -> kernel_covariance.System:
+        blocks = []
+        covariance_list = []
+        offset = 0
+
+        for linear_obj in self.linear_obj_list:
+            params = int(linear_obj.params)
+
+            if linear_obj.regularization is not None:
+                blocks.append((offset, params))
+                covariance_list.append(
+                    linear_obj.regularization.covariance_matrix_from(
+                        linear_obj=linear_obj, xp=self._xp
+                    )
+                )
+
+            offset += params
+
+        return kernel_covariance.system_from(
+            curvature_matrix=self.curvature_matrix,
+            covariance_list=tuple(covariance_list),
+            blocks=tuple(blocks),
+            xp=self._xp,
+        )
+
+    @cached_property
+    def _kernel_covariance_factors(self) -> Tuple[np.ndarray, ...]:
+        return kernel_covariance.cholesky_factors_from(
+            system=self._kernel_covariance_system, xp=self._xp
+        )
+
+    @cached_property
+    def _kernel_covariance_solution(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        The reconstruction `s` and the vector `H s`.
+        """
+        try:
+            fixed = None
+
+            if self.settings.use_positive_only_solver:
+                fixed = kernel_covariance.fixed_from(
+                    system=self._kernel_covariance_system,
+                    data_vector=self.data_vector,
+                    factor_list=self._kernel_covariance_factors,
+                    ids_to_keep=self.solve_ids_to_keep,
+                    solver_tol=self.settings.nnls_solver_tol,
+                    max_iter=self.settings.nnls_max_iter,
+                    xp=self._xp,
+                )
+
+            return kernel_covariance.solution_from(
+                system=self._kernel_covariance_system,
+                data_vector=self.data_vector,
+                fixed=fixed,
+                xp=self._xp,
+            )
+        except (RuntimeError, np.linalg.LinAlgError, ValueError) as e:
+            # NumPy only: the failures of the solvers of `inversion_util`, handled as they are there.
+            if self._xp is not np:
+                raise
+
+            if is_test_mode():
+                return np.ones(self.data_vector.shape), np.zeros(self.data_vector.shape)
+
+            raise exc.InversionException() from e
+
     @cached_property
     def regularization_row_sums(self) -> Optional[np.ndarray]:
         """
@@ -1149,6 +1248,9 @@ class AbstractInversion:
             ZTx := np.dot(Z.T, x)
         """
 
+        if self.kernel_covariance_used:
+            return self._kernel_covariance_solution[0]
+
         if self.settings.use_positive_only_solver:
 
             # `use_edge_zeroed_pixels` is deliberately nested here rather than checked alongside
@@ -1480,6 +1582,12 @@ class AbstractInversion:
         if not self.has(cls=AbstractRegularization):
             return 0.0
 
+        if self.kernel_covariance_used:
+            return self._xp.sum(
+                self._kernel_covariance_solution[0]
+                * self._kernel_covariance_solution[1]
+            )
+
         if (
             self.settings.regularization_term_method == "cho_solve"
             and self.all_linear_obj_have_regularization
@@ -1611,6 +1719,14 @@ class AbstractInversion:
         """
         if not self.has(cls=AbstractRegularization):
             return 0.0
+
+        if self.kernel_covariance_used:
+            return (
+                kernel_covariance.log_det_difference_from(
+                    system=self._kernel_covariance_system, xp=self._xp
+                )
+                + self.log_det_regularization_matrix_term
+            )
 
         if self.constant_mode_separated:
             return self._log_det_constant_mode
@@ -1753,6 +1869,11 @@ class AbstractInversion:
         """
         if not self.has(cls=AbstractRegularization):
             return 0.0
+
+        if self.kernel_covariance_used:
+            return kernel_covariance.log_det_regularization_from(
+                factor_list=self._kernel_covariance_factors, xp=self._xp
+            )
 
         if (
             self.settings.log_det_method == "slogdet"
