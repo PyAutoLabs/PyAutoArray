@@ -13,7 +13,7 @@ The functions below remove the problem with a change of variables. In every regu
 
     s = T u,    s_l = u_l,    s_j = u_j + u_l
 
-`T` is unit triangular with `l` ordered first, so `det(T) = 1` and
+`T` is unit triangular with `l` ordered first, so `det(T) = 1` and (for one block)
 
     log det(F + H) = log det(T^T (F + H) T),    s^T H s = u^T (T^T H T) u
 
@@ -27,15 +27,38 @@ more strongly than another, and a strongly smoothed region is itself a nearly fr
 its level is held by a small difference of large, rounded numbers again. The level is therefore carried by the pixel with
 the largest diagonal entry of `H` (`level_indexes_from`).
 
+With several blocks (e.g. two mappers) there is a second nearly free mode. A uniform source gives the same image whichever
+mapper reconstructs it, so the data hardly constrain one block rising while another falls. Were each level a variable of
+its own, that constraint would be the small difference of entries as large as `1^T F 1`. The variables are therefore the
+level of all blocks together, `m`, and for every block `k` other than a reference block the amount `d_k` which it falls
+and the reference rises by:
+
+    level_reference = m + sum_k d_k,    level_k = -d_k
+
+The reference is the block whose level `H` penalizes least. A block with some pixels held at zero has its level penalized
+by the links to them, which are large numbers, and as the reference it would bring them into every `d_k`.
+
+The change of variables still has determinant one (in absolute value), and the entries of `F` for `d_k` are formed from
+differences which are taken before they are summed.
+
 A block is described by `(offset, params)`: the index of its first parameter and its number of parameters. Blocks and
 their sizes are Python integers and the levels are only used as indexes, so all functions may be called inside `jax.jit`.
 """
 
-from typing import Tuple
+from typing import NamedTuple, Tuple
 
 import numpy as np
 
 Blocks = Tuple[Tuple[int, int], ...]
+
+
+class Levels(NamedTuple):
+    """
+    The parameter which carries the level of every block, and the position in the blocks of the reference block.
+    """
+
+    indexes: Tuple
+    reference: int
 
 
 def _set(array: np.ndarray, index, values, xp=np) -> np.ndarray:
@@ -63,24 +86,106 @@ def level_indexes_from(
     )
 
 
-def curvature_matrix_from(
-    curvature_matrix: np.ndarray, blocks: Blocks, level_indexes, xp=np
+def _modes_from(block_values: np.ndarray, reference: int, xp=np) -> np.ndarray:
+    """
+    Returns the values for the variables `m` (at the position of the reference block) and `d_k`, given those for the
+    level of every block, along the last axis.
+
+    `d_k` raises the level of the reference block and lowers that of block `k`. `m` raises that of the reference only.
+    """
+    value = xp.take(block_values, reference, axis=-1)[..., None]
+    is_reference = xp.arange(block_values.shape[-1]) == reference
+
+    return xp.where(is_reference, value, value - block_values)
+
+
+def _block_sums_from(
+    values: np.ndarray, blocks: Blocks, reference: int, xp=np
 ) -> np.ndarray:
     """
-    Returns `T^T F T`, whose rows and columns at the level of every block are the sums over that block.
+    Returns the values for `m` and `d_k` of the sums of `values` over the first axis of every block.
     """
-    matrix = xp.array(curvature_matrix)
+    sums = xp.stack(
+        [xp.sum(values[offset : offset + params], axis=0) for offset, params in blocks],
+        axis=-1,
+    )
 
-    for (offset, params), level in zip(blocks, level_indexes):
-        block = slice(offset, offset + params)
-        matrix = _set(
-            matrix, (slice(None), level), xp.sum(matrix[:, block], axis=1), xp=xp
-        )
-        matrix = _set(
-            matrix, (level, slice(None)), xp.sum(matrix[block, :], axis=0), xp=xp
-        )
+    return _modes_from(sums, reference=reference, xp=xp)
 
-    return matrix
+
+def _block_levels_from(variables: np.ndarray, levels: Levels, xp=np) -> np.ndarray:
+    """
+    Returns the level of every block, along the first axis, given the variables `u`.
+    """
+    values = xp.stack([variables[index] for index in levels.indexes])
+    is_reference = xp.arange(values.shape[0]) == levels.reference
+    is_reference = is_reference.reshape((-1,) + (1,) * (values.ndim - 1))
+
+    return xp.where(is_reference, xp.sum(values, axis=0), -values)
+
+
+def levels_from(
+    regularization_matrix: np.ndarray, row_sums: np.ndarray, blocks: Blocks, xp=np
+) -> Levels:
+    """
+    Returns the `Levels` of `H`: the most strongly regularized parameter of every block, and the block whose level is
+    penalized least (the smallest sum of the row sums of `H`).
+    """
+    return Levels(
+        indexes=level_indexes_from(
+            regularization_matrix=regularization_matrix, blocks=blocks, xp=xp
+        ),
+        reference=xp.argmin(
+            xp.stack([xp.sum(row_sums[o : o + params]) for o, params in blocks])
+        ),
+    )
+
+
+def separated_matrix_from(
+    curvature_matrix: np.ndarray,
+    regularization_matrix: np.ndarray,
+    row_sums: np.ndarray,
+    blocks: Blocks,
+    levels: Levels,
+    xp=np,
+) -> np.ndarray:
+    """
+    Returns `T^T (F + H) T`.
+
+    At the level indexes its rows and columns are the block sums of `F`, combined as described above, plus the analytic
+    row sums of `H`. All other entries are those of `F + H`.
+    """
+    total = curvature_matrix.shape[0]
+    indexes = xp.stack([xp.asarray(index) for index in levels.indexes])
+    kwargs = {"reference": levels.reference, "xp": xp}
+
+    columns_f = _block_sums_from(curvature_matrix.T, blocks, **kwargs)
+
+    inside = np.stack(
+        [
+            (np.arange(total) >= offset) & (np.arange(total) < offset + params)
+            for offset, params in blocks
+        ],
+        axis=-1,
+    )
+    columns_h = _modes_from(row_sums[:, None] * inside, **kwargs)
+
+    corner = _block_sums_from(columns_f, blocks, **kwargs) + _block_sums_from(
+        columns_h, blocks, **kwargs
+    )
+
+    # Zero, unless an entry which is overwritten is not finite. `argmax` selects such an entry, and hiding it would give a
+    # finite evidence for a matrix which is not.
+    not_finite = 0.0 * xp.diagonal(regularization_matrix)[indexes]
+    corner = corner + xp.diag(not_finite)
+
+    columns = columns_f + columns_h
+
+    matrix = xp.array(curvature_matrix + regularization_matrix)
+    matrix = _set(matrix, (slice(None), indexes), columns, xp=xp)
+    matrix = _set(matrix, (indexes, slice(None)), columns.T, xp=xp)
+
+    return _set(matrix, (indexes[:, None], indexes[None, :]), corner, xp=xp)
 
 
 def regularization_matrix_from(
@@ -91,9 +196,9 @@ def regularization_matrix_from(
     xp=np,
 ) -> np.ndarray:
     """
-    Returns `T^T H T`, whose rows and columns at the level of every block are the analytic row sums of `H`.
-
-    `H` is block diagonal, so outside the block these rows and columns are zero already.
+    Returns `H` with the level of every block as a variable of its own: its rows and columns at the level indexes are the
+    analytic row sums. It is used for `log det H`. `H` is block diagonal, so the blocks need not be combined, and outside
+    the block these rows and columns are zero already.
     """
     matrix = xp.array(regularization_matrix)
 
@@ -131,49 +236,31 @@ def grounded_matrix_from(matrix: np.ndarray, indexes, xp=np) -> np.ndarray:
 
 
 def data_vector_from(
-    data_vector: np.ndarray, blocks: Blocks, level_indexes, xp=np
+    data_vector: np.ndarray, blocks: Blocks, levels: Levels, xp=np
 ) -> np.ndarray:
     """
-    Returns `T^T D`, whose value at the level of every block is the sum over that block.
+    Returns `T^T D`. A matrix is treated as a set of columns.
     """
     vector = xp.array(data_vector)
+    sums = _block_sums_from(data_vector, blocks, reference=levels.reference, xp=xp)
 
-    for (offset, params), level in zip(blocks, level_indexes):
-        vector = _set(
-            vector, level, xp.sum(data_vector[offset : offset + params]), xp=xp
-        )
+    for i, level in enumerate(levels.indexes):
+        vector = _set(vector, level, sums[..., i], xp=xp)
 
     return vector
 
 
-def variables_from(
-    reconstruction: np.ndarray, blocks: Blocks, level_indexes, xp=np
-) -> np.ndarray:
-    """
-    Returns `u = T^-1 s`: the level of every block at its level index and the differences from it elsewhere.
-    """
-    variables = xp.array(reconstruction)
-
-    for (offset, params), level in zip(blocks, level_indexes):
-        block = slice(offset, offset + params)
-        value = reconstruction[level]
-        variables = _set(variables, block, reconstruction[block] - value, xp=xp)
-        variables = _set(variables, level, value, xp=xp)
-
-    return variables
-
-
 def reconstruction_from(
-    variables: np.ndarray, blocks: Blocks, level_indexes, xp=np
+    variables: np.ndarray, blocks: Blocks, levels: Levels, xp=np
 ) -> np.ndarray:
     """
-    Returns `s = T u`, the inverse of `variables_from`.
+    Returns `s = T u`. A matrix is treated as a set of columns.
     """
     reconstruction = xp.array(variables)
+    values = _block_levels_from(variables, levels, xp=xp)
 
-    for (offset, params), level in zip(blocks, level_indexes):
+    for (offset, params), level, value in zip(blocks, levels.indexes, values):
         block = slice(offset, offset + params)
-        value = variables[level]
         reconstruction = _set(reconstruction, block, variables[block] + value, xp=xp)
         reconstruction = _set(reconstruction, level, value, xp=xp)
 
@@ -214,7 +301,7 @@ def _tolerance_from(reconstruction: np.ndarray, blocks: Blocks, xp=np) -> np.nda
 
 
 def regularization_term_from(
-    variables: np.ndarray,
+    reconstruction: np.ndarray,
     regularization_matrix: np.ndarray,
     row_sums: np.ndarray,
     blocks: Blocks,
@@ -228,16 +315,22 @@ def regularization_term_from(
     The level's own entry of `t` is zero, so `H` is contracted with small differences only. Parameters outside every
     block (e.g. those of a kernel scheme) keep their own values in `t`, which is the ordinary `s^T H s`.
     """
-    differences = xp.array(variables)
+    differences = xp.array(reconstruction)
 
-    for level_index in level_indexes:
-        differences = _set(differences, level_index, 0.0, xp=xp)
+    for (offset, params), level_index in zip(blocks, level_indexes):
+        block = slice(offset, offset + params)
+        differences = _set(
+            differences,
+            block,
+            reconstruction[block] - reconstruction[level_index],
+            xp=xp,
+        )
 
     term = xp.matmul(differences, xp.matmul(regularization_matrix, differences))
 
     for (offset, params), level_index in zip(blocks, level_indexes):
         block = slice(offset, offset + params)
-        level = variables[level_index]
+        level = reconstruction[level_index]
         term = (
             term
             + 2.0 * level * xp.dot(row_sums[block], differences[block])
@@ -297,34 +390,42 @@ def solution_with_fixed_from(
 
     row_sums_free = (row_sums - xp.matmul(regularization_matrix, 1.0 - free)) * free
 
-    matrix_f = curvature_matrix * free[:, None] * free[None, :]
-    matrix_h = regularization_matrix * free[:, None] * free[None, :]
-    vector = data_vector * free
-
     # Positive for every free parameter, so that a fixed one is never chosen while there is a free one.
     diagonal = xp.diagonal(regularization_matrix)
 
-    level_index_list = []
+    block_slices = [slice(offset, offset + params) for offset, params in blocks]
 
-    for offset, params in blocks:
-        block = slice(offset, offset + params)
-        level_index = offset + xp.argmax(free[block] * diagonal[block])
-        level_index_list.append(level_index)
+    level_index_list = [
+        offset + xp.argmax(free[block] * diagonal[block])
+        for (offset, _), block in zip(blocks, block_slices)
+    ]
 
-        # If the whole block is fixed all of these are zero.
-        sums = xp.sum(matrix_f[:, block], axis=1)
-        matrix_f = _set(matrix_f, (slice(None), level_index), sums, xp=xp)
-        sums = xp.sum(matrix_f[block, :], axis=0)
-        matrix_f = _set(matrix_f, (level_index, slice(None)), sums, xp=xp)
+    # A block which is fixed as a whole cannot be the reference.
+    penalties = xp.stack(
+        [
+            xp.where(xp.any(~fixed[block]), xp.sum(row_sums_free[block]), xp.inf)
+            for block in block_slices
+        ]
+    )
+    level_variables = Levels(
+        indexes=tuple(level_index_list), reference=xp.argmin(penalties)
+    )
 
-        sums = row_sums_free[block]
-        matrix_h = _set(matrix_h, (block, level_index), sums, xp=xp)
-        matrix_h = _set(matrix_h, (level_index, block), sums, xp=xp)
-        matrix_h = _set(matrix_h, (level_index, level_index), xp.sum(sums), xp=xp)
+    matrix = separated_matrix_from(
+        curvature_matrix=curvature_matrix * free[:, None] * free[None, :],
+        regularization_matrix=regularization_matrix * free[:, None] * free[None, :],
+        row_sums=row_sums_free,
+        blocks=blocks,
+        levels=level_variables,
+        xp=xp,
+    )
+    vector = data_vector_from(
+        data_vector * free, blocks=blocks, levels=level_variables, xp=xp
+    )
 
-        vector = _set(vector, level_index, xp.sum(vector[block]), xp=xp)
-
-    matrix = matrix_f + matrix_h + xp.diag(1.0 - free)
+    # The level index of a block which is fixed as a whole is a fixed parameter, and `d_k` would then only repeat `m`.
+    matrix = matrix * free[:, None] * free[None, :] + xp.diag(1.0 - free)
+    vector = vector * free
 
     scale = 1.0 / xp.sqrt(xp.diagonal(matrix))
     matrix = matrix * scale[:, None] * scale[None, :]
@@ -347,9 +448,13 @@ def solution_with_fixed_from(
     differences = xp.array(variables)
     levels = xp.zeros(variables.shape[0])
 
-    for (offset, params), level_index in zip(blocks, level_index_list):
+    level_list = _block_levels_from(variables, level_variables, xp=xp)
+
+    for (offset, params), level_index, level in zip(
+        blocks, level_index_list, level_list
+    ):
         block = slice(offset, offset + params)
-        level = xp.where(xp.any(~fixed[block]), variables[level_index], 0.0)
+        level = xp.where(xp.any(~fixed[block]), level, 0.0)
 
         values = xp.where(fixed[block], -level, variables[block])
         differences = _set(differences, block, values, xp=xp)
@@ -375,7 +480,7 @@ def solution_with_fixed_from(
     return solution, gradient, tolerance
 
 
-ACTIVE_SET_PASSES_MAX = 30
+ACTIVE_SET_PASSES_MAX = 100
 """
 The largest number of exact solves `positive_only_refined_from` makes to correct its starting set of zeros.
 """

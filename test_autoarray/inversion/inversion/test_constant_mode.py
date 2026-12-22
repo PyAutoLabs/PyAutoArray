@@ -148,12 +148,10 @@ def _exact_log_det_and_solution(matrix, vector):
 
 
 def _separated_matrix(curvature_matrix, regularization_matrix, row_sums, blocks):
-    levels = constant_mode.level_indexes_from(regularization_matrix, blocks)
+    levels = constant_mode.levels_from(regularization_matrix, row_sums, blocks)
 
-    return constant_mode.curvature_matrix_from(
-        curvature_matrix, blocks, levels
-    ) + constant_mode.regularization_matrix_from(
-        regularization_matrix, row_sums, blocks, levels
+    return constant_mode.separated_matrix_from(
+        curvature_matrix, regularization_matrix, row_sums, blocks, levels
     )
 
 
@@ -426,16 +424,15 @@ def test__positive_only__large_coefficient__satisfies_the_optimality_conditions(
     )
 
     def objective_from(values):
-        variables = constant_mode.variables_from(values, blocks, levels)
         return (
             values @ matrices["curvature_matrix"] @ values
             - 2.0 * data_vector @ values
             + constant_mode.regularization_term_from(
-                variables,
+                values,
                 matrices["regularization_matrix"],
                 matrices["row_sums"],
                 blocks,
-                levels,
+                levels.indexes,
             )
         )
 
@@ -492,6 +489,81 @@ def test__two_mappers__numpy_and_jax_agree(offset, coefficient, other):
         terms_list.append(_terms(inversion))
 
     assert terms_list[0] == pytest.approx(terms_list[1], rel=1.0e-6, abs=1.0e-6)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("coefficient", [1.0, 1.0e4])
+@pytest.mark.parametrize("pinned", [False, True])
+def test__two_blocks_with_the_same_uniform_image__match_exact_arithmetic(
+    pinned, coefficient, backend
+):
+    """
+    The data constrain the sum of the two levels to ~1e10 and their difference not at all: only the jitter does, by
+    ~1e-7. If each level were a variable of its own that constraint would be lost in the rounding error of the data's.
+
+    With a parameter of the strongly regularized block fixed at zero, the level of that block is held by links of ~1e16.
+    """
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    rng = np.random.default_rng(6)
+    n, blocks = 10, ((0, 5), (5, 5))
+
+    # Multiples of 1 / 64 whose rows sum to one, so that `F` is exact in float64.
+    mapping = np.hstack(
+        [rng.multinomial(64, np.full(5, 0.2), size=20) / 64.0 for _ in range(2)]
+    )
+    curvature_matrix = 2.0**30 * mapping.T @ mapping
+    data_vector = 2.0**15 * mapping.T @ rng.integers(-9, 9, size=20).astype(float)
+    row_sums = np.full(n, 1.0e-8)
+
+    exact_h = [[Fraction(1.0e-8) * int(i == j) for j in range(n)] for i in range(n)]
+    for (offset, params), strength in zip(blocks, (coefficient**4.0, 1.0)):
+        for i in range(offset, offset + params - 1):
+            weight = Fraction(strength) * int(rng.integers(1, 5))
+            exact_h[i][i] += weight
+            exact_h[i + 1][i + 1] += weight
+            exact_h[i][i + 1] -= weight
+            exact_h[i + 1][i] -= weight
+
+    regularization_matrix = np.array([[float(x) for x in row] for row in exact_h])
+
+    fixed = np.arange(n) == (1 if pinned else -1)
+    free = np.flatnonzero(~fixed)
+
+    log_det, exact = _exact_log_det_and_solution(
+        [
+            [Fraction(curvature_matrix[i, j]) + exact_h[i][j] for j in free]
+            for i in free
+        ],
+        [Fraction(data_vector[i]) for i in free],
+    )
+    arrays = [
+        xp.asarray(x) for x in (curvature_matrix, regularization_matrix, row_sums)
+    ]
+    solution, _, _ = constant_mode.solution_with_fixed_from(
+        curvature_matrix=arrays[0],
+        regularization_matrix=arrays[1],
+        data_vector=xp.asarray(data_vector),
+        row_sums=arrays[2],
+        blocks=blocks,
+        fixed=xp.asarray(fixed),
+        xp=xp,
+    )
+    exact = np.array([float(x) for x in exact])
+
+    # The difference of the levels is nearly free, so the solution is compared through the image and `H`.
+    assert mapping[:, free] @ np.asarray(solution)[free] == pytest.approx(
+        mapping[:, free] @ exact, abs=1.0e-9
+    )
+
+    if not pinned:
+        levels = constant_mode.levels_from(arrays[1], arrays[2], blocks, xp=xp)
+        matrix = constant_mode.separated_matrix_from(*arrays, blocks, levels, xp=xp)
+        factor = np.linalg.cholesky(np.asarray(matrix))
+
+        assert 2.0 * np.sum(np.log(np.diag(factor))) == pytest.approx(
+            log_det, abs=1.0e-2
+        )
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])

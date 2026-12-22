@@ -716,7 +716,11 @@ class AbstractInversion:
             params = int(linear_obj.params)
             regularization = linear_obj.regularization
 
-            if params > 0 and getattr(regularization, "has_exact_row_sums", False):
+            if (
+                params > 0
+                and isinstance(linear_obj, Mapper)
+                and getattr(regularization, "has_exact_row_sums", False)
+            ):
                 blocks.append((offset, params))
 
             offset += params
@@ -756,12 +760,13 @@ class AbstractInversion:
         return not np.max(fractions) <= CONSTANT_MODE_ROUNDING_FRACTION_MAX
 
     @cached_property
-    def _constant_mode_level_indexes(self) -> Tuple:
+    def _constant_mode_levels(self) -> constant_mode.Levels:
         """
-        The parameter which carries the level of every block (`constant_mode.level_indexes_from`).
+        The parameters which carry the levels of the blocks (`constant_mode.levels_from`).
         """
-        return constant_mode.level_indexes_from(
+        return constant_mode.levels_from(
             regularization_matrix=self.regularization_matrix,
+            row_sums=self.regularization_row_sums,
             blocks=self.constant_mode_blocks,
             xp=self._xp,
         )
@@ -777,22 +782,18 @@ class AbstractInversion:
             regularization_matrix=self.regularization_matrix,
             row_sums=self.regularization_row_sums,
             blocks=self.constant_mode_blocks,
-            level_indexes=self._constant_mode_level_indexes,
+            levels=self._constant_mode_levels,
         )
 
     def _constant_mode_matrix_from(
-        self, curvature_matrix, regularization_matrix, row_sums, blocks, level_indexes
+        self, curvature_matrix, regularization_matrix, row_sums, blocks, levels
     ) -> np.ndarray:
-        return constant_mode.curvature_matrix_from(
+        return constant_mode.separated_matrix_from(
             curvature_matrix=curvature_matrix,
-            blocks=blocks,
-            level_indexes=level_indexes,
-            xp=self._xp,
-        ) + constant_mode.regularization_matrix_from(
             regularization_matrix=regularization_matrix,
             row_sums=row_sums,
             blocks=blocks,
-            level_indexes=level_indexes,
+            levels=levels,
             xp=self._xp,
         )
 
@@ -826,7 +827,7 @@ class AbstractInversion:
 
     def _constant_mode_kept_from(self, ids_to_keep) -> Tuple:
         """
-        The `F`, `H`, analytic row sums of `H`, blocks and level indexes of the subset of parameters `ids_to_keep` (sorted global
+        The `F`, `H`, analytic row sums of `H`, blocks and levels of the subset of parameters `ids_to_keep` (sorted global
         indices).
 
         Pixels which are not kept are held at zero, so the constant mode of those which are kept is no longer free: it
@@ -867,19 +868,24 @@ class AbstractInversion:
         blocks = tuple(blocks)
         regularization_matrix = self.regularization_matrix[ids_to_keep][:, ids_to_keep]
 
+        row_sums = row_sums[ids_to_keep]
+
         return (
             self.curvature_matrix[ids_to_keep][:, ids_to_keep],
             regularization_matrix,
-            row_sums[ids_to_keep],
+            row_sums,
             blocks,
-            constant_mode.level_indexes_from(
-                regularization_matrix=regularization_matrix, blocks=blocks, xp=self._xp
+            constant_mode.levels_from(
+                regularization_matrix=regularization_matrix,
+                row_sums=row_sums,
+                blocks=blocks,
+                xp=self._xp,
             ),
         )
 
     def _constant_mode_system_from(self, ids_to_keep=None) -> Tuple:
         """
-        The `F`, `H`, analytic row sums, blocks and level indexes, the data vector and the Cholesky factor of the matrix
+        The `F`, `H`, analytic row sums, blocks and levels, the data vector and the Cholesky factor of the matrix
         with its constant mode separated, for the parameters `ids_to_keep` (`None` for all of them).
         """
         if ids_to_keep is None:
@@ -888,7 +894,7 @@ class AbstractInversion:
                 self.regularization_matrix,
                 self.regularization_row_sums,
                 self.constant_mode_blocks,
-                self._constant_mode_level_indexes,
+                self._constant_mode_levels,
             )
 
             return system, self.data_vector, self._constant_mode_cho_factor
@@ -902,7 +908,7 @@ class AbstractInversion:
         """
         The solution of `(F + H) s = D`, allowing negative values, computed with the constant mode separated.
         """
-        kwargs = {"blocks": system[3], "level_indexes": system[4], "xp": self._xp}
+        kwargs = {"blocks": system[3], "levels": system[4], "xp": self._xp}
 
         variables = self._cho_solve_from(
             factor, constant_mode.data_vector_from(data_vector=data_vector, **kwargs)
@@ -989,9 +995,12 @@ class AbstractInversion:
         units = xp.stack(
             [
                 xp.where(xp.arange(data_vector.shape[0]) == level, 1.0, 0.0)
-                for level in levels
+                for level in levels.indexes
             ],
             axis=1,
+        )
+        units = constant_mode.data_vector_from(
+            units, blocks=blocks, levels=levels, xp=xp
         )
         variances = xp.sum(units * self._cho_solve_from(factor, units), axis=0)
 
@@ -1498,16 +1507,11 @@ class AbstractInversion:
         if len(self.constant_mode_blocks) > 0:
             # The same value, without contracting the large entries of `H` with the level of the reconstruction.
             return constant_mode.regularization_term_from(
-                variables=constant_mode.variables_from(
-                    reconstruction=self.reconstruction,
-                    blocks=self.constant_mode_blocks,
-                    level_indexes=self._constant_mode_level_indexes,
-                    xp=self._xp,
-                ),
+                reconstruction=self.reconstruction,
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
-                level_indexes=self._constant_mode_level_indexes,
+                level_indexes=self._constant_mode_levels.indexes,
                 xp=self._xp,
             )
 
@@ -1668,8 +1672,8 @@ class AbstractInversion:
         """
         `log det(F + H)` of the regularized parameters, from the matrix whose constant mode is separated.
 
-        The separation has determinant one and acts within each regularized block, so restricting its matrix to the
-        regularized parameters gives the separated form of `curvature_reg_matrix_reduced`.
+        The separation has determinant one and acts within the mappers' parameters, so restricting its matrix to these
+        gives the separated form of `curvature_reg_matrix_reduced`.
         """
         if self.all_linear_obj_have_regularization:
             if self.settings.log_det_method == "cholesky":
@@ -1777,7 +1781,7 @@ class AbstractInversion:
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
-                level_indexes=self._constant_mode_level_indexes,
+                level_indexes=self._constant_mode_levels.indexes,
                 xp=self._xp,
             )
 
@@ -1962,14 +1966,17 @@ class AbstractInversion:
             if ids_to_keep is None:
                 matrix = self._constant_mode_matrix
                 blocks = self.constant_mode_blocks
-                level_indexes = self._constant_mode_level_indexes
+                levels = self._constant_mode_levels
             else:
                 system = self._constant_mode_kept_from(ids_to_keep=ids_to_keep)
                 matrix = self._constant_mode_matrix_from(*system)
-                blocks, level_indexes = system[3:]
+                blocks, levels = system[3:]
 
             matrix = np.asarray(matrix)
-            level_indexes = tuple(int(index) for index in level_indexes)
+            levels = constant_mode.Levels(
+                indexes=tuple(int(index) for index in levels.indexes),
+                reference=int(levels.reference),
+            )
         else:
             blocks = ()
 
@@ -1982,7 +1989,7 @@ class AbstractInversion:
         if blocks:
             for _ in range(2):
                 covariance = constant_mode.reconstruction_from(
-                    covariance.T, blocks=blocks, level_indexes=level_indexes
+                    covariance.T, blocks=blocks, levels=levels
                 )
 
         # cho_solve is accurate but not bitwise symmetric; a covariance matrix is symmetric by definition.
