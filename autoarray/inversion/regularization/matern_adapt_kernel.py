@@ -60,8 +60,7 @@ class MaternAdaptKernel(MaternKernel):
         reach the regularization matrix -- once by ``adapt_regularization_weights_from`` and once by the
         matrix builder -- so the matrix scales as the *fourth* power of the coefficient, while
         ``Constant`` scales as the second. Both carry the same ``LogUniform(1e-6, 1e6)`` prior, so this
-        scheme explores a far wider effective smoothing range and reaches a numerically non
-        positive-definite matrix from ``c ~ 1e4`` where ``Constant`` survives to ``c ~ 1e6``.
+        scheme explores a far wider effective smoothing range.
 
         The adaptive weights enter the kernel covariance as
         ``C_ij = K(d_ij) * w_i * w_j`` with ``w = 1 / regularization_weights``, so the regularization
