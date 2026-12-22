@@ -542,3 +542,88 @@ def test__jax__gradient_and_vmap__finite_and_match_numpy(with_func_list, positiv
     assert np.asarray(gradients) * coefficients == pytest.approx(
         finite_difference * coefficients, rel=1.0e-4, abs=1.0e-6
     )
+
+
+@pytest.mark.parametrize(
+    "inner, outer", [(1.0e4, 1.0e4), (1.0e5, 0.5e5), (1.0e6, 1.0e-2)]
+)
+def test__positive_only__warm_start_from_other_datasets__does_not_change_the_solution(
+    inner, outer
+):
+    """
+    With light profiles and zeroed edge pixels the solver is given an `F + H` with entries up to ~1e24, for which a warm
+    start from the previous dataset may leave it at a set of zeros which is not the optimal one.
+    """
+    rng = np.random.default_rng(0)
+
+    for _ in range(12):
+        dataset = _dataset()
+        data = aa.Array2D(
+            values=rng.choice([0.0, 1.0]) + rng.normal(0.0, 0.3, size=9),
+            mask=dataset.data.mask,
+        )
+
+        objective_list = []
+
+        for memo in (True, False):
+            inversion = aa.Inversion(
+                dataset=DatasetInterface(
+                    data=data,
+                    noise_map=dataset.noise_map / 100.0,
+                    grids=dataset.grids,
+                    psf=dataset.psf,
+                ),
+                linear_obj_list=[
+                    _func_list(),
+                    _mapper(aa.reg.AdaptSplit(inner, outer, 0.4), zeroed_pixels=4),
+                ],
+                settings=aa.Settings(
+                    use_positive_only_solver=True,
+                    use_edge_zeroed_pixels=True,
+                    nnls_warm_start_memo=memo,
+                ),
+            )
+            solution = inversion.reconstruction
+            objective_list.append(
+                solution @ inversion.curvature_matrix @ solution
+                - 2.0 * inversion.data_vector @ solution
+                + inversion.regularization_term
+            )
+
+        assert objective_list[0] == pytest.approx(
+            objective_list[1], rel=1.0e-9, abs=1.0e-9
+        )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test__regularization_matrix_not_finite__is_not_hidden(value, backend):
+    """The non-finite entry is the one selected to carry the level, whose row and column are overwritten."""
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    matrix = xp.asarray(np.diag([1.0, value, 2.0]))
+    levels = constant_mode.level_indexes_from(matrix, ((0, 3),), xp=xp)
+
+    separated = constant_mode.regularization_matrix_from(
+        matrix, xp.ones(3), ((0, 3),), levels, xp=xp
+    )
+    grounded = constant_mode.grounded_matrix_from(matrix, levels, xp=xp)
+
+    assert int(levels[0]) == 1
+    assert np.isnan(np.asarray(separated)).any()
+    assert np.isnan(np.asarray(grounded)).any()
+
+
+def test__zeroed_ids_to_keep__mapper_before_a_light_profile():
+    inversion = aa.Inversion(
+        dataset=_dataset(),
+        linear_obj_list=[
+            _mapper(aa.reg.Constant(1.0), zeroed_pixels=4),
+            _func_list(),
+        ],
+        settings=aa.Settings(
+            use_positive_only_solver=True, use_edge_zeroed_pixels=True
+        ),
+    )
+
+    assert list(inversion.zeroed_ids_to_keep) == list(range(21)) + [25, 26]

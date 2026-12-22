@@ -444,7 +444,7 @@ class AbstractInversion:
         ---------------------------------------------------------------------------
         Parameter vector layout
         ---------------------------------------------------------------------------
-        This method assumes the full linear parameter vector is ordered as:
+        The parameters are in the order of `linear_obj_list`, usually:
 
             [ non-pixel linear objects ][ mapper_0 pixels ][ mapper_1 pixels ] ... [ mapper_M pixels ]
 
@@ -452,11 +452,10 @@ class AbstractInversion:
 
         - *Non-pixel linear objects* include quantities such as analytic light
           profiles, regularization amplitudes, etc.
-        - Each mapper contributes a contiguous block of pixel-based linear parameters.
-        - The concatenated pixel blocks occupy the **final** entries of the parameter
-          vector, with total length:
-
-              total_pixels = sum(mapper.params for mapper in mappers)
+        - Each mapper contributes a contiguous block of pixel-based linear parameters,
+          which starts after the parameters of every object before it. No order is
+          assumed: a light profile may come after a mapper.
+        - The length of a mapper's block is `mapper.params`.
 
           `mapper.params` is the length of the mapper's source-plane mesh grid — the
           real size of its block. It is deliberately *not* `mapper.mesh.pixels`: a
@@ -480,9 +479,8 @@ class AbstractInversion:
           vertices for a Delaunay mesh with an appended edge ring).
 
         This method converts all mesh-local zeroed pixel indices into **global
-        parameter indices**, correctly offsetting for:
-          - the presence of non-pixel linear objects at the start of the vector
-          - the cumulative pixel counts of preceding mappers
+        parameter indices**, offset by the parameters of every linear object before the
+        mapper.
 
         ---------------------------------------------------------------------------
         Backend and implementation details
@@ -504,31 +502,26 @@ class AbstractInversion:
             corresponding to linear parameters that should be kept in the inversion.
         """
 
-        mapper_list = self.cls_list_from(cls=Mapper)
-
         n_total = int(self.total_params)
 
-        # The real size of each mapper's block: the length of its mesh grid, never
-        # `mesh.pixels` (see the docstring).
-        pixels_per_mapper = [int(m.params) for m in mapper_list]
-        total_pixels = int(sum(pixels_per_mapper))
-
-        # Global start index of concatenated pixel block
-        pixel_start = n_total - total_pixels
-
-        zeros_local_list = [m.zeroed_pixels for m in mapper_list]
-
-        # Total number of zeroed pixels across all mappers (Python int => static)
-        total_zeroed = int(sum(len(zeros_local) for zeros_local in zeros_local_list))
-        n_keep = int(n_total - total_zeroed)
-
-        # Build global indices-to-zero across all mappers
+        # Build global indices-to-zero across all mappers. Each block's size is the length of the mapper's mesh grid,
+        # never `mesh.pixels` (see the docstring).
         zeros_global_list = []
+        total_zeroed = 0
         offset = 0
-        for zeros_local, n_pix in zip(zeros_local_list, pixels_per_mapper):
-            zeros_local = self._xp.asarray(zeros_local, dtype=self._xp.int32)
-            zeros_global_list.append(pixel_start + offset + zeros_local)
-            offset += n_pix
+
+        for linear_obj in self.linear_obj_list:
+            if isinstance(linear_obj, Mapper):
+                zeros_local = self._xp.asarray(
+                    linear_obj.zeroed_pixels, dtype=self._xp.int32
+                )
+                zeros_global_list.append(offset + zeros_local)
+                total_zeroed += len(linear_obj.zeroed_pixels)
+
+            offset += int(linear_obj.params)
+
+        # The number of kept parameters is a Python integer, so it is static under `jax.jit`.
+        n_keep = int(n_total - total_zeroed)
 
         zeros_global = (
             self._xp.concatenate(zeros_global_list)
@@ -1058,7 +1051,7 @@ class AbstractInversion:
                 ids_to_keep=ids_to_keep,
             )
         except (np.linalg.LinAlgError, exc.InversionException):
-            if not refine:
+            if not np.isfinite(matrix).all():
                 raise
 
             # NumPy only: the solution is still found, from a less good estimate of which parameters are zero.
@@ -1068,11 +1061,16 @@ class AbstractInversion:
         self._nnls_factor = None
         self._nnls_factor_ids = None
 
-        if xp is np and not refine:
-            return reconstruction
+        # On the NumPy path the solver's solution is always refined. Edge pixels held at zero can pin the level so firmly
+        # that the rounding error of `H` is harmless, but the entries of `F + H` are still huge, and the solver's
+        # warm start from an earlier evaluation can then leave it at a set of zeros which is not the optimal one.
+        if xp is np:
+            refine = True
 
         if reconstruction is None:
             fixed = solution < 0.0
+        elif xp is np:
+            fixed = reconstruction <= 0.0
         else:
             # A parameter is zero in the solution if its gradient exceeds its value, both in units of the matrix's
             # diagonal. An interior-point solution has no exact zeros, so the value alone does not decide it.

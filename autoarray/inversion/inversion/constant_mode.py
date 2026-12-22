@@ -99,9 +99,15 @@ def regularization_matrix_from(
 
     for (offset, params), level in zip(blocks, level_indexes):
         block = slice(offset, offset + params)
+        # Zero, unless the entry which is overwritten is not finite. `argmax` selects such an entry, and hiding it would
+        # give a finite evidence for a matrix which is not.
+        not_finite = 0.0 * regularization_matrix[level, level]
+
         matrix = _set(matrix, (block, level), row_sums[block], xp=xp)
         matrix = _set(matrix, (level, block), row_sums[block], xp=xp)
-        matrix = _set(matrix, (level, level), xp.sum(row_sums[block]), xp=xp)
+        matrix = _set(
+            matrix, (level, level), xp.sum(row_sums[block]) + not_finite, xp=xp
+        )
 
     return matrix
 
@@ -114,9 +120,12 @@ def grounded_matrix_from(matrix: np.ndarray, indexes, xp=np) -> np.ndarray:
     matrix = xp.array(matrix)
 
     for index in indexes:
+        # `1.0`, unless the entry which is overwritten is not finite.
+        diagonal = 1.0 + 0.0 * matrix[index, index]
+
         matrix = _set(matrix, (index, slice(None)), 0.0, xp=xp)
         matrix = _set(matrix, (slice(None), index), 0.0, xp=xp)
-        matrix = _set(matrix, (index, index), 1.0, xp=xp)
+        matrix = _set(matrix, (index, index), diagonal, xp=xp)
 
     return matrix
 
