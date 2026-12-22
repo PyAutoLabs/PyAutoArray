@@ -215,6 +215,42 @@ class AbstractRegularization:
     def __hash__(self):
         return id(self)
 
+    @property
+    def has_exact_row_sums(self) -> bool:
+        """
+        Whether `regularization_row_sums_from` returns the row sums of this scheme's regularization matrix, which lets
+        an inversion separate the constant mode of the reconstruction from it.
+        """
+        return self.has_constant_null_mode
+
+    def regularization_row_sums_from(
+        self, linear_obj: LinearObj, xp=np
+    ) -> Optional[np.ndarray]:
+        """
+        Returns the exact sum of every row of this scheme's regularization matrix `H`, or `None` if the scheme has no
+        analytic expression for them.
+
+        The terms of `H` which penalize differences between pixels sum to zero along every row, so the sums contain only
+        what acts on a pixel's own value: the `1e-8` diagonal jitter and any zeroth-order term. Summing the entries of
+        a computed `H` instead would give the rounding error of its largest entries, which is what an inversion must
+        avoid at large coefficients (see `autoarray.inversion.inversion.constant_mode`).
+
+        A scheme whose `has_constant_null_mode` is `True` has only the jitter. Schemes which add a zeroth-order term
+        override this method and `has_exact_row_sums`, and for the kernel schemes, whose `H` is the inverse of a
+        covariance matrix, it is `None`.
+
+        Parameters
+        ----------
+        linear_obj
+            The linear object (e.g. a ``Mapper``) which uses this matrix to perform regularization.
+        xp
+            The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+        """
+        if not self.has_exact_row_sums:
+            return None
+
+        return 1e-8 * xp.ones(int(linear_obj.params))
+
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
         Returns the regularization weights of this regularization scheme.

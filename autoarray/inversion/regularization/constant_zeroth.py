@@ -105,6 +105,17 @@ class ConstantZeroth(AbstractRegularization):
         """
         return self.coefficient_neighbor * xp.ones(linear_obj.params)
 
+    @property
+    def has_exact_row_sums(self) -> bool:
+        return True
+
+    def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the exact sum of every row of the regularization matrix: the `1e-8` jitter plus the zeroth-order term,
+        because the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        """
+        return (1e-8 + self.coefficient_zeroth**2.0) * xp.ones(int(linear_obj.params))
+
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
         Returns the regularization matrix with shape [pixels, pixels].

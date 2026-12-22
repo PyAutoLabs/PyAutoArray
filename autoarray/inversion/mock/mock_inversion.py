@@ -122,6 +122,18 @@ class MockInversion(AbstractInversion):
         return self._curvature_reg_matrix
 
     @property
+    def constant_mode_blocks(self):
+        # A matrix given to the mock need not be the one its regularization scheme would compute, so the row sums the
+        # scheme knows say nothing about it.
+        if (
+            self._regularization_matrix is not None
+            or self._curvature_reg_matrix is not None
+        ):
+            return ()
+
+        return super().constant_mode_blocks
+
+    @property
     def reconstruction(self):
         if self._reconstruction is None:
             return super().reconstruction
