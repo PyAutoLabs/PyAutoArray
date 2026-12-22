@@ -152,6 +152,9 @@ def separated_matrix_from(
     """
     Returns `T^T (F + H) T`.
 
+    `row_sums` holds the sum of every row of `H`, which is then block diagonal. If `H` also has entries between blocks
+    it is a matrix, whose column `k` holds the sums over block `k`.
+
     At the level indexes its rows and columns are the block sums of `F`, combined as described above, plus the analytic
     row sums of `H`. All other entries are those of `F + H`.
     """
@@ -168,7 +171,9 @@ def separated_matrix_from(
         ],
         axis=-1,
     )
-    columns_h = _modes_from(row_sums[:, None] * inside, **kwargs)
+    columns_h = _modes_from(
+        row_sums if row_sums.ndim == 2 else row_sums[:, None] * inside, **kwargs
+    )
 
     corner = _block_sums_from(columns_f, blocks, **kwargs) + _block_sums_from(
         columns_h, blocks, **kwargs

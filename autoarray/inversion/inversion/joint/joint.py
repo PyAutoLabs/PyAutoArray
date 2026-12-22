@@ -9,6 +9,9 @@ from autoarray.inversion.inversion.joint.group import InversionJointGroup
 from autoarray.inversion.inversion.joint.group import param_index_list_from
 from autoarray.inversion.inversion.joint.plan import JointSolvePlan
 from autoarray.inversion.inversion.joint.view import InversionJointView
+from autoarray.inversion.regularization.cross.abstract import (
+    AbstractCrossRegularization,
+)
 from autoarray.settings import Settings
 from autoarray.structures.arrays.uniform_2d import Array2D
 from autoarray.structures.visibilities import Visibilities
@@ -21,6 +24,7 @@ class JointInversion:
         plan: JointSolvePlan,
         flux_scale_list: Optional[List[float]] = None,
         settings: Settings = None,
+        cross_regularization_list: Optional[List[AbstractCrossRegularization]] = None,
         xp=np,
     ):
         """
@@ -34,6 +38,8 @@ class JointInversion:
           exposures at one wavelength this equals a single inversion of all the data, without ever forming it.
         - Datasets which share nothing (e.g. different wavelengths) are solved separately and their evidence terms are
           added.
+        - Datasets which share nothing, but whose linear objects are coupled by a cross regularization (e.g. a
+          `ColourDifference` between wavelengths), are solved as one system with the coupling added to `H`.
 
         The evidence of the joint fit uses the regularization term and log determinants of this object once, with the
         chi-squared and noise normalization summed over datasets:
@@ -52,6 +58,8 @@ class JointInversion:
             noise normalization is not: it stays that of the original noise map. By default every factor is one.
         settings
             The settings the combined system is solved with. By default those of the first inversion.
+        cross_regularization_list
+            The cross regularization of every coupling of the `plan`, in the order of its `coupling_list`.
         xp
             The array module to use (`numpy` by default; pass `jax.numpy` for JAX support). It must be
             `jax.numpy` if any inversion uses JAX.
@@ -63,6 +71,14 @@ class JointInversion:
                 f"A joint inversion of {len(inversion_list)} inversions was given {len(flux_scale_list)} flux scales."
             )
 
+        cross_regularization_list = list(cross_regularization_list or [])
+
+        if len(cross_regularization_list) != len(plan.coupling_list):
+            raise exc.InversionException(
+                f"A joint inversion whose plan has {len(plan.coupling_list)} couplings was given "
+                f"{len(cross_regularization_list)} cross regularizations."
+            )
+
         if xp is np and any(inversion.use_jax for inversion in inversion_list):
             raise exc.InversionException(
                 "A joint inversion was given inversions which use JAX, but `xp` is NumPy. Pass `xp=jax.numpy`."
@@ -71,6 +87,7 @@ class JointInversion:
         self.inversion_list = inversion_list
         self.plan = plan
         self.flux_scale_list = flux_scale_list
+        self.cross_regularization_list = cross_regularization_list
         self.settings = settings or inversion_list[0].settings
         self._xp = xp
 
@@ -98,6 +115,7 @@ class JointInversion:
                     inversion_list=self.inversion_list,
                     flux_scale_list=self.flux_scale_list,
                     settings=self.settings,
+                    cross_regularization_list=self.cross_regularization_list,
                     xp=self._xp,
                 ),
             ):

@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 import pytest
 
 import autoarray as aa
@@ -68,9 +66,9 @@ def test__keys_which_are_not_a_plan_raise(
         )
 
 
-def test__cross_regularization__needs_a_route_which_can_be_registered(monkeypatch):
+def test__coupling__groups_and_routes(monkeypatch):
     """
-    The coupled routes of later phases are added as classes, with no change to the plan or `JointInversion`.
+    Datasets whose keys are coupled are one group. A route is a class, added with no change to the plan.
     """
     monkeypatch.setattr(
         joint_plan, "_JOINT_ROUTE_LIST", list(joint_plan._JOINT_ROUTE_LIST)
@@ -79,34 +77,41 @@ def test__cross_regularization__needs_a_route_which_can_be_registered(monkeypatc
     kwargs = dict(
         key_list_list=[["g"], ["r"], ["i"]],
         representative_index_dict={"g": 0, "r": 1, "i": 2},
-        cross_regularization_list=[SimpleNamespace(key_list=["g", "r"])],
+        coupling_list=[aa.JointCoupling(["g", "r"])],
     )
 
-    with pytest.raises(exc.InversionException, match="No joint inversion route"):
-        aa.JointSolvePlan(**kwargs)
+    plan = aa.JointSolvePlan(**kwargs)
+
+    assert [group.inversion_index_list for group in plan.group_list] == [(0, 1), (2,)]
+    assert [group.coupling_index_list for group in plan.group_list] == [(0,), ()]
+    assert [route.name for route in plan.route_list] == ["coupled_dense", "independent"]
 
     class Coupled(joint_plan.JointRoute):
         name = "coupled"
 
         @staticmethod
         def applies_to(group_spec):
-            return len(group_spec.cross_regularization_list) > 0
+            return len(group_spec.coupling_list) > 0
+
+    joint_plan._JOINT_ROUTE_LIST.pop()
+
+    with pytest.raises(exc.InversionException, match="No joint inversion route"):
+        aa.JointSolvePlan(**kwargs)
 
     joint_plan.register_joint_route(Coupled())
 
     plan = aa.JointSolvePlan(**kwargs)
 
-    assert [group.inversion_index_list for group in plan.group_list] == [(0, 1), (2,)]
     assert [route.name for route in plan.route_list] == ["coupled", "independent"]
 
     with pytest.raises(exc.InversionException, match="already registered"):
         joint_plan.register_joint_route(Coupled())
 
 
-def test__cross_regularization__unknown_key_raises():
+def test__coupling__unknown_key_raises():
     with pytest.raises(exc.InversionException, match="'z'"):
         aa.JointSolvePlan(
             key_list_list=[["g"]],
             representative_index_dict={"g": 0},
-            cross_regularization_list=[SimpleNamespace(key_list=["g", "z"])],
+            coupling_list=[aa.JointCoupling(["g", "z"])],
         )

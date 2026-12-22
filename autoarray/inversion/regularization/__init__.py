@@ -18,3 +18,4 @@ from .matern_kernel import MaternKernel
 from .matern_sparse import MaternSparse
 from .matern_adapt_kernel import MaternAdaptKernel
 from .matern_adapt_power_kernel import MaternAdaptPowerKernel
+from .cross import ColourDifference
