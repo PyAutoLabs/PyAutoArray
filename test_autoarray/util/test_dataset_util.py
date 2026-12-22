@@ -403,10 +403,8 @@ def test__full_regime__below_cap_data__is_kept_because_the_cap_emits_exactly_16x
 
 
 def test__full_regime__json_only_dataset__is_kept(monkeypatch, tmp_path):
-    # Point-source and weak-lensing datasets carry no FITS at all. The check
-    # cannot speak about them, so it must fall back to existence-only rather
-    # than delete. (These remain exposed to the underlying bug — see the
-    # "Known gap" section of should_simulate's docstring.)
+    # A dataset with no FITS and no regime marker in its JSON. The check cannot
+    # speak about it, so it must fall back to existence-only rather than delete.
     monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
     dataset_path = tmp_path / "dataset"
     dataset_path.mkdir()
@@ -414,6 +412,79 @@ def test__full_regime__json_only_dataset__is_kept(monkeypatch, tmp_path):
 
     assert should_simulate(str(dataset_path)) is False
     assert (dataset_path / "point_dataset.json").exists()
+
+
+def _write_point_json(dataset_path, markers):
+    """
+    Write one `point_dataset_{i}.json` per entry of `markers`, each carrying that value as its
+    top-level `SMALLDAT` key (`None` leaves the key out, as every file written before it has it).
+    """
+    dataset_path.mkdir(parents=True, exist_ok=True)
+
+    for i, marker in enumerate(markers):
+        payload = {"type": "instance", "arguments": {}}
+        if marker is not None:
+            payload[SMALL_DATASETS_HEADER_KEY] = marker
+        (dataset_path / f"point_dataset_{i}.json").write_text(json.dumps(payload))
+
+    return dataset_path
+
+
+@pytest.mark.parametrize("markers", [(True, True), (True, False)])
+def test__full_regime__capped_point_json__resimulates_without_deleting(
+    monkeypatch, tmp_path, markers
+):
+    # (True, False) is an interrupted re-simulation: one file already replaced, one still capped.
+    monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
+    dataset_path = _write_point_json(tmp_path / "dataset", markers)
+    (dataset_path / "notes.txt").write_text("mine")
+
+    before = sorted(path.name for path in dataset_path.iterdir())
+
+    assert should_simulate(str(dataset_path)) is True
+    assert sorted(path.name for path in dataset_path.iterdir()) == before
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        (False, False),
+        (None, None),  # written before the marker existed, or real data
+        (True, None),  # one unmarked file makes the whole directory unknown
+        ("T", "T"),  # not a boolean, so not a marker this stack wrote
+        (1, 1),
+        (),
+    ],
+)
+def test__full_regime__point_json_not_known_to_be_capped__is_kept(
+    monkeypatch, tmp_path, markers
+):
+    monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
+    dataset_path = _write_point_json(tmp_path / "dataset", markers)
+
+    assert should_simulate(str(dataset_path)) is False
+    assert len(list(dataset_path.iterdir())) == len(markers)
+
+
+@pytest.mark.parametrize("contents", ["not json", "[]", "1.0"])
+def test__full_regime__unreadable_point_json__is_kept(monkeypatch, tmp_path, contents):
+    monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
+    dataset_path = _write_point_json(tmp_path / "dataset", (True,))
+    (dataset_path / "point_dataset_1.json").write_text(contents)
+
+    assert should_simulate(str(dataset_path)) is False
+
+
+@pytest.mark.parametrize("name", ["data.fits", "g_data.fits"])
+def test__full_regime__point_json_beside_fits_data__is_ignored(
+    monkeypatch, tmp_path, name
+):
+    # Where there is FITS data its own stamp decides, exactly as before the JSON marker.
+    monkeypatch.delenv("PYAUTO_SMALL_DATASETS", raising=False)
+    dataset_path = _write_point_json(tmp_path / "dataset", (True,))
+    aa.output_to_fits(values=np.ones((180, 180)), file_path=str(dataset_path / name))
+
+    assert should_simulate(str(dataset_path)) is False
 
 
 def test__full_regime__unreadable_data_fits__is_kept(monkeypatch, tmp_path):

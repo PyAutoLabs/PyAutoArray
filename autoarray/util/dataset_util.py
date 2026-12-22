@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 from pathlib import Path
@@ -556,6 +557,45 @@ def _is_capped_at_the_current_cap(dataset_path):
     return True
 
 
+def _is_small_datasets_point_json_on_disk(dataset_path):
+    """
+    Returns True if ``dataset_path`` holds no FITS data and its
+    ``point_dataset_*.json`` files record that a capped run wrote them.
+
+    ``autolens.PointDataset`` writes the same ``SMALLDAT`` marker the FITS stamp
+    uses as a top-level key of its JSON, because a directory of point datasets
+    alone (``dataset/point_source/multiple_sources``) has no FITS header to
+    carry it.
+
+    Every file must carry a genuine boolean marker, and at least one must be
+    ``True``. One unmarked or unreadable file makes the answer False, so a
+    directory holding a user's own point datasets (or any written before the
+    marker existed) is left alone. Accepting a mix of ``True`` and ``False`` is
+    deliberate: it is what an interrupted re-simulation leaves behind.
+
+    A directory with FITS data in any layout :func:`_capped_data_paths` knows is
+    never spoken for here: the FITS stamp decides, as it did before.
+    """
+    if _capped_data_paths(dataset_path):
+        return False
+
+    markers = []
+
+    for file_path in sorted(Path(dataset_path).glob("point_dataset_*.json")):
+        try:
+            with open(file_path) as f:
+                marker = json.load(f).get(SMALL_DATASETS_HEADER_KEY)
+        except Exception:
+            return False
+
+        if not isinstance(marker, bool):
+            return False
+
+        markers.append(marker)
+
+    return any(markers)
+
+
 def should_simulate(dataset_path):
     """
     Returns True if the dataset at ``dataset_path`` needs to be simulated.
@@ -590,6 +630,12 @@ def should_simulate(dataset_path):
     earlier run would leave capped FITS that every later full-resolution run
     then loaded silently, producing deterministic, environment-only failures
     that could not be reproduced in CI (autolens_workspace_test#260).
+
+    A point-source directory with no FITS data is the one case that returns True
+    **without deleting anything**. Its ``point_dataset_*.json`` files carry the
+    regime themselves (:func:`_is_small_datasets_point_json_on_disk`), and when
+    they say "capped" in the full regime the simulator is asked to run again and
+    overwrite its own outputs in place.
 
     Workspace scripts should not call this directly to auto-simulate their
     dataset; use :func:`simulate_if_needed`, which wraps this predicate and the
@@ -635,7 +681,7 @@ def should_simulate(dataset_path):
     The **capped** branch resolves three layouts (:func:`_capped_data_paths`):
     ``<dataset_path>/data.fits``, multi_dataset's ``{waveband}_data.fits``, and
     a datacube's ``channel_XXX/data.fits``. The **full-resolution** branch below
-    still reads ``<dataset_path>/data.fits`` and nothing else.
+    still reads ``<dataset_path>/data.fits`` and no other FITS file.
 
     That asymmetry is deliberate, and is the safety property stated as code.
     Widening the capped branch can only move a dataset from *delete* to *keep*:
@@ -654,21 +700,27 @@ def should_simulate(dataset_path):
     - **multi_dataset** datasets, which prefix the name (``{waveband}_data.fits``);
     - **sample** datasets, which nest under ``dataset_N/`` (covered by neither
       branch);
-    - the two FITS-less directories, ``dataset/weak/simple`` and
-      ``dataset/point_source/multiple_sources``, which a FITS-header stamp
-      cannot reach under any placement.
+    - the FITS-less ``dataset/weak/simple``, which a FITS-header stamp cannot
+      reach under any placement.
 
     All of those fail *safe*: no ``data.fits`` means no stamp, which means
     unknown, which means keep. Nothing is deleted that should not be.
 
     Of those, only the first three can actually harbour the stale-capped-dataset
-    bug. The FITS-less pair, which look like the worst gap, are the least
-    urgent: ``dataset/weak/simple`` is regime-**invariant** -- nothing in its
-    write path reads ``PYAUTO_SMALL_DATASETS``, so a capped run and a full run
-    produce an identical ``dataset.json`` and there is nothing to detect -- and
-    ``dataset/point_source/multiple_sources``, which *is* regime-dependent, is
-    excluded from harness execution by ``config/build/no_run.yaml`` pending
-    PyAutoLens#480. Both of those facts will expire; see the follow-up.
+    bug. ``dataset/weak/simple`` is regime-**invariant** -- nothing in its write
+    path reads ``PYAUTO_SMALL_DATASETS``, so a capped run and a full run produce
+    an identical ``dataset.json`` and there is nothing to detect. That fact will
+    expire if its simulator switches to randomly drawn positions.
+
+    The other FITS-less directory, ``dataset/point_source/multiple_sources``,
+    *is* regime-dependent and is covered in the full-resolution regime by the
+    marker in its ``point_dataset_*.json`` files, as described above. Its
+    ``point_datasets.csv`` carries no marker and is never consulted: a CSV has
+    nowhere to record a value for the whole file, and the simulator writes it
+    from the same datasets in the same run, so re-simulating replaces both. A directory holding *only*
+    point-source CSVs is therefore still existence-only. Under
+    ``PYAUTO_SMALL_DATASETS=1`` the JSON marker is not used either, so these
+    directories are regenerated on every capped run, as before.
 
     Widening the lookup is deliberately **not** done here. This predicate ends
     in ``shutil.rmtree``, and every trap recorded in autolens_workspace_test#260
@@ -718,6 +770,10 @@ def should_simulate(dataset_path):
         elif stamp is None and _is_small_datasets_on_disk(dataset_path):
             # No stamp to trust, so fall back to inferring from shape.
             shutil.rmtree(dataset_path)
+        elif _is_small_datasets_point_json_on_disk(dataset_path):
+            # Stale point-source JSON. The simulator overwrites it in place, so
+            # nothing is deleted here.
+            return True
         # stamp is False -> known full resolution -> keep.
         # stamp is True but contradicted by the data -> keep. The stamp is
         # preferred over the shape heuristic, but it is not unfalsifiable.
