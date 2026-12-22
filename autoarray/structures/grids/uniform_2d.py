@@ -1267,7 +1267,9 @@ class Grid2D(Structure):
             self.scaled_maxima[0] + buffer,
         ]
 
-    def padded_grid_from(self, kernel_shape_native: Tuple[int, int]) -> "Grid2D":
+    def padded_grid_from(
+        self, kernel_shape_native: Tuple[int, int], over_sample_size_pad: int = 1
+    ) -> "Grid2D":
         """
         When the edge pixels of a mask are unmasked and a convolution is to occur, the signal of edge pixels will
         be 'missing' if the grid is used to evaluate the signal via an analytic function.
@@ -1275,10 +1277,17 @@ class Grid2D(Structure):
         To ensure this signal is included the padded grid is used, which is 'buffed' such that it includes all pixels
         whose signal will be convolved into the unmasked pixels given the 2D kernel shape.
 
+        If the grid was shifted, rotated or linearly mapped (e.g. `subtracted_and_rotated_from`, or `grid - offset`)
+        the padded grid is transformed in the same way, so it extends this grid's own coordinates. Any other change
+        of the coordinates (e.g. ray-tracing) cannot be extended beyond the edge and raises a `GridException`.
+
         Parameters
         ----------
         kernel_shape_native
             The 2D shape of the kernel which convolves signal from masked pixels to unmasked pixels.
+        over_sample_size_pad
+            The over sample size of the pixels which are added, and of masked pixels. An over-sampled PSF
+            convolution requires its own over sample size here, because it needs one everywhere in the grid.
         """
         if kernel_shape_native[0] % 2 == 0 or kernel_shape_native[1] % 2 == 0:
             raise exc.KernelException("Convolver Convolver must be odd")
@@ -1296,21 +1305,54 @@ class Grid2D(Structure):
             origin=self.origin,
         )
 
-        pad_width = (
-            (padded_shape[0] - shape[0]) // 2,
-            (padded_shape[1] - shape[1]) // 2,
+        pad_width = tuple(
+            ((padded - original) // 2,) * 2
+            for padded, original in zip(padded_shape, shape)
         )
 
         over_sample_size = np.pad(
-            self.over_sample_size.native.array,
+            np.asarray(self.over_sample_size.native.array),
             pad_width,
             mode="constant",
-            constant_values=1,
+            constant_values=over_sample_size_pad,
         )
 
-        over_sample_size[over_sample_size == 0] = 1
+        over_sample_size[over_sample_size == 0] = over_sample_size_pad
 
-        return Grid2D.from_mask(mask=padded_mask, over_sample_size=over_sample_size)
+        padded_grid = Grid2D.from_mask(
+            mask=padded_mask, over_sample_size=over_sample_size
+        )
+
+        # The grid of the mask, which this grid equals unless its coordinates were transformed.
+        uniform = np.asarray(Grid2D.from_mask(mask=self.mask, over_sample_size=1).array)
+        values = np.asarray(self.array)
+
+        if np.allclose(values, uniform, rtol=0.0, atol=1.0e-8):
+            return padded_grid
+
+        design = np.column_stack((uniform, np.ones(len(uniform))))
+        affine, _, rank, _ = np.linalg.lstsq(design, values, rcond=None)
+
+        if rank < 3 or not np.allclose(design @ affine, values, rtol=0.0, atol=1.0e-8):
+            raise exc.GridException(
+                "A grid can only be padded if its (y,x) coordinates are those of a uniform grid, or a uniform grid "
+                "which has been shifted, rotated or linearly mapped (e.g. by a `DatasetModel`), because these are the "
+                "only coordinates which can be extended beyond its edge. Pad the uniform grid before transforming it "
+                "in any other way (e.g. ray-tracing)."
+            )
+
+        def transformed_from(array):
+            return np.asarray(array) @ affine[:2] + affine[2]
+
+        return Grid2D(
+            values=transformed_from(padded_grid.array),
+            mask=padded_mask,
+            over_sample_size=over_sample_size,
+            over_sampled=Grid2DIrregular(
+                transformed_from(padded_grid.over_sampled.array)
+            ),
+            over_sampler=padded_grid.over_sampler,
+        )
 
     @property
     def is_uniform(self) -> bool:
