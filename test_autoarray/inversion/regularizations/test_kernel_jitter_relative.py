@@ -68,22 +68,15 @@ def test__unweighted_kernels__relative_and_absolute_jitter_agree(
 
 def test__default_is_byte_identical_to_absolute_jitter():
     """
-    `jitter_relative` defaults to False on every scheme, so default-constructed
+    `jitter_relative` defaults to False on the unweighted schemes, so default-constructed
     regularization matrices must be bit-for-bit what they were before the flag existed.
     """
     mapper = _mapper()
-    adapt_mapper = _adapt_mapper()
 
     for reg, linear_obj in [
         (aa.reg.MaternKernel(coefficient=3.0, scale=2.0, nu=2.0), mapper),
         (aa.reg.ExponentialKernel(coefficient=3.0, scale=2.0), mapper),
         (aa.reg.GaussianKernel(coefficient=3.0, scale=0.5), mapper),
-        (
-            aa.reg.MaternAdaptKernel(
-                scale=2.0, nu=2.0, inner_coefficient=0.5, outer_coefficient=4.0
-            ),
-            adapt_mapper,
-        ),
     ]:
         assert reg.jitter_relative is False
 
@@ -99,6 +92,68 @@ def test__default_is_byte_identical_to_absolute_jitter():
             apply_jitter(covariance, jitter=1e-8, jitter_relative=False),
             covariance + 1e-8 * np.eye(pixels),
         )
+
+
+@pytest.mark.parametrize(
+    "cls, exponent",
+    [(aa.reg.MaternAdaptKernel, 4.0), (aa.reg.MaternAdaptPowerKernel, 2.0)],
+)
+@pytest.mark.parametrize("coefficient", [1.0e-3, 1.0, 1.0e2, 1.0e4])
+def test__adaptive_kernels__default_jitter__matrix_scales_with_the_coefficient(
+    coefficient, cls, exponent
+):
+    """
+    With equal inner and outer coefficients `C` is `coefficient^-exponent` times that at a
+    coefficient of one, so `H` must scale by exactly the inverse. With an absolute jitter it
+    stops growing once `C_ii` is below 1e-8.
+    """
+    mapper = _adapt_mapper()
+
+    def matrix_from(value, **kwargs):
+        return cls(
+            scale=2.0,
+            nu=2.0,
+            inner_coefficient=value,
+            outer_coefficient=value,
+            **kwargs,
+        ).regularization_matrix_from(linear_obj=mapper)
+
+    assert cls().jitter_relative is True
+
+    expected = coefficient**exponent * matrix_from(1.0)
+
+    assert matrix_from(coefficient) == pytest.approx(expected, rel=1.0e-6)
+
+    if coefficient == 1.0e4:
+        absolute = matrix_from(coefficient, jitter_relative=False)
+
+        assert np.max(np.diag(absolute)) < 0.6 * np.max(np.diag(expected))
+
+
+def test__adaptive_kernels__default_jitter__small_coefficient_and_large_scale():
+    """
+    At a coefficient of 1e-3 the variances are 1e12, so an absolute jitter of 1e-8 is lost in
+    rounding and nothing protects the Cholesky of a covariance this strongly correlated.
+    """
+    points = np.random.default_rng(0).normal(size=(40, 2))
+    mapper = aa.m.MockMapper(
+        source_plane_mesh_grid=aa.Grid2DIrregular(points),
+        pixel_signals=np.linspace(0.0, 1.0, 40),
+    )
+    kwargs = dict(
+        scale=100.0, nu=3.5, inner_coefficient=1.0e-3, outer_coefficient=1.0e-3
+    )
+
+    with pytest.raises(np.linalg.LinAlgError):
+        aa.reg.MaternAdaptKernel(
+            jitter_relative=False, **kwargs
+        ).regularization_matrix_from(linear_obj=mapper)
+
+    matrix = aa.reg.MaternAdaptKernel(**kwargs).regularization_matrix_from(
+        linear_obj=mapper
+    )
+
+    assert np.all(np.isfinite(matrix))
 
 
 def test__apply_jitter_relative__is_a_pure_rescaling_of_the_diagonal():
@@ -195,14 +250,14 @@ def test__adapt_kernel_end_to_end__flag_reaches_the_regularization_matrix():
     mapper = _adapt_mapper()
 
     absolute = aa.reg.MaternAdaptKernel(
-        scale=2.0, nu=2.0, inner_coefficient=0.1, outer_coefficient=100.0
-    )
-    relative = aa.reg.MaternAdaptKernel(
         scale=2.0,
         nu=2.0,
         inner_coefficient=0.1,
         outer_coefficient=100.0,
-        jitter_relative=True,
+        jitter_relative=False,
+    )
+    relative = aa.reg.MaternAdaptKernel(
+        scale=2.0, nu=2.0, inner_coefficient=0.1, outer_coefficient=100.0
     )
 
     assert not np.array_equal(

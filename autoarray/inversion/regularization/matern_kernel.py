@@ -163,11 +163,11 @@ def apply_jitter(
 
     Two conventions, selected by ``jitter_relative``:
 
-    - ``False`` (default, historical) — an **absolute** ``jitter * I``. This is only
+    - ``False`` (default of this function and the unweighted kernels) — an **absolute** ``jitter * I``. This is only
       meaningful when the covariance's diagonal is itself ~1, which holds for the
       unweighted kernels (``K(0) == 1``) but *not* for the weighted ones, where
       ``C_ii = w_i^2`` spans the dynamic range of the adaptive weights.
-    - ``True`` — a **relative** ``jitter * diag(diag(C))``, i.e. ``C_ii *= (1 + jitter)``.
+    - ``True`` (default of the adaptive kernels) — a **relative** ``jitter * diag(diag(C))``, i.e. ``C_ii *= (1 + jitter)``.
       Writing ``C = D^(1/2) R D^(1/2)`` for the correlation matrix ``R`` (unit diagonal),
       this is exactly ``D^(1/2) (R + jitter I) D^(1/2)`` — the jitter is applied to the
       *correlation* matrix, so every pixel receives the same relative protection whatever
