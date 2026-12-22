@@ -27,7 +27,7 @@ class MaternAdaptKernel(MaternKernel):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
-        jitter_relative: bool = False,
+        jitter_relative: bool = True,
     ):
         """
         Regularization which uses a Matern smoothing kernel to regularize the solution with regularization weights
@@ -92,13 +92,16 @@ class MaternAdaptKernel(MaternKernel):
             The small value added to the covariance diagonal for numerical stability.
             ``None`` (default) uses the historical value 1e-8.
         jitter_relative
-            If ``True`` the jitter is applied *relative* to each pixel's own variance
-            (``C_ii *= 1 + jitter``) rather than as a fixed absolute ``jitter * I``.
-            ``False`` (default) preserves the historical behaviour exactly. **This scheme is
-            the one the absolute convention breaks down on**: its ``C_ii = w_i^2`` spans the
-            adaptive-weight dynamic range, so at wide inner/outer coefficients a fixed
-            ``1e-8`` can reach 100% of a faint pixel's variance, destroying its kernel
-            structure. See :func:`apply_jitter`.
+            If ``True`` (default) the jitter is applied *relative* to each pixel's own
+            variance (``C_ii *= 1 + jitter``). ``False`` adds a fixed absolute ``jitter * I``,
+            which was the default of earlier versions. The variance ``C_ii = w_i^2`` of this
+            scheme scales as ``coefficient^-4``, so a fixed ``1e-8`` exceeds it at large
+            coefficients, where the coefficient then has almost no effect, and is lost in
+            rounding at small ones, where the Cholesky can fail. See :func:`apply_jitter`.
+
+            At a large ``scale`` with a smooth kernel (``nu`` above about 1.5) the pixels are
+            almost perfectly correlated and the evidence depends on the size of the jitter in
+            either convention.
         """
         super().__init__(
             coefficient=0.0,
