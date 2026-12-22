@@ -1,0 +1,940 @@
+import numpy as np
+from typing import List, NamedTuple, Optional, Tuple
+
+from autonerves import cached_property
+
+from autoarray.inversion.inversion import constant_mode
+from autoarray.inversion.inversion.joint.group import InversionJointGroup
+from autoarray.inversion.inversion.joint.group import group_inversion_summed_from
+from autoarray.inversion.linear_obj.linear_obj import LinearObj
+from autoarray.inversion.mappers.abstract import Mapper
+from autoarray.settings import Settings
+
+
+class Coupling(NamedTuple):
+    """
+    One cross regularization of a group.
+
+    Attributes
+    ----------
+    index_list
+        The position in the group's `linear_obj_list` of every coupled mapper.
+    edge_list
+        The pairs of positions in `index_list` which are compared.
+    coefficient
+        The coefficient `mu`.
+    flux_scales
+        The flux scale `a_b` of every coupled mapper.
+    """
+
+    index_list: Tuple[int, ...]
+    edge_list: Tuple[Tuple[int, int], ...]
+    coefficient: float
+    flux_scales: np.ndarray
+
+    @property
+    def total(self) -> int:
+        return len(self.index_list)
+
+    @property
+    def cumulative(self) -> np.ndarray:
+        """
+        The integer matrix `U` of `s_b / a_b = sum_e U_be z_e`: the first variable is common to every band and the
+        others are the differences between each band and the one before it.
+        """
+        return np.tril(np.ones((self.total, self.total)))
+
+    def matrix_from(self, basis: np.ndarray) -> np.ndarray:
+        """
+        The coupling between the variables `z_e` of one pixel, for a `basis` which gives `s_b / a_b` in terms of them.
+
+        The differences are formed from integers before they are multiplied by the coefficient. In the `cumulative`
+        basis the common variable therefore has a coupling of exactly zero, however large the coefficient.
+        """
+        differences = np.zeros((len(self.edge_list), self.total))
+
+        for row, (index_0, index_1) in enumerate(self.edge_list):
+            differences[row, index_0] = 1.0
+            differences[row, index_1] = -1.0
+
+        differences = differences @ basis
+
+        return self.coefficient * (differences.T @ differences)
+
+
+class CoupledSystem:
+    def __init__(
+        self,
+        curvature_matrix: np.ndarray,
+        regularization_matrix: np.ndarray,
+        row_sums: Optional[np.ndarray],
+        params_list: List[int],
+        exact_list: List[bool],
+        coupling_list: List[Coupling],
+        xp=np,
+    ):
+        """
+        The matrix `F + H + C` of mappers coupled by cross regularizations, in variables which keep it accurate at any
+        coefficient.
+
+        `H` is the block diagonal of the mappers' own regularization matrices and `C` is the coupling. In
+        floating point `F + H + C` cannot be used directly at large coefficients. The coupling does not constrain what
+        the bands have in common, and smoothness does not constrain the level of a source, but the rounding errors of
+        `C` and `H` do. Two exact changes of variables `s = T_1 T_2 u` keep the large numbers away from both:
+
+        1) Every coupled pixel's values in the bands, divided by the flux scales, are written as a common value plus the
+           differences between consecutive bands: `s_b = a_b (z_0 + ... + z_b)`. The coupling then acts on the
+           differences only. The determinant of `T_1` is the product of `a_b` over all bands and pixels.
+        2) Every block of the variables `z` is written as a level plus differences from it, as for uncoupled mappers
+           (`autoarray.inversion.inversion.constant_mode`). The determinant of `T_2` is one, up to its sign.
+
+        Parameters
+        ----------
+        curvature_matrix
+            The curvature matrix `F`.
+        regularization_matrix
+            The regularization matrix `H`, without the coupling.
+        row_sums
+            The analytic row sums of `H`, or `None` if no mapper has them.
+        params_list
+            The number of parameters of every linear object. Those of coupled mappers are equal.
+        exact_list
+            Whether the row sums of every linear object are known analytically.
+        coupling_list
+            The couplings.
+        xp
+            The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+        """
+        self.params_list = params_list
+        self.coupling_list = coupling_list
+        self._xp = xp
+
+        self.offset_list = [
+            int(offset) for offset in np.cumsum([0, *params_list[:-1]], dtype=int)
+        ]
+
+        coupled = {index for coupling in coupling_list for index in coupling.index_list}
+
+        # The level of a block of `z` involves every band it is a sum over, so all of them need analytic row sums.
+        level_index_list = [
+            index
+            for index in range(len(params_list))
+            if exact_list[index] and params_list[index] > 0 and index not in coupled
+        ]
+        for coupling in coupling_list:
+            if all(exact_list[index] for index in coupling.index_list):
+                level_index_list += coupling.index_list
+
+        level_index_list = sorted(level_index_list)
+
+        self.blocks = tuple(
+            (self.offset_list[index], params_list[index]) for index in level_index_list
+        )
+
+        self.curvature_matrix = self._both_sides_from(curvature_matrix)
+        self.regularization_matrix = self._both_sides_from(regularization_matrix)
+
+        if self.blocks:
+            # Column `k` holds the row sums over block `k`.
+            columns = xp.stack(
+                [
+                    xp.where(self._inside_from(index), row_sums, 0.0)
+                    for index in level_index_list
+                ],
+                axis=1,
+            )
+            position = {index: k for k, index in enumerate(level_index_list)}
+
+            columns = self.transpose_from(columns)
+            columns = self._combined_columns_from(columns, position=position)
+        else:
+            position = {}
+            columns = None
+
+        for coupling in coupling_list:
+            matrix = coupling.matrix_from(basis=coupling.cumulative)
+
+            for e, index_e in enumerate(coupling.index_list):
+                for f, index_f in enumerate(coupling.index_list):
+                    self.regularization_matrix = self._add(
+                        self.regularization_matrix,
+                        (self._ids_from(index_e), self._ids_from(index_f)),
+                        matrix[e, f],
+                    )
+
+                    if index_f in position:
+                        columns = self._add(
+                            columns,
+                            (self._ids_from(index_e), position[index_f]),
+                            matrix[e, f],
+                        )
+
+        self.row_sum_columns = columns
+
+    def _ids_from(self, index: int) -> np.ndarray:
+        offset = self.offset_list[index]
+        return np.arange(offset, offset + self.params_list[index])
+
+    def _inside_from(self, index: int) -> np.ndarray:
+        inside = np.zeros(sum(self.params_list), dtype=bool)
+        inside[self._ids_from(index)] = True
+        return inside
+
+    def _add(self, array: np.ndarray, index, values) -> np.ndarray:
+        """
+        Returns `array` with `values` added at `index`. The NumPy path writes in place, so callers pass an array they
+        own.
+        """
+        if self._xp is np:
+            array[index] += values
+            return array
+
+        return array.at[index].add(values)
+
+    def _set(self, array: np.ndarray, index, values) -> np.ndarray:
+        if self._xp is np:
+            array[index] = values
+            return array
+
+        return array.at[index].set(values)
+
+    def transpose_from(self, array: np.ndarray) -> np.ndarray:
+        """
+        Returns `T_1^T` applied to the first axis of an array.
+        """
+        array = self._xp.array(array)
+
+        for coupling in self.coupling_list:
+            total = 0.0
+
+            for b in reversed(range(coupling.total)):
+                ids = self._ids_from(coupling.index_list[b])
+                total = total + coupling.flux_scales[b] * array[ids]
+                array = self._set(array, ids, total)
+
+        return array
+
+    def _both_sides_from(self, matrix: np.ndarray) -> np.ndarray:
+        """
+        Returns `T_1^T A T_1` for a symmetric matrix `A`.
+        """
+        return self.transpose_from(self.transpose_from(matrix).T)
+
+    def _combined_columns_from(self, columns: np.ndarray, position) -> np.ndarray:
+        """
+        Returns the row sums over the blocks of `z` given those over the blocks of the bands: `T_1` acts on the columns
+        of a matrix as it does on its rows.
+        """
+        for coupling in self.coupling_list:
+            if coupling.index_list[0] not in position:
+                continue
+
+            total = 0.0
+
+            for b in reversed(range(coupling.total)):
+                k = position[coupling.index_list[b]]
+                total = total + coupling.flux_scales[b] * columns[:, k]
+                columns = self._set(columns, (slice(None), k), total)
+
+        return columns
+
+    @property
+    def log_det_shift(self) -> float:
+        """
+        The log of the squared determinant of `T_1`, which is subtracted from the log determinant of a matrix in these
+        variables to give that of the original.
+        """
+        return sum(
+            2.0
+            * self.params_list[coupling.index_list[0]]
+            * self._xp.sum(self._xp.log(coupling.flux_scales))
+            for coupling in self.coupling_list
+        )
+
+    @cached_property
+    def level_indexes(self) -> Tuple:
+        """
+        The variable which carries the level of every block: the most strongly regularized one.
+        """
+        return constant_mode.level_indexes_from(
+            regularization_matrix=self.regularization_matrix,
+            blocks=self.blocks,
+            xp=self._xp,
+        )
+
+    @cached_property
+    def levels(self) -> constant_mode.Levels:
+        xp = self._xp
+
+        return constant_mode.Levels(
+            indexes=self.level_indexes,
+            reference=xp.argmin(
+                xp.stack(
+                    [
+                        xp.sum(self.row_sum_columns[offset : offset + params, k])
+                        for k, (offset, params) in enumerate(self.blocks)
+                    ]
+                )
+            ),
+        )
+
+    @cached_property
+    def matrix(self) -> np.ndarray:
+        """
+        `F + H + C` in the variables `u`.
+        """
+        if not self.blocks:
+            return self.curvature_matrix + self.regularization_matrix
+
+        return constant_mode.separated_matrix_from(
+            curvature_matrix=self.curvature_matrix,
+            regularization_matrix=self.regularization_matrix,
+            row_sums=self.row_sum_columns,
+            blocks=self.blocks,
+            levels=self.levels,
+            xp=self._xp,
+        )
+
+    @cached_property
+    def regularization_matrix_levels(self) -> np.ndarray:
+        """
+        `H + C` in the variables `z`, with the level of every block as a variable of its own. Used for its determinant.
+        """
+        xp = self._xp
+        matrix = xp.array(self.regularization_matrix)
+
+        if not self.blocks:
+            return matrix
+
+        indexes = xp.stack([xp.asarray(index) for index in self.level_indexes])
+        columns = self.row_sum_columns
+
+        corner = xp.stack(
+            [
+                xp.sum(columns[offset : offset + params], axis=0)
+                for offset, params in self.blocks
+            ]
+        )
+        # Zero, unless an entry which is overwritten is not finite, which must not be hidden.
+        corner = corner + xp.diag(0.0 * xp.diagonal(matrix)[indexes])
+
+        matrix = self._set(matrix, (slice(None), indexes), columns)
+        matrix = self._set(matrix, (indexes, slice(None)), columns.T)
+
+        return self._set(matrix, (indexes[:, None], indexes[None, :]), corner)
+
+    def data_vector_from(self, data_vector: np.ndarray) -> np.ndarray:
+        """
+        Returns `T_2^T T_1^T D`.
+        """
+        vector = self.transpose_from(data_vector)
+
+        if not self.blocks:
+            return vector
+
+        return constant_mode.data_vector_from(
+            data_vector=vector, blocks=self.blocks, levels=self.levels, xp=self._xp
+        )
+
+    def reconstruction_from(self, variables: np.ndarray) -> np.ndarray:
+        """
+        Returns `s = T_1 T_2 u`. A matrix is treated as a set of columns.
+        """
+        if self.blocks:
+            variables = constant_mode.reconstruction_from(
+                variables=variables,
+                blocks=self.blocks,
+                levels=self.levels,
+                xp=self._xp,
+            )
+
+        reconstruction = self._xp.array(variables)
+
+        for coupling in self.coupling_list:
+            total = 0.0
+
+            for b, index in enumerate(coupling.index_list):
+                ids = self._ids_from(index)
+                total = total + variables[ids]
+                reconstruction = self._set(
+                    reconstruction, ids, coupling.flux_scales[b] * total
+                )
+
+        return reconstruction
+
+
+class InversionJointGroupCoupled(InversionJointGroup):
+    def __init__(
+        self,
+        curvature_matrix: np.ndarray,
+        data_vector: np.ndarray,
+        regularization_matrix: np.ndarray,
+        linear_obj_list: List[LinearObj],
+        coupling_list: List[Coupling],
+        settings: Settings = None,
+        xp=np,
+    ):
+        """
+        The linear system of a group of datasets with mappers coupled by cross regularizations, e.g. one source at
+        several wavelengths whose reconstructions are drawn towards the same colour.
+
+        The regularization matrix is `H + C`: the block diagonal `H` of every linear object's own matrix, plus the
+        coupling `C`, which has diagonal off-diagonal blocks. The system is dense in the coupled parameters, so its cost
+        grows with the cube of the number of bands.
+
+        The reconstruction and evidence terms are computed in the variables of a `CoupledSystem`, which are exact at any
+        coefficient.
+
+        Parameters
+        ----------
+        regularization_matrix
+            The block diagonal `H`, without the coupling.
+        coupling_list
+            The couplings of the group.
+
+        The other parameters are those of `InversionJointGroup`.
+        """
+        super().__init__(
+            curvature_matrix=curvature_matrix,
+            data_vector=data_vector,
+            regularization_matrix=regularization_matrix,
+            linear_obj_list=linear_obj_list,
+            settings=settings,
+            xp=xp,
+        )
+
+        self.coupling_list = coupling_list
+
+    @cached_property
+    def coupling_matrix(self) -> np.ndarray:
+        """
+        The coupling `C` between the parameters of the group.
+        """
+        total = int(self.total_params)
+        matrix = self._xp.zeros((total, total))
+        ids_list = [
+            np.arange(*param_range)
+            for param_range in self.param_range_list_from(cls=LinearObj)
+        ]
+
+        for coupling in self.coupling_list:
+            inverse = 1.0 / coupling.flux_scales
+            bands = coupling.matrix_from(basis=np.eye(coupling.total))
+            bands = bands * inverse[:, None] * inverse[None, :]
+
+            for b, index_b in enumerate(coupling.index_list):
+                for c, index_c in enumerate(coupling.index_list):
+                    index = (ids_list[index_b], ids_list[index_c])
+
+                    if self._xp is np:
+                        matrix[index] += bands[b, c]
+                    else:
+                        matrix = matrix.at[index].add(bands[b, c])
+
+        return matrix
+
+    @cached_property
+    def regularization_matrix(self) -> np.ndarray:
+        """
+        The full regularization matrix `H + C`.
+        """
+        return self._regularization_matrix + self.coupling_matrix
+
+    def _system_from(self, ids_to_keep=None) -> CoupledSystem:
+        """
+        The system of the parameters `ids_to_keep` (`None` for all of them).
+
+        Pixels which are not kept are held at zero, so the row sums of those which are include their links to them. Coupled
+        mappers share a mesh and thus the pixels held at zero, so no coupling connects a pixel which is kept to one
+        which is not.
+        """
+        row_sums = self.regularization_row_sums
+        curvature_matrix = self.curvature_matrix
+        regularization_matrix = self._regularization_matrix
+        params_list = [int(linear_obj.params) for linear_obj in self.linear_obj_list]
+
+        if ids_to_keep is not None:
+            if row_sums is not None:
+                removed = np.ones(int(self.total_params))
+                removed[ids_to_keep] = 0.0
+
+                row_sums = (row_sums - self._xp.matmul(regularization_matrix, removed))[
+                    ids_to_keep
+                ]
+
+            curvature_matrix = curvature_matrix[ids_to_keep][:, ids_to_keep]
+            regularization_matrix = regularization_matrix[ids_to_keep][:, ids_to_keep]
+            params_list = [
+                params
+                - (
+                    len(linear_obj.zeroed_pixels)
+                    if isinstance(linear_obj, Mapper)
+                    else 0
+                )
+                for params, linear_obj in zip(params_list, self.linear_obj_list)
+            ]
+
+        offset_list = [offset for offset, _ in self.constant_mode_blocks]
+
+        return CoupledSystem(
+            curvature_matrix=curvature_matrix,
+            regularization_matrix=regularization_matrix,
+            row_sums=row_sums,
+            params_list=params_list,
+            exact_list=[
+                params > 0 and offset in offset_list
+                for offset, params in (
+                    (start, stop - start)
+                    for start, stop in self.param_range_list_from(cls=LinearObj)
+                )
+            ],
+            coupling_list=self.coupling_list,
+            xp=self._xp,
+        )
+
+    @cached_property
+    def _system(self) -> CoupledSystem:
+        return self._system_from()
+
+    @cached_property
+    def _cho_factor(self):
+        return self._cho_factor_from(matrix=self._system.matrix)
+
+    def _solution_from(self, ids_to_keep=None) -> np.ndarray:
+        """
+        The solution which allows negative values, for the parameters `ids_to_keep` (`None` for all of them).
+        """
+        if ids_to_keep is None:
+            system, factor, data_vector = (
+                self._system,
+                self._cho_factor,
+                self.data_vector,
+            )
+        else:
+            system = self._system_from(ids_to_keep=ids_to_keep)
+            factor = self._cho_factor_from(matrix=system.matrix)
+            data_vector = self.data_vector[ids_to_keep]
+
+        return system.reconstruction_from(
+            self._cho_solve_from(factor, system.data_vector_from(data_vector))
+        )
+
+    @cached_property
+    def _positive_only_group(self) -> InversionJointGroup:
+        """
+        The same linear system as a group without a coupling, whose positive-only solver is used.
+
+        The coupling is included in its curvature matrix. `H` is then block diagonal, as that solver requires.
+        """
+        return InversionJointGroup(
+            curvature_matrix=self.curvature_matrix + self.coupling_matrix,
+            data_vector=self.data_vector,
+            regularization_matrix=self._regularization_matrix,
+            linear_obj_list=self.linear_obj_list,
+            settings=self.settings,
+            xp=self._xp,
+        )
+
+    def _coupling_product_from(self, reconstruction: np.ndarray) -> np.ndarray:
+        """
+        Returns `C s`, contracting the coefficient with the differences between the bands rather than with `s`.
+        """
+        product = self._xp.zeros(reconstruction.shape[0])
+        ids_list = [
+            np.arange(*param_range)
+            for param_range in self.param_range_list_from(cls=LinearObj)
+        ]
+
+        for coupling in self.coupling_list:
+            for b, c in coupling.edge_list:
+                ids_b = ids_list[coupling.index_list[b]]
+                ids_c = ids_list[coupling.index_list[c]]
+                scale_b, scale_c = coupling.flux_scales[b], coupling.flux_scales[c]
+
+                values = coupling.coefficient * (
+                    reconstruction[ids_b] / scale_b - reconstruction[ids_c] / scale_c
+                )
+
+                if self._xp is np:
+                    product[ids_b] += values / scale_b
+                    product[ids_c] -= values / scale_c
+                else:
+                    product = product.at[ids_b].add(values / scale_b)
+                    product = product.at[ids_c].add(-values / scale_c)
+
+        return product
+
+    def _regularization_product_from(self, reconstruction: np.ndarray) -> np.ndarray:
+        """
+        Returns `H s`, contracting `H` with the differences of every block from its level where its row sums are known.
+        """
+        differences = self._xp.array(reconstruction)
+        levels = self._xp.zeros(reconstruction.shape[0])
+
+        for offset, params in self.constant_mode_blocks:
+            ids = np.arange(offset, offset + params)
+            level = self._xp.max(reconstruction[ids])
+
+            if self._xp is np:
+                differences[ids] -= level
+                levels[ids] = level
+            else:
+                differences = differences.at[ids].add(-level)
+                levels = levels.at[ids].set(level)
+
+        product = self._xp.matmul(self._regularization_matrix, differences)
+
+        if self.constant_mode_blocks:
+            product = product + self.regularization_row_sums * levels
+
+        return product
+
+    def _corrected_from(self, reconstruction: np.ndarray) -> np.ndarray:
+        """
+        One step of iterative refinement of a positive-only solution, with its zeros held at zero.
+
+        The matrix of `_positive_only_group` contains the coupling, so at large coefficients its solution has an error of
+        the size of the coupling's rounding error. The residual computed here has not.
+
+        Only the values of the step depend on the solution it starts from, not their derivatives, so no gradient passes
+        through the positive-only solver.
+        """
+        xp = self._xp
+
+        if xp is np:
+            fixed = reconstruction <= 0.0
+        else:
+            from jax.lax import stop_gradient
+
+            # An interior-point solution has no exact zeros. A parameter is zero if its gradient exceeds its value, both
+            # in units of the diagonal of the matrix.
+            reconstruction = stop_gradient(reconstruction)
+            scale = xp.sqrt(xp.diagonal(self.curvature_reg_matrix))
+            gradient = -self._residual_from(reconstruction) / scale
+            fixed = stop_gradient(gradient > reconstruction * scale)
+
+            if self.solve_ids_to_keep is not None:
+                removed = np.ones(int(self.total_params), dtype=bool)
+                removed[self.solve_ids_to_keep] = False
+                fixed = fixed | removed
+
+        reconstruction = xp.where(fixed, 0.0, reconstruction)
+
+        correction, _, _ = constant_mode.solution_with_fixed_from(
+            curvature_matrix=self._positive_only_group.curvature_matrix,
+            regularization_matrix=self._regularization_matrix,
+            data_vector=self._residual_from(reconstruction),
+            row_sums=self.regularization_row_sums,
+            blocks=self.constant_mode_blocks,
+            fixed=fixed,
+            xp=xp,
+        )
+
+        reconstruction = reconstruction + correction
+
+        return xp.where(reconstruction < 0.0, 0.0, reconstruction)
+
+    def _residual_from(self, reconstruction: np.ndarray) -> np.ndarray:
+        """
+        Returns `D - (F + H + C) s`.
+        """
+        return (
+            self.data_vector
+            - self._xp.matmul(self.curvature_matrix, reconstruction)
+            - self._regularization_product_from(reconstruction)
+            - self._coupling_product_from(reconstruction)
+        )
+
+    @cached_property
+    def reconstruction(self) -> np.ndarray:
+        """
+        The solution of `(F + H + C) s = D`, positive-only or not depending on the settings.
+
+        If the solution which allows negative values has none, it is also the positive-only solution. Otherwise that is
+        found by the solver of `_positive_only_group`.
+        """
+        if not self.settings.use_positive_only_solver:
+            return self._solution_from()
+
+        try:
+            return self._reconstruction_positive_only
+        except np.linalg.LinAlgError:
+            # As for a single dataset, the solver is the authority on a matrix which is not positive-definite. JAX does
+            # not raise.
+            return self._positive_only_group.reconstruction
+
+    @property
+    def _reconstruction_positive_only(self) -> np.ndarray:
+        ids_to_keep = self.solve_ids_to_keep
+        solution = self._solution_from(ids_to_keep=ids_to_keep)
+
+        if ids_to_keep is not None:
+            if self._xp is np:
+                full = np.zeros(int(self.total_params))
+                full[ids_to_keep] = solution
+            else:
+                full = (
+                    self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
+                )
+            solution = full
+
+        exact, positive = constant_mode.non_negative_from(
+            solution, blocks=self.constant_mode_blocks, xp=self._xp
+        )
+
+        if self._xp is np and positive:
+            return exact
+
+        reconstruction = self._positive_only_group.reconstruction
+
+        if self.constant_mode_blocks:
+            # A NumPy solution has the right zeros, so one step is exact. An interior-point solution may have a pixel on
+            # the wrong side of zero at large coefficients: a step clips it to zero and the next holds it there.
+            for _ in range(1 if self._xp is np else 3):
+                reconstruction = self._corrected_from(reconstruction)
+
+        return self._xp.where(positive, exact, reconstruction)
+
+    @cached_property
+    def regularization_term(self) -> float:
+        """
+        The regularization term `s^T (H + C) s`.
+        """
+        term = _GroupWithReconstruction(
+            group=self, reconstruction=self.reconstruction
+        ).regularization_term
+
+        ids_list = [
+            np.arange(*param_range)
+            for param_range in self.param_range_list_from(cls=LinearObj)
+        ]
+
+        for coupling in self.coupling_list:
+            scaled_list = [
+                self.reconstruction[ids_list[index]] / coupling.flux_scales[b]
+                for b, index in enumerate(coupling.index_list)
+            ]
+
+            for b, c in coupling.edge_list:
+                term = term + coupling.coefficient * self._xp.sum(
+                    (scaled_list[b] - scaled_list[c]) ** 2.0
+                )
+
+        return term
+
+    @cached_property
+    def log_det_curvature_reg_matrix_term(self) -> float:
+        """
+        The log determinant of `F + H + C` for the regularized parameters.
+        """
+        if self.all_linear_obj_have_regularization:
+            if self.settings.log_det_method == "cholesky":
+                try:
+                    factor = self._cho_factor[0]
+                    return (
+                        2.0 * self._xp.sum(self._xp.log(self._xp.diag(factor)))
+                        - self._system.log_det_shift
+                    )
+                except np.linalg.LinAlgError:
+                    # The dense route below raises the same error, behind its test-mode guard.
+                    pass
+
+            matrix = self._system.matrix
+        else:
+            ids = self.mapper_indices
+            matrix = self._system.matrix[ids][:, ids]
+
+        return self._log_det_symmetric_from(matrix) - self._system.log_det_shift
+
+    @cached_property
+    def log_det_regularization_matrix_term(self) -> float:
+        """
+        The log determinant of `H + C`.
+
+        If no mapper of a coupling has a regularization which constrains the level of its source, the levels of all of
+        them can change together, in the ratio of the flux scales, without a penalty. `H + C` then has exactly one null
+        vector `v`, equal to `a_b` for every pixel of band `b`, and its pseudo-determinant is used, as for a single
+        mapper (PyAutoArray#682). For any index `k`
+
+        pdet(H + C) = det(H + C without row and column k) * |v|^2 / v_k^2
+
+        In the variables of the `CoupledSystem` `v` is the level of the common block alone, so this is the one deleted.
+        """
+        term = self._log_det_uncoupled
+
+        for coupling in self.coupling_list:
+            ids = np.concatenate(
+                [self._system._ids_from(index) for index in coupling.index_list]
+            )
+            matrix = self._system.regularization_matrix_levels[ids][:, ids]
+            params = self._system.params_list[coupling.index_list[0]]
+
+            term = term - 2.0 * params * self._xp.sum(
+                self._xp.log(coupling.flux_scales)
+            )
+
+            if all(
+                getattr(
+                    self.linear_obj_list[index].regularization,
+                    "has_constant_null_mode",
+                    False,
+                )
+                for index in coupling.index_list
+            ):
+                # The common block is first in `ids`.
+                offset = self._system.offset_list[coupling.index_list[0]]
+                level_index = self._system.level_indexes[
+                    [block_offset for block_offset, _ in self._system.blocks].index(
+                        offset
+                    )
+                ]
+                matrix = constant_mode.grounded_matrix_from(
+                    matrix=matrix, indexes=(level_index - offset,), xp=self._xp
+                )
+                term = term + self._xp.log(
+                    params * self._xp.sum(coupling.flux_scales**2.0)
+                )
+
+            term = term + self._log_det_symmetric_from(matrix, sparse=self._xp is np)
+
+        return term
+
+    @property
+    def _log_det_uncoupled(self) -> float:
+        """
+        The log determinant of the regularization matrix of the linear objects which are not coupled.
+        """
+        coupled = {
+            index for coupling in self.coupling_list for index in coupling.index_list
+        }
+        index_list = [
+            index for index in range(len(self.linear_obj_list)) if index not in coupled
+        ]
+
+        if not index_list:
+            return 0.0
+
+        ids = np.concatenate([self._system._ids_from(index) for index in index_list])
+
+        return InversionJointGroup(
+            curvature_matrix=self.curvature_matrix[ids][:, ids],
+            data_vector=self.data_vector[ids],
+            regularization_matrix=self._regularization_matrix[ids][:, ids],
+            linear_obj_list=[self.linear_obj_list[index] for index in index_list],
+            settings=self.settings,
+            xp=self._xp,
+        ).log_det_regularization_matrix_term
+
+    @property
+    def reconstruction_covariance_matrix(self) -> np.ndarray:
+        """
+        The covariance matrix of the reconstruction, the inverse of `F + H + C`.
+
+        As for a single dataset, the rows and columns of pixels the solver holds at zero are NaN. See
+        `AbstractInversion.reconstruction_covariance_matrix`. NumPy only.
+        """
+        ids_to_keep = self.solve_ids_to_keep
+
+        if self._xp is not np:
+            raise NotImplementedError(
+                "The covariance matrix of a joint inversion with a cross regularization is only available on NumPy."
+            )
+
+        system = (
+            self._system
+            if ids_to_keep is None
+            else self._system_from(ids_to_keep=ids_to_keep)
+        )
+
+        if not np.isfinite(system.matrix).all():
+            raise np.linalg.LinAlgError(
+                "The curvature_reg_matrix contains non-finite entries (NaN or inf), so the reconstruction covariance "
+                "is undefined."
+            )
+
+        covariance = self._cho_solve_from(
+            self._cho_factor_from(matrix=system.matrix), np.eye(system.matrix.shape[0])
+        )
+
+        for _ in range(2):
+            covariance = system.reconstruction_from(covariance.T)
+
+        covariance = 0.5 * (covariance + covariance.T)
+
+        if ids_to_keep is None:
+            return covariance
+
+        full = np.full((int(self.total_params),) * 2, np.nan)
+        full[np.ix_(ids_to_keep, ids_to_keep)] = covariance
+
+        return full
+
+
+class _GroupWithReconstruction(InversionJointGroup):
+    def __init__(self, group: InversionJointGroupCoupled, reconstruction: np.ndarray):
+        """
+        A coupled group without its coupling, given the solution, for the regularization term of `H` alone.
+        """
+        super().__init__(
+            curvature_matrix=group.curvature_matrix,
+            data_vector=group.data_vector,
+            regularization_matrix=group._regularization_matrix,
+            linear_obj_list=group.linear_obj_list,
+            settings=group.settings,
+            xp=group._xp,
+        )
+
+        self._reconstruction = reconstruction
+
+    @property
+    def reconstruction(self) -> np.ndarray:
+        return self._reconstruction
+
+
+def group_inversion_coupled_from(
+    group_spec, cross_regularization_list: List, xp=np, **kwargs
+) -> InversionJointGroupCoupled:
+    """
+    Combine the inversions of a group as if it had no coupling (`group_inversion_summed_from`), and add its cross
+    regularizations.
+
+    Parameters
+    ----------
+    group_spec
+        The `JointGroupSpec` describing which keys, datasets and couplings are in the group.
+    cross_regularization_list
+        The cross regularization of every coupling of the joint inversion's plan.
+    xp
+        The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+    """
+    group = group_inversion_summed_from(group_spec=group_spec, xp=xp, **kwargs)
+
+    coupling_list = []
+
+    for coupling, index in zip(
+        group_spec.coupling_list, group_spec.coupling_index_list
+    ):
+        cross_regularization = cross_regularization_list[index]
+
+        coupling_list.append(
+            Coupling(
+                index_list=tuple(
+                    group_spec.key_list.index(key) for key in coupling.key_list
+                ),
+                edge_list=coupling.edge_list,
+                coefficient=cross_regularization.coefficient,
+                flux_scales=cross_regularization.flux_scales_from(
+                    total=len(coupling.key_list), xp=xp
+                ),
+            )
+        )
+
+    return InversionJointGroupCoupled(
+        curvature_matrix=group.curvature_matrix,
+        data_vector=group.data_vector,
+        regularization_matrix=group.regularization_matrix,
+        linear_obj_list=group.linear_obj_list,
+        coupling_list=coupling_list,
+        settings=group.settings,
+        xp=xp,
+    )

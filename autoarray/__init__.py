@@ -56,6 +56,7 @@ from .inversion.inversion.interferometer.matrix_free import (
     InversionInterferometerMatrixFree,
 )
 from .inversion.inversion.interferometer.mapping import InversionInterferometerMapping
+from .inversion.inversion.joint import JointCoupling
 from .inversion.inversion.joint import JointInversion
 from .inversion.inversion.joint import JointSolvePlan
 from .inversion.inversion.interferometer.inversion_interferometer_util import (

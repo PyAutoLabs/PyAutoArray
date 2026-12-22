@@ -5,12 +5,62 @@ from typing import Dict, Hashable, List, Optional, Tuple
 
 from autoarray import exc
 from autoarray.inversion.inversion.abstract import AbstractInversion
+from autoarray.inversion.inversion.joint.coupled import group_inversion_coupled_from
 from autoarray.inversion.inversion.joint.group import InversionJointGroup
 from autoarray.inversion.inversion.joint.group import group_batched_list_from
 from autoarray.inversion.inversion.joint.group import group_inversion_summed_from
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
 from autoarray.inversion.mappers.abstract import Mapper
 from autoarray.settings import Settings
+
+
+class JointCoupling:
+    def __init__(
+        self,
+        key_list: List[Hashable],
+        edge_list: Optional[List[Tuple[int, int]]] = None,
+    ):
+        """
+        Which linear objects of a joint inversion a cross regularization (e.g. `ColourDifference`) couples.
+
+        This is the static part of a coupling. Its coefficient and flux scales are those of the cross regularization
+        passed to `JointInversion`, and may change between likelihood evaluations.
+
+        Parameters
+        ----------
+        key_list
+            The keys which are coupled, normally one source in every wavelength band, in the order of the bands. Their
+            linear objects must be mappers which share one mesh.
+        edge_list
+            The pairs of positions in `key_list` which are compared. By default every key is compared with the next.
+            They must connect all of the keys.
+        """
+        self.key_list = tuple(key_list)
+
+        if edge_list is None:
+            edge_list = [(index, index + 1) for index in range(len(self.key_list) - 1)]
+
+        self.edge_list = tuple((int(b), int(c)) for b, c in edge_list)
+
+        if len(self.key_list) < 2 or len(set(self.key_list)) != len(self.key_list):
+            raise exc.InversionException(
+                f"A `JointCoupling` needs at least two different keys: {self.key_list}."
+            )
+
+        connected = {0}
+
+        for _ in self.key_list:
+            for edge in self.edge_list:
+                if connected & set(edge):
+                    connected |= set(edge)
+
+        if connected != set(range(len(self.key_list))) or any(
+            b == c for b, c in self.edge_list
+        ):
+            raise exc.InversionException(
+                f"The `edge_list` of a `JointCoupling` must connect all of its {len(self.key_list)} keys, by pairs of "
+                f"different positions in its `key_list`: {self.edge_list}."
+            )
 
 
 @dataclass(frozen=True)
@@ -30,8 +80,10 @@ class JointGroupSpec:
         For every key, the index of the inversion whose linear object supplies its regularization.
     total_groups
         The number of groups in the joint inversion.
-    cross_regularization_list
-        The cross regularizations which couple keys of this group.
+    coupling_list
+        The `JointCoupling` objects which couple keys of this group.
+    coupling_index_list
+        The index of each in the plan's `coupling_list`.
     """
 
     key_list: Tuple[Hashable, ...]
@@ -39,7 +91,8 @@ class JointGroupSpec:
     key_index_list_list: Tuple[Tuple[int, ...], ...]
     representative_index_list: Tuple[int, ...]
     total_groups: int
-    cross_regularization_list: Tuple = ()
+    coupling_list: Tuple = ()
+    coupling_index_list: Tuple[int, ...] = ()
 
     def inversion_index_list_from(self, key_index: int) -> List[int]:
         """
@@ -97,6 +150,7 @@ class JointRoute:
         inversion_list: List[AbstractInversion],
         flux_scale_list: Optional[List[float]],
         settings: Settings,
+        cross_regularization_list: Optional[List] = None,
         xp=np,
     ) -> InversionJointGroup:
         """
@@ -126,9 +180,11 @@ class JointRouteSummed(JointRoute):
 
     @staticmethod
     def applies_to(group_spec: JointGroupSpec) -> bool:
-        return group_spec.total_groups == 1 and not group_spec.cross_regularization_list
+        return group_spec.total_groups == 1 and not group_spec.coupling_list
 
-    def group_inversion_from(self, **kwargs) -> InversionJointGroup:
+    def group_inversion_from(
+        self, cross_regularization_list=None, **kwargs
+    ) -> InversionJointGroup:
         return group_inversion_summed_from(**kwargs)
 
 
@@ -142,7 +198,7 @@ class JointRouteIndependent(JointRouteSummed):
 
     @staticmethod
     def applies_to(group_spec: JointGroupSpec) -> bool:
-        return group_spec.total_groups > 1 and not group_spec.cross_regularization_list
+        return group_spec.total_groups > 1 and not group_spec.coupling_list
 
     def group_inversion_list_from(
         self, group_spec_list: List[JointGroupSpec], xp=np, **kwargs
@@ -155,6 +211,22 @@ class JointRouteIndependent(JointRouteSummed):
             return group_list
 
         return group_batched_list_from(group_list=group_list)
+
+
+class JointRouteCoupledDense(JointRoute):
+    """
+    A group with cross regularizations, e.g. wavelength bands whose sources are drawn towards the same colour: one dense
+    system of all of the group's parameters. Its cost grows with the cube of the number of bands.
+    """
+
+    name = "coupled_dense"
+
+    @staticmethod
+    def applies_to(group_spec: JointGroupSpec) -> bool:
+        return len(group_spec.coupling_list) > 0
+
+    def group_inversion_from(self, **kwargs) -> InversionJointGroup:
+        return group_inversion_coupled_from(**kwargs)
 
 
 _JOINT_ROUTE_LIST: List[JointRoute] = []
@@ -182,13 +254,14 @@ def joint_route_for(group_spec: JointGroupSpec) -> JointRoute:
 
     raise exc.InversionException(
         f"No joint inversion route can solve the group of inversions {group_spec.inversion_index_list}, which has "
-        f"{len(group_spec.cross_regularization_list)} cross regularization(s). The available routes are "
+        f"{len(group_spec.coupling_list)} coupling(s). The available routes are "
         f"{[route.name for route in _JOINT_ROUTE_LIST]}."
     )
 
 
 register_joint_route(JointRouteSummed())
 register_joint_route(JointRouteIndependent())
+register_joint_route(JointRouteCoupledDense())
 
 
 class JointSolvePlan:
@@ -196,7 +269,7 @@ class JointSolvePlan:
         self,
         key_list_list: List[List[Hashable]],
         representative_index_dict: Dict[Hashable, int],
-        cross_regularization_list: Optional[List] = None,
+        coupling_list: Optional[List[JointCoupling]] = None,
     ):
         """
         The static plan of a joint inversion: which linear objects of different datasets are the same, which datasets
@@ -222,13 +295,13 @@ class JointSolvePlan:
         representative_index_dict
             For every key, the index of the dataset whose linear object supplies the regularization matrix, normally
             the reference dataset of its wavelength band.
-        cross_regularization_list
-            Objects which couple different keys, each with a `key_list`. No route supports them yet, so passing any
-            raises an `InversionException`.
+        coupling_list
+            Which keys are coupled by cross regularizations. `JointInversion` must then be given one cross
+            regularization for each, in the same order.
         """
         self.key_list_list = tuple(tuple(key_list) for key_list in key_list_list)
         self.representative_index_dict = dict(representative_index_dict)
-        self.cross_regularization_list = tuple(cross_regularization_list or ())
+        self.coupling_list = tuple(coupling_list or ())
 
         self._check_keys()
 
@@ -273,13 +346,21 @@ class JointSolvePlan:
                     f"contain that key."
                 )
 
-        for cross_regularization in self.cross_regularization_list:
-            for key in cross_regularization.key_list:
-                if key not in self._all_key_list:
-                    raise exc.InversionException(
-                        f"A cross regularization of a `JointSolvePlan` couples the key {key!r}, which no dataset "
-                        f"contains."
-                    )
+        coupled_key_list = [
+            key for coupling in self.coupling_list for key in coupling.key_list
+        ]
+
+        for key in coupled_key_list:
+            if key not in self._all_key_list:
+                raise exc.InversionException(
+                    f"A coupling of a `JointSolvePlan` contains the key {key!r}, which no dataset contains."
+                )
+
+            if coupled_key_list.count(key) > 1:
+                raise exc.InversionException(
+                    f"The key {key!r} is in more than one coupling of a `JointSolvePlan`. Use one coupling whose "
+                    f"`edge_list` contains every pair."
+                )
 
     @property
     def _all_key_list(self) -> List[Hashable]:
@@ -300,7 +381,7 @@ class JointSolvePlan:
 
         for key_list in [
             *self.key_list_list,
-            *[cross.key_list for cross in self.cross_regularization_list],
+            *[coupling.key_list for coupling in self.coupling_list],
         ]:
             key_set = set(key_list)
 
@@ -344,10 +425,15 @@ class JointSolvePlan:
                         self.representative_index_dict[key] for key in group_key_list
                     ),
                     total_groups=len(key_set_list),
-                    cross_regularization_list=tuple(
-                        cross
-                        for cross in self.cross_regularization_list
-                        if set(cross.key_list) & key_set
+                    coupling_list=tuple(
+                        coupling
+                        for coupling in self.coupling_list
+                        if set(coupling.key_list) & key_set
+                    ),
+                    coupling_index_list=tuple(
+                        index
+                        for index, coupling in enumerate(self.coupling_list)
+                        if set(coupling.key_list) & key_set
                     ),
                 )
             )
@@ -361,6 +447,9 @@ class JointSolvePlan:
         Linear objects with the same key must be the same kind of object with the same number of parameters. Mappers
         with the same key must also share one mesh: the same array in memory, not merely equal values, because meshes
         built separately differ slightly and adding their curvature matrices would be meaningless.
+
+        The same holds for the mappers of different keys which are coupled, each of which also needs a regularization of its
+        own.
 
         Only Python structure is compared, so this also runs inside `jax.jit`.
 
@@ -404,6 +493,29 @@ class JointSolvePlan:
                         raise exc.InversionException(
                             f"The linear objects with key {key!r} in inversions {representative_index} and "
                             f"{inversion_index} of a joint inversion cannot share parameters: {mismatch}."
+                        )
+
+            for coupling in group.coupling_list:
+                linear_obj_list = [
+                    group.linear_obj_from(group.key_list.index(key), inversion_list)
+                    for key in coupling.key_list
+                ]
+
+                for key, linear_obj in zip(coupling.key_list, linear_obj_list):
+                    if (
+                        not isinstance(linear_obj, Mapper)
+                        or linear_obj.regularization is None
+                    ):
+                        mismatch = "it is not a mapper with a regularization"
+                    else:
+                        mismatch = _linear_obj_mismatch_from(
+                            linear_obj_list[0], linear_obj
+                        )
+
+                    if mismatch is not None:
+                        raise exc.InversionException(
+                            f"The linear object with key {key!r} of a joint inversion cannot be coupled to that with "
+                            f"key {coupling.key_list[0]!r}: {mismatch}."
                         )
 
 
