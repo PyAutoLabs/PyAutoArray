@@ -34,11 +34,14 @@ Blocks = Tuple[Tuple[int, int], ...]
 # The largest jitter, relative to the variances, with which a factor of `C` is used to find the parameters which are zero.
 JITTER_MAX = 1.0e-6
 
-# The violation of the optimality conditions (see `violation_from`) above which the parameters which are zero are corrected,
-# the number of corrections, and the violation above which there is no solution.
+# The violation of the optimality conditions (see `violation_from`), relative to the parameter with the most signal to noise,
+# above which the parameters which are zero are corrected, and the number of corrections.
 VIOLATION_TOLERANCE = 1.0e-7
 VIOLATION_STEPS = 10
-VIOLATION_MAX = 1.0e-2
+
+# The violation above which there is no solution. It is in units of the noise and not relative to anything: relative to the
+# signal to noise of the parameters, a bright light profile would make any source acceptable.
+VIOLATION_SIGMA_MAX = 0.1
 
 
 class System(NamedTuple):
@@ -355,13 +358,14 @@ def violation_from(
     fixed: np.ndarray,
     free: np.ndarray,
     xp=np,
-) -> np.ndarray:
+) -> Tuple[np.ndarray, float]:
     """
-    How much every parameter violates the conditions of the positive-only solution, as a value which is negative if it does.
+    How much every parameter violates the conditions of the positive-only solution, as a value which is negative if it does,
+    and the size of violation which rounding error may cause.
 
     A parameter must not be negative, and one held at zero must not have a gradient by which the fit improves if it
-    increases. Both are in units of the signal to noise of the parameter with the most (its value times the square root of
-    the diagonal of `F`, for which every pixel of a block uses the largest of that block, as a pixel may have no data).
+    increases. Both are in units of the noise: a value times the square root of the diagonal of `F`, for which every pixel of
+    a block uses the largest of that block, as a pixel may have no data, and a gradient divided by it.
 
     Parameters
     ----------
@@ -391,9 +395,12 @@ def violation_from(
         - data_vector
     )
     values = xp.where(fixed, gradient / units, solution * units)
-    size = xp.max(xp.abs(data_vector) / units)
+    tolerance = VIOLATION_TOLERANCE * xp.max(xp.abs(data_vector) / units)
 
-    return xp.where(free, values, 0.0) / xp.where(size > 0.0, size, 1.0)
+    return (
+        xp.where(free, values, 0.0),
+        xp.minimum(tolerance, 0.1 * VIOLATION_SIGMA_MAX),
+    )
 
 
 def positive_only_from(
@@ -412,7 +419,7 @@ def positive_only_from(
     a few of them may be wrong, so the conditions of the solution are checked and the parameter which violates them the most
     is freed or fixed, for up to `VIOLATION_STEPS` times. The set with the smallest violation is used.
 
-    If that violation is above `VIOLATION_MAX` there is no solution: a `RuntimeError` is raised by NumPy, and the solution is
+    If that violation is above `VIOLATION_SIGMA_MAX`, or the factor of `C` is not finite, there is no solution: a `RuntimeError` is raised by NumPy, and the solution is
     NaN on JAX, which a non-linear search handles as it does any other failure.
     """
     total = system.curvature_matrix.shape[0]
@@ -436,19 +443,21 @@ def positive_only_from(
 
         for step in range(VIOLATION_STEPS + 1):
             solution = solution_from(system, data_vector, fixed)
-            violations = violation_from(system, data_vector, *solution, fixed, free)
+            violations, tolerance = violation_from(
+                system, data_vector, *solution, fixed, free
+            )
             index = np.argmin(violations)
 
             if violations[index] > best_violation:
                 best, best_violation = solution, violations[index]
 
-            if not violations[index] < -VIOLATION_TOLERANCE:
+            if not violations[index] < -tolerance:
                 break
 
             fixed = fixed.copy()
             fixed[index] = ~fixed[index]
 
-        if not best_violation > -VIOLATION_MAX:
+        if not best_violation > -VIOLATION_SIGMA_MAX:
             raise RuntimeError("The positive-only solution was not found.")
 
         return best
@@ -461,17 +470,17 @@ def positive_only_from(
 
     def violation_and_index_from(mask):
         solution = solution_from(constant_system, constants[1], mask, xp=xp)
-        violations = violation_from(
+        violations, tolerance = violation_from(
             constant_system, constants[1], *solution, mask, free, xp=xp
         )
         index = xp.argmin(violations)
 
-        return violations[index], index
+        return violations[index], index, tolerance
 
     def corrected_from(state):
         step, mask, _, index, best, best_violation = state
         mask = mask.at[index].set(~mask[index])
-        violation, index = violation_and_index_from(mask)
+        violation, index, _ = violation_and_index_from(mask)
         better = violation > best_violation
 
         return (
@@ -483,16 +492,20 @@ def positive_only_from(
             xp.where(better, violation, best_violation),
         )
 
-    violation, index = violation_and_index_from(fixed)
+    violation, index, tolerance = violation_and_index_from(fixed)
 
     *_, fixed, violation = jax.lax.while_loop(
-        lambda state: (state[0] < VIOLATION_STEPS) & (state[2] < -VIOLATION_TOLERANCE),
+        lambda state: (state[0] < VIOLATION_STEPS) & (state[2] < -tolerance),
         corrected_from,
         (0, fixed, violation, index, fixed, violation),
     )
 
     # The comparison is `False` for NaN.
-    valid = violation > -VIOLATION_MAX
+    valid = violation > -VIOLATION_SIGMA_MAX
+
+    for factor in factor_list:
+        valid = valid & xp.all(xp.isfinite(factor))
+
     solution, regularized_solution = solution_from(system, data_vector, fixed, xp=xp)
 
     return (

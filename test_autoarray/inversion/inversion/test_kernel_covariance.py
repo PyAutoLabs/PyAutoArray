@@ -382,8 +382,10 @@ def test__jax__jit__positive_only_with_zeroed_pixels(with_func_list):
     assert float(jax.jit(terms)(0.3)) == pytest.approx(terms(0.3, xp=np), rel=1.0e-8)
 
 
-def _random_system(nu, scale, coefficient, spacing=None, xp=np):
-    """A source of 60 pixels, of which 10 are the given `spacing` from another."""
+def _random_system(nu, scale, coefficient, spacing=None, light=None, xp=np):
+    """
+    A source of 60 pixels, of which 10 are the given `spacing` from another, after a light profile of brightness `light`.
+    """
     rng = np.random.default_rng(0)
     points = rng.uniform(-1.0, 1.0, (60, 2))
 
@@ -392,12 +394,23 @@ def _random_system(nu, scale, coefficient, spacing=None, xp=np):
 
     mapping_matrix = rng.uniform(size=(200, 60)) ** 8
     data = np.exp(-((np.arange(200) - 50.0) ** 2) / 200.0) + rng.normal(0.0, 0.1, 200)
+    offset = 0
+
+    if light is not None:
+        image = np.linspace(1.0, 0.1, 200)
+        data = data + light * image
+        mapping_matrix = np.hstack([image[:, None], mapping_matrix])
+        offset = 1
+
     curvature_matrix = mapping_matrix.T @ mapping_matrix / 0.1**2
     covariance = matern_cov_matrix_from(
         scale=scale, nu=nu, pixel_points=xp.asarray(points), jitter=0.0, xp=xp
     )
     system = kernel_covariance.system_from(
-        xp.asarray(curvature_matrix), (covariance / coefficient,), ((0, 60),), xp=xp
+        xp.asarray(curvature_matrix),
+        (covariance / coefficient,),
+        ((offset, 60),),
+        xp=xp,
     )
 
     return system, xp.asarray(mapping_matrix.T @ data / 0.1**2)
@@ -423,17 +436,19 @@ def test__positive_only_from__pixels_almost_at_the_same_position(backend):
 
     assert np.all(np.isfinite(factor_list[0]))
     assert np.sum(np.asarray(solution) == 0.0) > 0
-    # `VIOLATION_TOLERANCE` is relative to the pixel with the most signal to noise, not to the brightest.
+    # `VIOLATION_TOLERANCE` is relative to the parameter with the most signal to noise, not to the brightest.
     assert np.min(solution) > -1.0e-5 * np.max(solution)
     assert np.asarray(solution) == pytest.approx(expected, abs=1.0e-5)
 
 
+@pytest.mark.parametrize("light", [None, 1.0e3])
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
 def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
-    backend, monkeypatch
+    backend, light, monkeypatch
 ):
+    """However bright the light profile is, a source which is wrong is not a solution."""
     xp = np if backend == "numpy" else pytest.importorskip("jax").numpy
-    system, data_vector = _random_system(0.5, 0.3, 1.0, xp=xp)
+    system, data_vector = _random_system(0.5, 0.3, 1.0, light=light, xp=xp)
     factor_list = kernel_covariance.cholesky_factors_from(system, xp=xp)
     expected, _ = kernel_covariance.positive_only_from(
         system, data_vector, factor_list, xp=xp
@@ -452,7 +467,9 @@ def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
             system, data_vector, factor_list, xp=xp
         )[0]
 
-    assert np.asarray(with_wrong(2)) == pytest.approx(np.asarray(expected), abs=1.0e-8)
+    assert np.asarray(with_wrong(2)) == pytest.approx(
+        np.asarray(expected), rel=1.0e-8, abs=1.0e-7
+    )
 
     monkeypatch.setattr(kernel_covariance, "VIOLATION_STEPS", 0)
 
@@ -461,6 +478,17 @@ def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
     else:
         with pytest.raises(RuntimeError):
             with_wrong(np.sum(right))
+
+
+def test__jax__factor_not_finite__no_solution():
+    jnp = pytest.importorskip("jax").numpy
+    system, data_vector = _random_system(0.5, 0.3, 1.0, light=1.0e3, xp=jnp)
+
+    solution, _ = kernel_covariance.positive_only_from(
+        system, data_vector, (jnp.full((60, 60), jnp.nan),), xp=jnp
+    )
+
+    assert np.all(np.isnan(solution))
 
 
 def test__curvature_matrix_not_finite__raises():
