@@ -592,6 +592,7 @@ class AbstractInversion:
         - `Settings.positive_only_solver` is ``"certified"`` (opt-in; the packaged default is ``"pdip"``);
         - the inversion runs on the JAX backend -- the NumPy path always runs fnnls (a NumPy certified
           scheme measured slower than fnnls with its warm-start memo);
+        - its regularization is not that of a kernel covariance matrix (`kernel_covariance_used`);
         - it contains a `Mapper` and **no** `AbstractLinearObjFuncList` (linear light profiles / MGE).
           Dense MGE coefficient blocks make the active-set scheme converge poorly (a 60-MGE +
           Delaunay-1500 system failed to certify in 40 passes where PDIP took 22 iterations), so those
@@ -604,6 +605,9 @@ class AbstractInversion:
             return "pdip"
 
         if not self.use_jax:
+            return "pdip"
+
+        if self.kernel_covariance_used:
             return "pdip"
 
         if not self.has(cls=Mapper):
@@ -683,7 +687,12 @@ class AbstractInversion:
         without their inverse and the jitter it requires (see `autoarray.inversion.inversion.kernel_covariance`).
 
         This is so if every regularized linear object is a `Mapper` whose scheme supplies a covariance matrix. Alongside
-        any other scheme the regularization matrices of all of them are formed, as for an inversion without a kernel.
+        any other scheme the regularization matrices of all of them are formed, as for an inversion without a kernel, and
+        so they are for a joint inversion of many datasets and the matrix-free interferometer.
+
+        The evidence is then independent of `Settings.log_det_method` and `Settings.regularization_term_method`, and the
+        positive-only solution of `Settings.positive_only_solver`. The `reconstruction_covariance_matrix` (the errors of
+        the source) is still that of the regularization matrix `H`, with its jitter.
         """
         if not self.has_kernel_covariance_route:
             return False
@@ -739,10 +748,8 @@ class AbstractInversion:
         The reconstruction `s` and the vector `H s`.
         """
         try:
-            fixed = None
-
             if self.settings.use_positive_only_solver:
-                fixed = kernel_covariance.fixed_from(
+                return kernel_covariance.positive_only_from(
                     system=self._kernel_covariance_system,
                     data_vector=self.data_vector,
                     factor_list=self._kernel_covariance_factors,
@@ -755,7 +762,6 @@ class AbstractInversion:
             return kernel_covariance.solution_from(
                 system=self._kernel_covariance_system,
                 data_vector=self.data_vector,
-                fixed=fixed,
                 xp=self._xp,
             )
         except (RuntimeError, np.linalg.LinAlgError, ValueError) as e:

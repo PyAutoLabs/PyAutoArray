@@ -122,6 +122,13 @@ class MockInversion(AbstractInversion):
         return self._curvature_reg_matrix
 
     @property
+    def has_kernel_covariance_route(self):
+        # As for `constant_mode_blocks`: a matrix given to the mock is the one which is used.
+        return (
+            self._regularization_matrix is None and self._curvature_reg_matrix is None
+        )
+
+    @property
     def constant_mode_blocks(self):
         # A matrix given to the mock need not be the one its regularization scheme would compute, so the row sums the
         # scheme knows say nothing about it.

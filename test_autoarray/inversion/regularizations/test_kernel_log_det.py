@@ -94,9 +94,8 @@ def test__non_kernel_regularization__has_no_log_det_shortcut():
 
 
 def test__inversion_log_det_regularization__kernel_shortcut_only_under_slogdet():
-    # Not a Matern kernel, whose evidence an inversion computes without `H` (`kernel_covariance`).
     mapper = _mapper_and_grid()
-    reg = aa.reg.ExponentialKernel(coefficient=3.0, scale=2.0)
+    reg = aa.reg.MaternKernel(coefficient=3.0, scale=2.0, nu=2.0)
     mapper = aa.m.MockMapper(
         source_plane_mesh_grid=mapper.source_plane_mesh_grid,
         regularization=reg,

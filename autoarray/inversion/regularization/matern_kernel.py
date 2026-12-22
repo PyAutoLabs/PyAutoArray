@@ -311,7 +311,8 @@ class MaternKernel(AbstractRegularization):
             parameter, hence the ``None`` default).
             It is used only where the regularization matrix ``H = C^-1`` is formed: an inversion whose regularized
             objects all have a covariance matrix reconstructs the source and computes the evidence without it (see
-            ``autoarray.inversion.inversion.kernel_covariance``).
+            ``autoarray.inversion.inversion.kernel_covariance``). A joint inversion of
+            many datasets does form it, so its evidence depends on the jitter.
         jitter_relative
             If ``True`` the jitter is applied *relative* to each pixel's own variance
             (``C_ii *= 1 + jitter``) rather than as a fixed absolute ``jitter * I``.

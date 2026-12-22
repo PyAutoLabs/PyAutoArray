@@ -14,7 +14,9 @@ import pytest
 import autoarray as aa
 
 from autoarray import exc, fixtures
+from autoarray.inversion.inversion import kernel_covariance
 from autoarray.inversion.inversion.dataset_interface import DatasetInterface
+from autoarray.inversion.regularization.matern_kernel import matern_cov_matrix_from
 
 PIXELS = 25
 
@@ -355,6 +357,110 @@ def test__jax__gradient_and_vmap__finite_and_match_numpy(with_func_list, positiv
             assert gradient[i] * point[i] == pytest.approx(
                 expected / 2.0e-4, rel=1.0e-3, abs=1.0e-4
             )
+
+
+@pytest.mark.parametrize("with_func_list", [False, True])
+def test__jax__jit__positive_only_with_zeroed_pixels(with_func_list):
+    """Under `jax.jit` the indexes of the pixels which are kept are traced."""
+    jax = pytest.importorskip("jax")
+
+    def terms(coefficient, xp=jax.numpy):
+        inversion = _inversion(
+            [_regularization("MaternAdaptKernel", 1.0, 0.5, coefficient)],
+            positive=True,
+            offset=0.0,
+            zeroed_pixels=4,
+            with_func_list=with_func_list,
+            xp=xp,
+        )
+        return (
+            inversion.regularization_term
+            + inversion.log_det_curvature_reg_matrix_term
+            - inversion.log_det_regularization_matrix_term
+        )
+
+    assert float(jax.jit(terms)(0.3)) == pytest.approx(terms(0.3, xp=np), rel=1.0e-8)
+
+
+def _random_system(nu, scale, coefficient, spacing=None, xp=np):
+    """A source of 60 pixels, of which 10 are the given `spacing` from another."""
+    rng = np.random.default_rng(0)
+    points = rng.uniform(-1.0, 1.0, (60, 2))
+
+    if spacing is not None:
+        points[:10] = points[0] + spacing * rng.normal(size=(10, 2))
+
+    mapping_matrix = rng.uniform(size=(200, 60)) ** 8
+    data = np.exp(-((np.arange(200) - 50.0) ** 2) / 200.0) + rng.normal(0.0, 0.1, 200)
+    curvature_matrix = mapping_matrix.T @ mapping_matrix / 0.1**2
+    covariance = matern_cov_matrix_from(
+        scale=scale, nu=nu, pixel_points=xp.asarray(points), jitter=0.0, xp=xp
+    )
+    system = kernel_covariance.system_from(
+        xp.asarray(curvature_matrix), (covariance / coefficient,), ((0, 60),), xp=xp
+    )
+
+    return system, xp.asarray(mapping_matrix.T @ data / 0.1**2)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__positive_only_from__pixels_almost_at_the_same_position(backend):
+    """The factor of `C` needs more jitter than the smallest, without which JAX returns NaN for it."""
+    xp = np if backend == "numpy" else pytest.importorskip("jax").numpy
+    system, data_vector = _random_system(0.5, 0.3, 1.0, spacing=1.0e-8, xp=xp)
+
+    factor_list = kernel_covariance.cholesky_factors_from(system, xp=xp)
+    solution, h_solution = kernel_covariance.positive_only_from(
+        system, data_vector, factor_list, xp=xp
+    )
+
+    expected_system, expected_data_vector = _random_system(0.5, 0.3, 1.0, 1.0e-8)
+    expected, _ = kernel_covariance.positive_only_from(
+        expected_system,
+        expected_data_vector,
+        kernel_covariance.cholesky_factors_from(expected_system),
+    )
+
+    assert np.all(np.isfinite(factor_list[0]))
+    assert np.sum(np.asarray(solution) == 0.0) > 0
+    # `VIOLATION_TOLERANCE` is relative to the pixel with the most signal to noise, not to the brightest.
+    assert np.min(solution) > -1.0e-5 * np.max(solution)
+    assert np.asarray(solution) == pytest.approx(expected, abs=1.0e-5)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
+    backend, monkeypatch
+):
+    xp = np if backend == "numpy" else pytest.importorskip("jax").numpy
+    system, data_vector = _random_system(0.5, 0.3, 1.0, xp=xp)
+    factor_list = kernel_covariance.cholesky_factors_from(system, xp=xp)
+    expected, _ = kernel_covariance.positive_only_from(
+        system, data_vector, factor_list, xp=xp
+    )
+    right = np.array(
+        kernel_covariance.fixed_from(system, data_vector, factor_list, xp=xp)
+    )
+
+    def with_wrong(number):
+        wrong = right.copy()
+        wrong[np.flatnonzero(right)[:number]] = False
+        monkeypatch.setattr(
+            kernel_covariance, "fixed_from", lambda **kwargs: xp.asarray(wrong)
+        )
+        return kernel_covariance.positive_only_from(
+            system, data_vector, factor_list, xp=xp
+        )[0]
+
+    assert np.asarray(with_wrong(2)) == pytest.approx(np.asarray(expected), abs=1.0e-8)
+
+    monkeypatch.setattr(kernel_covariance, "VIOLATION_STEPS", 0)
+
+    if backend == "jax":
+        assert np.all(np.isnan(with_wrong(np.sum(right))))
+    else:
+        with pytest.raises(RuntimeError):
+            with_wrong(np.sum(right))
 
 
 def test__curvature_matrix_not_finite__raises():

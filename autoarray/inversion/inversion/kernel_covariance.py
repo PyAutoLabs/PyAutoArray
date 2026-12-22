@@ -21,7 +21,8 @@ the first equation by `(T v)_i = 0`. All arrays therefore have the same shape wh
 Which parameters are zero in the positive-only solution is found from the dual problem by the solvers used for every other
 inversion. For `P` the inverse of `F + H` this is to minimize `l^T P l / 2 + l^T P D` for `l >= 0`, whose solution is
 nonzero only for the parameters which are zero. `P` is computed from a Cholesky factor of `C`, to which a tiny jitter is added.
-It decides only which parameters are zero: the solution and the evidence are then computed from `C` itself.
+It decides only which parameters are zero: the solution and the evidence are then computed from `C` itself, and the solution is
+checked against the conditions it must satisfy (`positive_only_from`).
 """
 
 from typing import NamedTuple, Optional, Tuple
@@ -29,6 +30,15 @@ from typing import NamedTuple, Optional, Tuple
 import numpy as np
 
 Blocks = Tuple[Tuple[int, int], ...]
+
+# The largest jitter, relative to the variances, with which a factor of `C` is used to find the parameters which are zero.
+JITTER_MAX = 1.0e-6
+
+# The violation of the optimality conditions (see `violation_from`) above which the parameters which are zero are corrected,
+# the number of corrections, and the violation above which there is no solution.
+VIOLATION_TOLERANCE = 1.0e-7
+VIOLATION_STEPS = 10
+VIOLATION_MAX = 1.0e-2
 
 
 class System(NamedTuple):
@@ -109,6 +119,27 @@ def _transform_from(system: System, matrix_list, xp=np) -> np.ndarray:
     return transform
 
 
+def _cholesky_jax_from(covariance, jitter: float):
+    """
+    The Cholesky factor of `covariance`, whose jitter is raised until there is one, as in `cholesky_factors_from`. It is NaN
+    if there is none for a jitter below `JITTER_MAX`. No gradient passes through it.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    covariance = jax.lax.stop_gradient(covariance)
+    variances = jnp.diagonal(covariance)
+
+    def factor_from(value):
+        return jnp.linalg.cholesky(covariance + jnp.diag(value * variances))
+
+    return jax.lax.while_loop(
+        lambda state: ~jnp.all(jnp.isfinite(state[1])) & (10.0 * state[0] < JITTER_MAX),
+        lambda state: (10.0 * state[0], factor_from(10.0 * state[0])),
+        (jnp.asarray(jitter), factor_from(jitter)),
+    )[1]
+
+
 def cholesky_factors_from(system: System, xp=np) -> Tuple[np.ndarray, ...]:
     """
     A Cholesky factor of every covariance matrix, with the smallest jitter on its diagonal which rounding error allows.
@@ -119,13 +150,12 @@ def cholesky_factors_from(system: System, xp=np) -> Tuple[np.ndarray, ...]:
 
     for covariance in system.covariance_list:
         jitter = 10.0 * covariance.shape[0] * np.finfo(np.float64).eps
-        variances = xp.diagonal(covariance)
 
         if xp is not np:
-            factor_list.append(
-                xp.linalg.cholesky(covariance + xp.diag(jitter * variances))
-            )
+            factor_list.append(_cholesky_jax_from(covariance=covariance, jitter=jitter))
             continue
+
+        variances = np.diagonal(covariance)
 
         while True:
             try:
@@ -136,7 +166,7 @@ def cholesky_factors_from(system: System, xp=np) -> Tuple[np.ndarray, ...]:
             except np.linalg.LinAlgError:
                 jitter *= 10.0
 
-                if not jitter < 1.0e-6:
+                if not jitter < JITTER_MAX:
                     raise
 
     return tuple(factor_list)
@@ -225,7 +255,13 @@ def dual_from(
     vector = xp.matmul(root, data_vector)
 
     if ids_to_keep is not None and len(ids_to_keep) < total:
-        removed = np.setdiff1d(np.arange(total), np.asarray(ids_to_keep))
+        # `ids_to_keep` is not static under `jax.jit`, but its length is.
+        removed = _set(xp.ones(total), ids_to_keep, 0.0, xp=xp)
+        removed = (
+            np.flatnonzero(removed)
+            if xp is np
+            else xp.flatnonzero(removed, size=total - len(ids_to_keep))
+        )
         edge = root[:, removed]
         edge = edge / xp.sqrt(xp.sum(edge**2, axis=0))
         gram = xp.matmul(edge.T, edge) + 1.0e-12 * np.eye(len(removed))
@@ -309,6 +345,160 @@ def fixed_from(
     values = xp.matmul(matrix, multipliers) + vector
 
     return xp.ones(total, dtype=bool).at[ids].set(multipliers > values)
+
+
+def violation_from(
+    system: System,
+    data_vector: np.ndarray,
+    solution: np.ndarray,
+    regularized_solution: np.ndarray,
+    fixed: np.ndarray,
+    free: np.ndarray,
+    xp=np,
+) -> np.ndarray:
+    """
+    How much every parameter violates the conditions of the positive-only solution, as a value which is negative if it does.
+
+    A parameter must not be negative, and one held at zero must not have a gradient by which the fit improves if it
+    increases. Both are in units of the signal to noise of the parameter with the most (its value times the square root of
+    the diagonal of `F`, for which every pixel of a block uses the largest of that block, as a pixel may have no data).
+
+    Parameters
+    ----------
+    solution
+        The parameters `x` of `solution_from`.
+    regularized_solution
+        The vector `H x` of `solution_from`.
+    fixed
+        The mask of the parameters held at zero.
+    free
+        The mask of the parameters which may be nonzero, which are those that are not removed from the solve.
+    """
+    units = xp.sqrt(xp.abs(xp.diagonal(system.curvature_matrix)))
+
+    if xp is np:
+        units = units.copy()
+
+    for offset, params in system.blocks:
+        block = slice(offset, offset + params)
+        units = _set(units, block, xp.max(units[block]), xp=xp)
+
+    units = xp.where(units > 0.0, units, 1.0)
+
+    gradient = (
+        xp.matmul(system.curvature_matrix, solution)
+        + regularized_solution
+        - data_vector
+    )
+    values = xp.where(fixed, gradient / units, solution * units)
+    size = xp.max(xp.abs(data_vector) / units)
+
+    return xp.where(free, values, 0.0) / xp.where(size > 0.0, size, 1.0)
+
+
+def positive_only_from(
+    system: System,
+    data_vector: np.ndarray,
+    factor_list: Tuple[np.ndarray, ...],
+    ids_to_keep: Optional[np.ndarray] = None,
+    solver_tol: Optional[float] = None,
+    max_iter: Optional[int] = None,
+    xp=np,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The positive-only solution, as the `x` and `H x` of `solution_from`.
+
+    The parameters which are zero come from `fixed_from`. If `C` is singular to rounding error, or a solver did not converge,
+    a few of them may be wrong, so the conditions of the solution are checked and the parameter which violates them the most
+    is freed or fixed, for up to `VIOLATION_STEPS` times. The set with the smallest violation is used.
+
+    If that violation is above `VIOLATION_MAX` there is no solution: a `RuntimeError` is raised by NumPy, and the solution is
+    NaN on JAX, which a non-linear search handles as it does any other failure.
+    """
+    total = system.curvature_matrix.shape[0]
+    free = xp.ones(total, dtype=bool)
+
+    if ids_to_keep is not None:
+        free = _set(xp.zeros(total, dtype=bool), ids_to_keep, True, xp=xp)
+
+    fixed = fixed_from(
+        system=system,
+        data_vector=data_vector,
+        factor_list=factor_list,
+        ids_to_keep=ids_to_keep,
+        solver_tol=solver_tol,
+        max_iter=max_iter,
+        xp=xp,
+    )
+
+    if xp is np:
+        best, best_violation = None, -np.inf
+
+        for step in range(VIOLATION_STEPS + 1):
+            solution = solution_from(system, data_vector, fixed)
+            violations = violation_from(system, data_vector, *solution, fixed, free)
+            index = np.argmin(violations)
+
+            if violations[index] > best_violation:
+                best, best_violation = solution, violations[index]
+
+            if not violations[index] < -VIOLATION_TOLERANCE:
+                break
+
+            fixed = fixed.copy()
+            fixed[index] = ~fixed[index]
+
+        if not best_violation > -VIOLATION_MAX:
+            raise RuntimeError("The positive-only solution was not found.")
+
+        return best
+
+    import jax
+
+    # The set of parameters which are zero is not differentiable. The solution for the final set is, and is computed below.
+    constants = jax.lax.stop_gradient((system._replace(blocks=()), data_vector))
+    constant_system = constants[0]._replace(blocks=system.blocks)
+
+    def violation_and_index_from(mask):
+        solution = solution_from(constant_system, constants[1], mask, xp=xp)
+        violations = violation_from(
+            constant_system, constants[1], *solution, mask, free, xp=xp
+        )
+        index = xp.argmin(violations)
+
+        return violations[index], index
+
+    def corrected_from(state):
+        step, mask, _, index, best, best_violation = state
+        mask = mask.at[index].set(~mask[index])
+        violation, index = violation_and_index_from(mask)
+        better = violation > best_violation
+
+        return (
+            step + 1,
+            mask,
+            violation,
+            index,
+            xp.where(better, mask, best),
+            xp.where(better, violation, best_violation),
+        )
+
+    violation, index = violation_and_index_from(fixed)
+
+    *_, fixed, violation = jax.lax.while_loop(
+        lambda state: (state[0] < VIOLATION_STEPS) & (state[2] < -VIOLATION_TOLERANCE),
+        corrected_from,
+        (0, fixed, violation, index, fixed, violation),
+    )
+
+    # The comparison is `False` for NaN.
+    valid = violation > -VIOLATION_MAX
+    solution, regularized_solution = solution_from(system, data_vector, fixed, xp=xp)
+
+    return (
+        xp.where(valid, solution, xp.nan),
+        xp.where(valid, regularized_solution, xp.nan),
+    )
 
 
 def log_det_difference_from(system: System, xp=np) -> float:
