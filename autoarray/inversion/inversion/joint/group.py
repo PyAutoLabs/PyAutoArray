@@ -20,6 +20,7 @@ class InversionJointGroup(AbstractInversion):
         linear_obj_list: List[LinearObj],
         settings: Settings = None,
         xp=np,
+        regularization_row_sums: Optional[np.ndarray] = None,
     ):
         """
         The linear system of one connected group of a joint inversion: datasets which share linear parameters and are
@@ -46,6 +47,9 @@ class InversionJointGroup(AbstractInversion):
             The settings controlling how the system is solved.
         xp
             The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+        regularization_row_sums
+            The analytic row sums of `regularization_matrix`. By default they are computed from the representative
+            linear objects; a `JointGroupBatch` passes those of each of its groups.
         """
         super().__init__(
             dataset=None, linear_obj_list=linear_obj_list, settings=settings, xp=xp
@@ -54,6 +58,7 @@ class InversionJointGroup(AbstractInversion):
         self._curvature_matrix = curvature_matrix
         self._data_vector = data_vector
         self._regularization_matrix = regularization_matrix
+        self._regularization_row_sums = regularization_row_sums
 
     @property
     def curvature_matrix(self) -> np.ndarray:
@@ -66,6 +71,13 @@ class InversionJointGroup(AbstractInversion):
     @property
     def regularization_matrix(self) -> np.ndarray:
         return self._regularization_matrix
+
+    @cached_property
+    def regularization_row_sums(self) -> Optional[np.ndarray]:
+        if self._regularization_row_sums is not None:
+            return self._regularization_row_sums
+
+        return super().regularization_row_sums
 
     @cached_property
     def zeroed_ids_to_keep(self) -> np.ndarray:
@@ -104,6 +116,7 @@ class InversionJointGroup(AbstractInversion):
                 bool(
                     getattr(linear_obj.regularization, "has_constant_null_mode", False)
                 ),
+                bool(getattr(linear_obj.regularization, "has_exact_row_sums", False)),
                 (
                     tuple(int(pixel) for pixel in linear_obj.zeroed_pixels)
                     if isinstance(linear_obj, Mapper)
@@ -137,7 +150,9 @@ class JointGroupBatch:
 
         template = self.group_list[0]
 
-        def solution_from(curvature_matrix, data_vector, regularization_matrix):
+        def solution_from(
+            curvature_matrix, data_vector, regularization_matrix, row_sums
+        ):
             group = InversionJointGroup(
                 curvature_matrix=curvature_matrix,
                 data_vector=data_vector,
@@ -145,6 +160,7 @@ class JointGroupBatch:
                 linear_obj_list=template.linear_obj_list,
                 settings=template.settings,
                 xp=jnp,
+                regularization_row_sums=row_sums,
             )
 
             return (
@@ -158,6 +174,15 @@ class JointGroupBatch:
             jnp.stack([group.curvature_matrix for group in self.group_list]),
             jnp.stack([group.data_vector for group in self.group_list]),
             jnp.stack([group.regularization_matrix for group in self.group_list]),
+            # The row sums differ between groups (e.g. by their zeroth-order terms), so they are mapped over too. All
+            # groups have them or none do, because they share a `batch_signature`.
+            (
+                None
+                if template.regularization_row_sums is None
+                else jnp.stack(
+                    [group.regularization_row_sums for group in self.group_list]
+                )
+            ),
         )
 
 

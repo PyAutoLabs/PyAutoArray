@@ -110,6 +110,25 @@ class AdaptSplitZeroth(Adapt):
             signal_scale=signal_scale,
         )
 
+    @property
+    def has_exact_row_sums(self) -> bool:
+        return True
+
+    def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the exact sum of every row of the regularization matrix: the `1e-8` jitter plus the zeroth-order term,
+        because the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        """
+        brightness_zeroth = BrightnessZeroth(
+            coefficient=self.zeroth_coefficient, signal_scale=self.zeroth_signal_scale
+        )
+
+        weights = brightness_zeroth.regularization_weights_from(
+            linear_obj=linear_obj, xp=xp
+        )
+
+        return 1e-8 + weights**2.0
+
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
         Returns the regularization matrix with shape [pixels, pixels].

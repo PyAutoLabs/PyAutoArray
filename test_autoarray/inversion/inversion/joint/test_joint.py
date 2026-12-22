@@ -625,16 +625,26 @@ def test__independent__equals_the_sum_of_single_inversions(backend, settings):
     )
 
 
+@pytest.mark.parametrize(
+    "regularization_list",
+    [
+        [aa.reg.Constant(coefficient=value) for value in (1.0, 5.0, 20.0)],
+        # Zeroth-order terms, so the row sums of the bands' matrices differ too, at a coefficient where they matter.
+        [
+            aa.reg.ConstantZeroth(coefficient_neighbor=1.0e9, coefficient_zeroth=value)
+            for value in (0.5, 5.0, 20.0)
+        ],
+    ],
+)
 @pytest.mark.parametrize("settings", [POSITIVE_ONLY, POSITIVE_NEGATIVE])
-def test__independent__jax__batch_equals_the_loop(settings, monkeypatch):
+def test__independent__jax__batch_equals_the_loop(
+    settings, regularization_list, monkeypatch
+):
     """
     Bands with coefficients of their own, so a batch that reused one band's matrices would be caught.
     """
     jnp = _jnp()
 
-    regularization_list = [
-        aa.reg.Constant(coefficient=coefficient) for coefficient in (1.0, 5.0, 20.0)
-    ]
     _, inversion_list = _summed(
         settings, xp=jnp, regularization_list=regularization_list
     )
