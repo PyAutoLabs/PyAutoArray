@@ -8,22 +8,27 @@ rounding error (`eps * |H|`) is comparable to the constraint of the data on the 
 computed `F + H` has an arbitrary value there. Its Cholesky factorization then fails, or succeeds and gives a wrong
 solution, a wrong `log det(F + H)` and a wrong, even negative, `s^T H s`: a falsely high Bayesian evidence.
 
-The functions below remove the problem with a change of variables. In every regularized block of parameters the first
-pixel is replaced by the level of the whole block, and every other pixel by its difference from the first:
+The functions below remove the problem with a change of variables. In every regularized block of parameters one pixel
+`l` is replaced by the level of the whole block, and every other pixel by its difference from it:
 
-    s = T u,    s_first = u_first,    s_j = u_j + u_first
+    s = T u,    s_l = u_l,    s_j = u_j + u_l
 
-`T` is unit triangular, so `det(T) = 1` and
+`T` is unit triangular with `l` ordered first, so `det(T) = 1` and
 
     log det(F + H) = log det(T^T (F + H) T),    s^T H s = u^T (T^T H T) u
 
-hold exactly. The first row and column of `T^T H T` are the row sums of `H`, which every scheme knows analytically
+hold exactly. Row and column `l` of `T^T H T` are the row sums of `H`, which every scheme knows analytically
 (`AbstractRegularization.regularization_row_sums_from`), so they are inserted rather than summed from the large,
 rounded entries of `H`. All other entries of `T^T H T` are those of `H`. The large numbers therefore never meet the
 constant mode, at any coefficient.
 
+Which pixel carries the level matters. The adaptive schemes may smooth one region of the source many orders of magnitude
+more strongly than another, and a strongly smoothed region is itself a nearly free constant mode: if `l` is outside it,
+its level is held by a small difference of large, rounded numbers again. The level is therefore carried by the pixel with
+the largest diagonal entry of `H` (`level_indexes_from`).
+
 A block is described by `(offset, params)`: the index of its first parameter and its number of parameters. Blocks and
-their sizes are Python integers, so all functions may be called inside `jax.jit`.
+their sizes are Python integers and the levels are only used as indexes, so all functions may be called inside `jax.jit`.
 """
 
 from typing import Tuple
@@ -44,85 +49,124 @@ def _set(array: np.ndarray, index, values, xp=np) -> np.ndarray:
     return array.at[index].set(values)
 
 
+def level_indexes_from(
+    regularization_matrix: np.ndarray, blocks: Blocks, xp=np
+) -> Tuple[int, ...]:
+    """
+    Returns, for every block, the index of the parameter which carries its level: the most strongly regularized one.
+    """
+    diagonal = xp.diagonal(regularization_matrix)
+
+    return tuple(
+        offset + xp.argmax(diagonal[offset : offset + params])
+        for offset, params in blocks
+    )
+
+
 def curvature_matrix_from(
-    curvature_matrix: np.ndarray, blocks: Blocks, xp=np
+    curvature_matrix: np.ndarray, blocks: Blocks, level_indexes, xp=np
 ) -> np.ndarray:
     """
-    Returns `T^T F T`, whose rows and columns at the first parameter of every block are the sums over that block.
+    Returns `T^T F T`, whose rows and columns at the level of every block are the sums over that block.
     """
     matrix = xp.array(curvature_matrix)
 
-    for offset, params in blocks:
+    for (offset, params), level in zip(blocks, level_indexes):
         block = slice(offset, offset + params)
         matrix = _set(
-            matrix, (slice(None), offset), xp.sum(matrix[:, block], axis=1), xp=xp
+            matrix, (slice(None), level), xp.sum(matrix[:, block], axis=1), xp=xp
         )
         matrix = _set(
-            matrix, (offset, slice(None)), xp.sum(matrix[block, :], axis=0), xp=xp
+            matrix, (level, slice(None)), xp.sum(matrix[block, :], axis=0), xp=xp
         )
 
     return matrix
 
 
 def regularization_matrix_from(
-    regularization_matrix: np.ndarray, row_sums: np.ndarray, blocks: Blocks, xp=np
+    regularization_matrix: np.ndarray,
+    row_sums: np.ndarray,
+    blocks: Blocks,
+    level_indexes,
+    xp=np,
 ) -> np.ndarray:
     """
-    Returns `T^T H T`, whose rows and columns at the first parameter of every block are the analytic row sums of `H`.
+    Returns `T^T H T`, whose rows and columns at the level of every block are the analytic row sums of `H`.
 
     `H` is block diagonal, so outside the block these rows and columns are zero already.
     """
     matrix = xp.array(regularization_matrix)
 
-    for offset, params in blocks:
+    for (offset, params), level in zip(blocks, level_indexes):
         block = slice(offset, offset + params)
-        matrix = _set(matrix, (block, offset), row_sums[block], xp=xp)
-        matrix = _set(matrix, (offset, block), row_sums[block], xp=xp)
-        matrix = _set(matrix, (offset, offset), xp.sum(row_sums[block]), xp=xp)
+        matrix = _set(matrix, (block, level), row_sums[block], xp=xp)
+        matrix = _set(matrix, (level, block), row_sums[block], xp=xp)
+        matrix = _set(matrix, (level, level), xp.sum(row_sums[block]), xp=xp)
 
     return matrix
 
 
-def data_vector_from(data_vector: np.ndarray, blocks: Blocks, xp=np) -> np.ndarray:
+def grounded_matrix_from(matrix: np.ndarray, indexes, xp=np) -> np.ndarray:
     """
-    Returns `T^T D`, whose value at the first parameter of every block is the sum over that block.
+    Returns `matrix` with the row and column of every one of `indexes` replaced by those of the identity matrix, whose
+    determinant is that of `matrix` with these rows and columns deleted.
+    """
+    matrix = xp.array(matrix)
+
+    for index in indexes:
+        matrix = _set(matrix, (index, slice(None)), 0.0, xp=xp)
+        matrix = _set(matrix, (slice(None), index), 0.0, xp=xp)
+        matrix = _set(matrix, (index, index), 1.0, xp=xp)
+
+    return matrix
+
+
+def data_vector_from(
+    data_vector: np.ndarray, blocks: Blocks, level_indexes, xp=np
+) -> np.ndarray:
+    """
+    Returns `T^T D`, whose value at the level of every block is the sum over that block.
     """
     vector = xp.array(data_vector)
 
-    for offset, params in blocks:
+    for (offset, params), level in zip(blocks, level_indexes):
         vector = _set(
-            vector, offset, xp.sum(data_vector[offset : offset + params]), xp=xp
+            vector, level, xp.sum(data_vector[offset : offset + params]), xp=xp
         )
 
     return vector
 
 
-def variables_from(reconstruction: np.ndarray, blocks: Blocks, xp=np) -> np.ndarray:
+def variables_from(
+    reconstruction: np.ndarray, blocks: Blocks, level_indexes, xp=np
+) -> np.ndarray:
     """
-    Returns `u = T^-1 s`: the level of every block at its first parameter and the differences from it elsewhere.
+    Returns `u = T^-1 s`: the level of every block at its level index and the differences from it elsewhere.
     """
     variables = xp.array(reconstruction)
 
-    for offset, params in blocks:
-        rest = slice(offset + 1, offset + params)
-        variables = _set(
-            variables, rest, reconstruction[rest] - reconstruction[offset], xp=xp
-        )
+    for (offset, params), level in zip(blocks, level_indexes):
+        block = slice(offset, offset + params)
+        value = reconstruction[level]
+        variables = _set(variables, block, reconstruction[block] - value, xp=xp)
+        variables = _set(variables, level, value, xp=xp)
 
     return variables
 
 
-def reconstruction_from(variables: np.ndarray, blocks: Blocks, xp=np) -> np.ndarray:
+def reconstruction_from(
+    variables: np.ndarray, blocks: Blocks, level_indexes, xp=np
+) -> np.ndarray:
     """
     Returns `s = T u`, the inverse of `variables_from`.
     """
     reconstruction = xp.array(variables)
 
-    for offset, params in blocks:
-        rest = slice(offset + 1, offset + params)
-        reconstruction = _set(
-            reconstruction, rest, variables[rest] + variables[offset], xp=xp
-        )
+    for (offset, params), level in zip(blocks, level_indexes):
+        block = slice(offset, offset + params)
+        value = variables[level]
+        reconstruction = _set(reconstruction, block, variables[block] + value, xp=xp)
+        reconstruction = _set(reconstruction, level, value, xp=xp)
 
     return reconstruction
 
@@ -165,25 +209,26 @@ def regularization_term_from(
     regularization_matrix: np.ndarray,
     row_sums: np.ndarray,
     blocks: Blocks,
+    level_indexes,
     xp=np,
 ) -> float:
     """
     Returns `s^T H s` as `t^T H t + 2 a (r . t) + a^2 sum(r)` for every block, where `a` is the block's level, `t` the
     differences from it and `r` the row sums of `H`.
 
-    The first parameter of `t` is zero, so `H` is contracted with small differences only. Parameters outside every
+    The level's own entry of `t` is zero, so `H` is contracted with small differences only. Parameters outside every
     block (e.g. those of a kernel scheme) keep their own values in `t`, which is the ordinary `s^T H s`.
     """
     differences = xp.array(variables)
 
-    for offset, _ in blocks:
-        differences = _set(differences, offset, 0.0, xp=xp)
+    for level_index in level_indexes:
+        differences = _set(differences, level_index, 0.0, xp=xp)
 
     term = xp.matmul(differences, xp.matmul(regularization_matrix, differences))
 
-    for offset, params in blocks:
+    for (offset, params), level_index in zip(blocks, level_indexes):
         block = slice(offset, offset + params)
-        level = variables[offset]
+        level = variables[level_index]
         term = (
             term
             + 2.0 * level * xp.dot(row_sums[block], differences[block])
@@ -193,38 +238,27 @@ def regularization_term_from(
     return term
 
 
-def rounding_fraction_from(
-    curvature_matrix: np.ndarray,
-    regularization_matrix: np.ndarray,
-    blocks: Blocks,
-    xp=np,
-) -> float:
+def rounding_fractions_from(
+    regularization_matrix: np.ndarray, constraints: np.ndarray, blocks: Blocks, xp=np
+) -> np.ndarray:
     """
-    Returns the size of the rounding error of `H` relative to the constraint of the data on the constant mode,
-    `eps * max(diag(H)) * params / (1^T F 1)`, for the block where it is largest.
+    Returns, for every block, the rounding error of `H` relative to the constraint of the data on the constant mode,
+    `eps * max(diag(H)) * params / constraint`.
 
-    Values far below one mean that `F + H` can be used as it is. It is infinite if the data do not constrain the mode.
+    Values far below one mean that `F + H` can be used as it is. A constraint which is not positive gives infinity.
     """
-    fraction_list = []
+    diagonal = xp.diagonal(regularization_matrix)
 
-    for offset, params in blocks:
-        block = slice(offset, offset + params)
+    rounding = (
+        np.finfo(np.float64).eps
+        * xp.stack([xp.max(diagonal[o : o + params]) for o, params in blocks])
+        * np.asarray([params for _, params in blocks], dtype=float)
+    )
+    constrained = constraints > 0.0
 
-        rounding = (
-            np.finfo(np.float64).eps
-            * xp.max(xp.diagonal(regularization_matrix)[block])
-            * params
-        )
-        constraint = xp.sum(curvature_matrix[block, block])
-        constrained = constraint > 0.0
-
-        fraction_list.append(
-            xp.where(
-                constrained, rounding / xp.where(constrained, constraint, 1.0), xp.inf
-            )
-        )
-
-    return xp.max(xp.stack(fraction_list))
+    return xp.where(
+        constrained, rounding / xp.where(constrained, constraints, 1.0), xp.inf
+    )
 
 
 def solution_with_fixed_from(
@@ -242,8 +276,9 @@ def solution_with_fixed_from(
     counts as zero.
 
     Fixed parameters keep their rows, replaced by those of the identity, so the shapes are static under `jax.jit`. The
-    level of a block is carried by its first parameter which is not fixed. Links to fixed pixels do penalize the level,
-    so the row sums of the remaining pixels are the analytic ones minus the entries of `H` in the fixed columns.
+    level of a block is carried by its most strongly regularized parameter which is not fixed. Links to fixed pixels do
+    penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries of `H` in the
+    fixed columns.
 
     The gradient of a fixed parameter is positive if the solution would improve by making that parameter positive. Its
     tolerance is relative to the terms which were summed. It must not be relative to the diagonal of `H`: the gradient
@@ -257,11 +292,14 @@ def solution_with_fixed_from(
     matrix_h = regularization_matrix * free[:, None] * free[None, :]
     vector = data_vector * free
 
+    # Positive for every free parameter, so that a fixed one is never chosen while there is a free one.
+    diagonal = xp.diagonal(regularization_matrix)
+
     level_index_list = []
 
     for offset, params in blocks:
         block = slice(offset, offset + params)
-        level_index = offset + xp.argmax(free[block])
+        level_index = offset + xp.argmax(free[block] * diagonal[block])
         level_index_list.append(level_index)
 
         # If the whole block is fixed all of these are zero.
@@ -348,8 +386,8 @@ def positive_only_refined_from(
 
     Every pass solves exactly for the parameters which are not fixed. Those which are negative are then fixed. Once none
     is negative, the fixed parameters whose release would improve the solution are released. The solution is found when
-    neither occurs. Doing both in the same pass can alternate between two sets forever. The estimate comes from a solve with a smaller `H` (see
-    `AbstractInversion._reconstruction_positive_only_from`) and is normally right already.
+    neither occurs. Doing both in the same pass can alternate between two sets forever. The estimate comes from a solve
+    with a smaller `H` (see `AbstractInversion._reconstruction_positive_only_from`) and is normally right already.
 
     If `ACTIVE_SET_PASSES_MAX` is reached the last solution is returned with its negative values set to zero. It is then
     not the minimum of the objective, so the evidence is too low, never too high.

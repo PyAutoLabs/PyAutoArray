@@ -147,6 +147,65 @@ def _exact_log_det_and_solution(matrix, vector):
     return log_det, solution
 
 
+def _separated_matrix(curvature_matrix, regularization_matrix, row_sums, blocks):
+    levels = constant_mode.level_indexes_from(regularization_matrix, blocks)
+
+    return constant_mode.curvature_matrix_from(
+        curvature_matrix, blocks, levels
+    ) + constant_mode.regularization_matrix_from(
+        regularization_matrix, row_sums, blocks, levels
+    )
+
+
+def test__strongly_and_weakly_regularized_regions__match_exact_arithmetic():
+    """
+    One region is smoothed 1e14 times more strongly than the other, which holds the first pixel. A level carried by a
+    pixel of the weak region is lost in the rounding error of the strong one.
+    """
+    rng = np.random.default_rng(5)
+    n, blocks = 10, ((0, 10),)
+
+    mapping = rng.integers(0, 5, size=(12, n)).astype(float)
+    curvature_matrix = mapping.T @ mapping
+    data_vector = rng.integers(-9, 9, size=n).astype(float)
+    row_sums = np.full(n, 0.5)
+
+    exact_h = [[Fraction(int(i == j), 2) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            strength = Fraction(10) ** 14 if i >= 5 else Fraction(1)
+            weight = Fraction(int(rng.integers(1, 5))) * strength / 3
+            exact_h[i][i] += weight
+            exact_h[j][j] += weight
+            exact_h[i][j] -= weight
+            exact_h[j][i] -= weight
+
+    regularization_matrix = np.array([[float(x) for x in row] for row in exact_h])
+
+    log_det, exact = _exact_log_det_and_solution(
+        [
+            [Fraction(curvature_matrix[i, j]) + exact_h[i][j] for j in range(n)]
+            for i in range(n)
+        ],
+        [Fraction(x) for x in data_vector],
+    )
+    matrix = _separated_matrix(
+        curvature_matrix, regularization_matrix, row_sums, blocks
+    )
+    solution, _, _ = constant_mode.solution_with_fixed_from(
+        curvature_matrix=curvature_matrix,
+        regularization_matrix=regularization_matrix,
+        data_vector=data_vector,
+        row_sums=row_sums,
+        blocks=blocks,
+        fixed=np.zeros(n, dtype=bool),
+    )
+
+    assert constant_mode.level_indexes_from(regularization_matrix, blocks)[0] >= 5
+    assert np.linalg.slogdet(matrix)[1] == pytest.approx(log_det, abs=1.0e-9)
+    assert solution == pytest.approx([float(x) for x in exact], rel=1.0e-9)
+
+
 @pytest.mark.parametrize("scale", [1.0, 1.0e10, 1.0e20])
 @pytest.mark.parametrize("fixed_list", [(), (2, 3, 7)])
 def test__solution_with_fixed_from__matches_exact_arithmetic(scale, fixed_list):
@@ -213,10 +272,8 @@ def test__solution_with_fixed_from__matches_exact_arithmetic(scale, fixed_list):
     )
 
     if not fixed_list:
-        matrix = constant_mode.curvature_matrix_from(
-            curvature_matrix, blocks
-        ) + constant_mode.regularization_matrix_from(
-            regularization_matrix, row_sums, blocks
+        matrix = _separated_matrix(
+            curvature_matrix, regularization_matrix, row_sums, blocks
         )
         assert 2.0 * np.sum(
             np.log(np.diag(np.linalg.cholesky(matrix)))
@@ -300,7 +357,11 @@ def test__threshold__terms_are_continuous_across_it(monkeypatch):
     from autoarray.inversion.inversion import abstract
 
     inversion = _inversion(aa.reg.AdaptSplit(300.0, 150.0, 0.4))
-    fraction = inversion._constant_mode_rounding_fraction
+    fraction = constant_mode.rounding_fractions_from(
+        regularization_matrix=inversion.regularization_matrix,
+        constraints=np.array([np.sum(inversion.curvature_matrix)]),
+        blocks=inversion.constant_mode_blocks,
+    )[0]
 
     terms_list = []
 
@@ -324,7 +385,9 @@ def test__positive_only__large_coefficient__satisfies_the_optimality_conditions(
 ):
     """
     With light profiles some parameters are zero in the positive-only solution, so it is not the unconstrained one. It
-    must still be optimal for the exact `F + H`: no negative values, and no zero which would rather be positive.
+    must still be optimal for the exact `F + H`: its objective is that of a solution with no negative values and no zero
+    which would rather be positive. (With edge pixels zeroed the source itself is of order 1e-20, for which the solver
+    may return exact zeros.)
     """
     xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
 
@@ -343,18 +406,45 @@ def test__positive_only__large_coefficient__satisfies_the_optimality_conditions(
         kept[-zeroed_pixels:] = False
         assert (solution[~kept] == 0.0).all()
 
-    _, gradient, tolerance = constant_mode.solution_with_fixed_from(
-        curvature_matrix=np.asarray(inversion.curvature_matrix),
-        regularization_matrix=np.asarray(inversion.regularization_matrix),
-        data_vector=np.asarray(inversion.data_vector),
-        row_sums=np.asarray(inversion.regularization_row_sums),
-        blocks=inversion.constant_mode_blocks,
-        fixed=solution == 0.0,
+    # The optimum, found from scratch on the kept parameters and checked against the optimality conditions.
+    curvature_matrix, regularization_matrix, row_sums, blocks, levels = (
+        inversion._constant_mode_kept_from(ids_to_keep=np.flatnonzero(kept))
     )
+    data_vector = np.asarray(inversion.data_vector)[kept]
+    matrices = {
+        "curvature_matrix": np.asarray(curvature_matrix),
+        "regularization_matrix": np.asarray(regularization_matrix),
+        "data_vector": data_vector,
+        "row_sums": np.asarray(row_sums),
+        "blocks": blocks,
+    }
+    optimum = constant_mode.positive_only_refined_from(
+        **matrices, fixed=np.zeros(data_vector.shape[0], dtype=bool)
+    )
+    _, gradient, tolerance = constant_mode.solution_with_fixed_from(
+        **matrices, fixed=optimum == 0.0
+    )
+
+    def objective_from(values):
+        variables = constant_mode.variables_from(values, blocks, levels)
+        return (
+            values @ matrices["curvature_matrix"] @ values
+            - 2.0 * data_vector @ values
+            + constant_mode.regularization_term_from(
+                variables,
+                matrices["regularization_matrix"],
+                matrices["row_sums"],
+                blocks,
+                levels,
+            )
+        )
 
     assert (solution >= 0.0).all()
     assert (solution > 0.0).any()
-    assert (gradient[kept] <= 1.0e2 * tolerance[kept]).all()
+    assert (gradient <= 1.0e2 * tolerance).all()
+    assert objective_from(solution[kept]) == pytest.approx(
+        objective_from(optimum), abs=1.0e-9
+    )
     assert np.isfinite(_terms(inversion)).all()
 
 
@@ -375,12 +465,44 @@ def test__positive_only_refined_from__corrects_a_wrong_starting_set():
     assert solution == pytest.approx(inversion.reconstruction, rel=1.0e-9, abs=1.0e-12)
 
 
-def test__reconstruction_covariance_matrix__large_coefficient():
+@pytest.mark.parametrize("coefficient, other", [(1.0e2, 1.0), (1.0e6, 1.0e-2)])
+@pytest.mark.parametrize("offset", [0.0, 1.0])
+def test__two_mappers__numpy_and_jax_agree(offset, coefficient, other):
+    """
+    One source may rise while the other falls, which the data hardly constrain, so the rounding error of `H` matters at
+    ordinary coefficients. A weakly regularized second source must not make the positive-only solver fail.
+    """
+    jnp = pytest.importorskip("jax.numpy")
+
+    terms_list = []
+
+    for xp in (np, jnp):
+        inversion = aa.Inversion(
+            dataset=_dataset(offset=offset),
+            linear_obj_list=[
+                _mapper(aa.reg.AdaptSplit(coefficient, 0.5 * coefficient, 0.4), xp=xp),
+                _mapper(aa.reg.Constant(other), xp=xp),
+            ],
+            settings=aa.Settings(use_positive_only_solver=True),
+            xp=xp,
+        )
+        solution = np.asarray(inversion.reconstruction)
+
+        assert (solution >= 0.0).all()
+        terms_list.append(_terms(inversion))
+
+    assert terms_list[0] == pytest.approx(terms_list[1], rel=1.0e-6, abs=1.0e-6)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__reconstruction_covariance_matrix__large_coefficient(backend):
     """All pixels move together, so every entry is the variance of the level, `1 / 1^T F 1`."""
-    inversion = _inversion(aa.reg.AdaptSplit(1.0e5, 0.5e5, 0.4))
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    inversion = _inversion(aa.reg.AdaptSplit(1.0e5, 0.5e5, 0.4), xp=xp)
 
     assert inversion.reconstruction_covariance_matrix == pytest.approx(
-        1.0 / np.sum(inversion.curvature_matrix), rel=1.0e-6
+        1.0 / float(np.sum(inversion.curvature_matrix)), rel=1.0e-6
     )
 
 

@@ -26,11 +26,11 @@ from autoarray.inversion.inversion import inversion_util
 
 CONSTANT_MODE_ROUNDING_FRACTION_MAX = 1.0e-6
 """
-The largest rounding error of `H`, relative to the data's constraint on the constant mode
-(`constant_mode.rounding_fraction_from`), at which the NumPy path still factorizes `F + H` as it is.
+The largest rounding error of `H`, relative to the constraint of the data on the constant mode
+(`constant_mode.rounding_fractions_from`), at which `F + H` is still factorized as it is.
 
 The error this leaves in `log det(F + H)` is of the size of the fraction itself. Above it the constant mode is separated
-first, which costs one dense Cholesky factorization that the positive-only solver otherwise avoids.
+first, which on the NumPy path costs a dense Cholesky factorization that the positive-only solver otherwise avoids.
 """
 
 
@@ -738,6 +738,9 @@ class AbstractInversion:
         On the JAX path this is a property of the regularization schemes alone, so it is static under `jax.jit`. The
         NumPy path separates the mode only where the rounding error of `H` requires it, so that at ordinary
         coefficients its faster routes (which reuse the factorization of the positive-only solver) are unchanged.
+
+        With several blocks (e.g. two mappers) one may rise while another falls, which the data constrain far less than
+        either alone. How much less is only known from the factorization itself, so the mode is then always separated.
         """
         if len(self.constant_mode_blocks) == 0:
             return False
@@ -745,14 +748,26 @@ class AbstractInversion:
         if self._xp is not np:
             return True
 
-        return not (
-            self._constant_mode_rounding_fraction <= CONSTANT_MODE_ROUNDING_FRACTION_MAX
+        if len(self.constant_mode_blocks) > 1:
+            return True
+
+        offset, params = self.constant_mode_blocks[0]
+        block = slice(offset, offset + params)
+
+        fractions = constant_mode.rounding_fractions_from(
+            regularization_matrix=self.regularization_matrix,
+            constraints=np.sum(self.curvature_matrix[block, block], keepdims=True)[0],
+            blocks=self.constant_mode_blocks,
         )
 
+        return not np.max(fractions) <= CONSTANT_MODE_ROUNDING_FRACTION_MAX
+
     @cached_property
-    def _constant_mode_rounding_fraction(self) -> float:
-        return constant_mode.rounding_fraction_from(
-            curvature_matrix=self.curvature_matrix,
+    def _constant_mode_level_indexes(self) -> Tuple:
+        """
+        The parameter which carries the level of every block (`constant_mode.level_indexes_from`).
+        """
+        return constant_mode.level_indexes_from(
             regularization_matrix=self.regularization_matrix,
             blocks=self.constant_mode_blocks,
             xp=self._xp,
@@ -769,17 +784,22 @@ class AbstractInversion:
             regularization_matrix=self.regularization_matrix,
             row_sums=self.regularization_row_sums,
             blocks=self.constant_mode_blocks,
+            level_indexes=self._constant_mode_level_indexes,
         )
 
     def _constant_mode_matrix_from(
-        self, curvature_matrix, regularization_matrix, row_sums, blocks
+        self, curvature_matrix, regularization_matrix, row_sums, blocks, level_indexes
     ) -> np.ndarray:
         return constant_mode.curvature_matrix_from(
-            curvature_matrix=curvature_matrix, blocks=blocks, xp=self._xp
+            curvature_matrix=curvature_matrix,
+            blocks=blocks,
+            level_indexes=level_indexes,
+            xp=self._xp,
         ) + constant_mode.regularization_matrix_from(
             regularization_matrix=regularization_matrix,
             row_sums=row_sums,
             blocks=blocks,
+            level_indexes=level_indexes,
             xp=self._xp,
         )
 
@@ -813,7 +833,7 @@ class AbstractInversion:
 
     def _constant_mode_kept_from(self, ids_to_keep) -> Tuple:
         """
-        The `F`, `H`, analytic row sums of `H` and blocks of the subset of parameters `ids_to_keep` (sorted global
+        The `F`, `H`, analytic row sums of `H`, blocks and level indexes of the subset of parameters `ids_to_keep` (sorted global
         indices).
 
         Pixels which are not kept are held at zero, so the constant mode of those which are kept is no longer free: it
@@ -851,41 +871,51 @@ class AbstractInversion:
             offset += params
             full_offset += int(linear_obj.params)
 
+        blocks = tuple(blocks)
+        regularization_matrix = self.regularization_matrix[ids_to_keep][:, ids_to_keep]
+
         return (
             self.curvature_matrix[ids_to_keep][:, ids_to_keep],
-            self.regularization_matrix[ids_to_keep][:, ids_to_keep],
+            regularization_matrix,
             row_sums[ids_to_keep],
-            tuple(blocks),
-        )
-
-    def _reconstruction_constant_mode_from(self, ids_to_keep=None) -> np.ndarray:
-        """
-        The solution of `(F + H) s = D`, allowing negative values, computed with the constant mode separated.
-
-        With `ids_to_keep` only those parameters are solved for, and their values are returned.
-        """
-        if ids_to_keep is None:
-            blocks = self.constant_mode_blocks
-            data_vector = self.data_vector
-            factor = self._constant_mode_cho_factor
-        else:
-            system = self._constant_mode_kept_from(ids_to_keep=ids_to_keep)
-            blocks = system[-1]
-            data_vector = self.data_vector[ids_to_keep]
-            factor = self._cho_factor_from(
-                matrix=self._constant_mode_matrix_from(*system)
-            )
-
-        variables = self._cho_solve_from(
-            factor,
-            constant_mode.data_vector_from(
-                data_vector=data_vector, blocks=blocks, xp=self._xp
+            blocks,
+            constant_mode.level_indexes_from(
+                regularization_matrix=regularization_matrix, blocks=blocks, xp=self._xp
             ),
         )
 
-        return constant_mode.reconstruction_from(
-            variables=variables, blocks=blocks, xp=self._xp
+    def _constant_mode_system_from(self, ids_to_keep=None) -> Tuple:
+        """
+        The `F`, `H`, analytic row sums, blocks and level indexes, the data vector and the Cholesky factor of the matrix
+        with its constant mode separated, for the parameters `ids_to_keep` (`None` for all of them).
+        """
+        if ids_to_keep is None:
+            system = (
+                self.curvature_matrix,
+                self.regularization_matrix,
+                self.regularization_row_sums,
+                self.constant_mode_blocks,
+                self._constant_mode_level_indexes,
+            )
+
+            return system, self.data_vector, self._constant_mode_cho_factor
+
+        system = self._constant_mode_kept_from(ids_to_keep=ids_to_keep)
+        factor = self._cho_factor_from(matrix=self._constant_mode_matrix_from(*system))
+
+        return system, self.data_vector[ids_to_keep], factor
+
+    def _reconstruction_constant_mode_from(self, system, data_vector, factor):
+        """
+        The solution of `(F + H) s = D`, allowing negative values, computed with the constant mode separated.
+        """
+        kwargs = {"blocks": system[3], "level_indexes": system[4], "xp": self._xp}
+
+        variables = self._cho_solve_from(
+            factor, constant_mode.data_vector_from(data_vector=data_vector, **kwargs)
         )
+
+        return constant_mode.reconstruction_from(variables=variables, **kwargs)
 
     def _reconstruction_positive_only_from(self, ids_to_keep=None) -> np.ndarray:
         """
@@ -896,7 +926,7 @@ class AbstractInversion:
 
         - If the solution which allows negative values has none, it is also the positive-only solution and is returned.
         - Otherwise, if the rounding error of `H` is too large for the solver to be given `F + H`, it is given `F` plus
-          a multiple of `H` small enough to be safe. At such coefficients a smaller `H` still gives an almost constant
+          a multiple of every block of `H` small enough to be safe. At such coefficients a smaller `H` still gives an almost constant
           source, and thus the same parameters at zero, which is all that is used of this solution: the values are then
           solved for exactly by `constant_mode.positive_only_refined_from`.
         """
@@ -946,23 +976,14 @@ class AbstractInversion:
         """
         xp = self._xp
 
-        if ids_to_keep is None:
-            curvature_matrix = self.curvature_matrix
-            regularization_matrix = self.regularization_matrix
-            row_sums = self.regularization_row_sums
-            blocks = self.constant_mode_blocks
-        else:
-            (
-                curvature_matrix,
-                regularization_matrix,
-                row_sums,
-                blocks,
-            ) = self._constant_mode_kept_from(ids_to_keep=ids_to_keep)
+        system, data_vector, factor = self._constant_mode_system_from(
+            ids_to_keep=ids_to_keep
+        )
+        curvature_matrix, regularization_matrix, row_sums, blocks, levels = system
 
+        solution = self._reconstruction_constant_mode_from(system, data_vector, factor)
         exact, positive = constant_mode.non_negative_from(
-            self._reconstruction_constant_mode_from(ids_to_keep=ids_to_keep),
-            blocks=blocks,
-            xp=xp,
+            solution, blocks=blocks, xp=xp
         )
 
         if xp is np and positive:
@@ -971,42 +992,93 @@ class AbstractInversion:
 
             return exact
 
-        fraction = self._constant_mode_rounding_fraction
-        refine = ~(fraction <= CONSTANT_MODE_ROUNDING_FRACTION_MAX)
+        # The variance of every level, with all other parameters free, is the inverse of the constraint on it.
+        units = xp.stack(
+            [
+                xp.where(xp.arange(data_vector.shape[0]) == level, 1.0, 0.0)
+                for level in levels
+            ],
+            axis=1,
+        )
+        variances = xp.sum(units * self._cho_solve_from(factor, units), axis=0)
+
+        fractions = constant_mode.rounding_fractions_from(
+            regularization_matrix=regularization_matrix,
+            constraints=1.0 / variances,
+            blocks=blocks,
+            xp=xp,
+        )
+        refine = ~xp.all(fractions <= CONSTANT_MODE_ROUNDING_FRACTION_MAX)
 
         # A tenth of the threshold, so that the solver's matrix is comfortably on the safe side of it.
-        factor = (
-            0.1 * CONSTANT_MODE_ROUNDING_FRACTION_MAX / xp.where(refine, fraction, 1.0)
+        fraction_max = 0.1 * CONSTANT_MODE_ROUNDING_FRACTION_MAX
+        factors = xp.where(
+            fractions > fraction_max,
+            fraction_max / xp.where(fractions > fraction_max, fractions, 1.0),
+            1.0,
         )
+        scale = xp.ones(data_vector.shape[0])
 
-        matrix = xp.where(
-            refine,
-            curvature_matrix + factor * regularization_matrix,
-            curvature_reg_matrix,
+        for i, (offset, params) in enumerate(blocks):
+            ids = np.arange(offset, offset + params)
+
+            if xp is np:
+                scale[ids] = np.sqrt(factors[i])
+            else:
+                scale = scale.at[ids].set(xp.sqrt(factors[i]))
+
+        # The small diagonal holds weakly regularized pixels without data, which the smaller `H` may no longer do.
+        matrix_safe = (
+            curvature_matrix
+            + regularization_matrix * scale[:, None] * scale[None, :]
+            + 1.0e-10 * xp.max(xp.diagonal(curvature_matrix)) * xp.eye(scale.shape[0])
         )
+        matrix = curvature_reg_matrix
         vector = data_vector
 
-        if xp is not np:
-            # Where the exact solution is used the solver is given a trivial diagonal system instead. It then converges
-            # at once, and it cannot pass a NaN into the gradient of the result.
-            diagonal = xp.diag(matrix)
+        if xp is np:
+            if refine:
+                matrix = matrix_safe
+        else:
+            from jax.lax import stop_gradient
+
+            # Where the exact solution is used the solver is given a trivial diagonal system instead, so that it
+            # converges at once. Neither that nor the smaller `H` passes a gradient, so a NaN from the solver's
+            # backward pass cannot reach the gradient of a result which does not use the solver's values.
+            diagonal = stop_gradient(xp.diagonal(curvature_reg_matrix))
+            matrix = xp.where(refine, stop_gradient(matrix_safe), matrix)
             matrix = xp.where(positive, xp.diag(diagonal), matrix)
+            vector = xp.where(refine, stop_gradient(vector), vector)
             vector = xp.where(positive, diagonal, vector)
 
-        reconstruction = self._reconstruction_positive_only_solver_from(
-            data_vector=vector,
-            curvature_reg_matrix=matrix,
-            ids_to_keep=ids_to_keep,
-        )
+        try:
+            reconstruction = self._reconstruction_positive_only_solver_from(
+                data_vector=vector,
+                curvature_reg_matrix=matrix,
+                ids_to_keep=ids_to_keep,
+            )
+        except (np.linalg.LinAlgError, exc.InversionException):
+            if not refine:
+                raise
 
-        # The factor of the solver is not that of `F + H`; `log_det_curvature_reg_matrix_term` does not need it.
+            # NumPy only: the solution is still found, from a less good estimate of which parameters are zero.
+            reconstruction = None
+
+        # The factor of the solver may not be that of `F + H`, and `log_det_curvature_reg_matrix_term` does not need it.
         self._nnls_factor = None
         self._nnls_factor_ids = None
 
-        # A parameter is zero in the solution if its gradient exceeds its value, both in units of the matrix's diagonal.
-        # An interior-point solution has no exact zeros, so the value alone does not decide it.
-        scale = xp.sqrt(xp.diag(matrix))
-        gradient = (xp.matmul(matrix, reconstruction) - vector) / scale
+        if xp is np and not refine:
+            return reconstruction
+
+        if reconstruction is None:
+            fixed = solution < 0.0
+        else:
+            # A parameter is zero in the solution if its gradient exceeds its value, both in units of the matrix's
+            # diagonal. An interior-point solution has no exact zeros, so the value alone does not decide it.
+            diagonal = xp.sqrt(xp.diagonal(matrix))
+            gradient = (xp.matmul(matrix, reconstruction) - vector) / diagonal
+            fixed = gradient > reconstruction * diagonal
 
         refined = constant_mode.positive_only_refined_from(
             curvature_matrix=curvature_matrix,
@@ -1014,11 +1086,15 @@ class AbstractInversion:
             data_vector=data_vector,
             row_sums=row_sums,
             blocks=blocks,
-            fixed=gradient > reconstruction * scale,
+            fixed=fixed,
             xp=xp,
         )
 
-        return xp.where(positive, exact, xp.where(refine, refined, reconstruction))
+        return (
+            xp.where(positive, exact, xp.where(refine, refined, reconstruction))
+            if (reconstruction is not None)
+            else refined
+        )
 
     def _reconstruction_positive_only_solver_from(
         self, data_vector: np.ndarray, curvature_reg_matrix: np.ndarray, ids_to_keep
@@ -1096,7 +1172,9 @@ class AbstractInversion:
 
         if self.constant_mode_separated:
             try:
-                reconstruction = self._reconstruction_constant_mode_from()
+                reconstruction = self._reconstruction_constant_mode_from(
+                    *self._constant_mode_system_from()
+                )
 
                 if self._xp is not np or np.isfinite(reconstruction).all():
                     return reconstruction
@@ -1425,11 +1503,13 @@ class AbstractInversion:
                 variables=constant_mode.variables_from(
                     reconstruction=self.reconstruction,
                     blocks=self.constant_mode_blocks,
+                    level_indexes=self._constant_mode_level_indexes,
                     xp=self._xp,
                 ),
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
+                level_indexes=self._constant_mode_level_indexes,
                 xp=self._xp,
             )
 
@@ -1688,7 +1768,7 @@ class AbstractInversion:
             if all(term is not None for term in term_list):
                 return sum(term_list)
 
-        grounded_indexes, log_block_sizes = self._intrinsic_regularization_blocks
+        intrinsic_blocks = self._intrinsic_regularization_blocks
 
         # A zeroth-order term constrains the constant mode, so `H` is positive-definite and its ordinary determinant is
         # used. That constraint is small compared to the smoothness term at large coefficients, so it is separated from
@@ -1699,6 +1779,7 @@ class AbstractInversion:
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
+                level_indexes=self._constant_mode_level_indexes,
                 xp=self._xp,
             )
 
@@ -1707,30 +1788,36 @@ class AbstractInversion:
         else:
             matrix = self.regularization_matrix_reduced
 
-        if len(grounded_indexes) == 0:
+        if len(intrinsic_blocks) == 0:
             return self._log_det_symmetric_from(matrix, sparse=self._xp is np)
 
         # Pseudo-determinant of each intrinsic block (PyAutoArray#682). For a symmetric block `H_b` whose null
         # vector is the constant `1 / sqrt(P_b)`, `pdet(H_b) = P_b * det(H_b with one row and column deleted)`:
         # deleting ("grounding") one pixel removes the constant mode exactly, so the term no longer contains the
         # `log` of the ~1e-8 diagonal jitter that otherwise holds that mode up, nor the rounding noise of order
-        # `eps * ||H|| / 1e-8` that came with it. The grounded matrix keeps `H`'s sparsity and its indices are
-        # static, so the sparse NumPy route and `jax.jit` are both unchanged.
-        keep = np.setdiff1d(np.arange(matrix.shape[0]), grounded_indexes)
-
-        if keep.shape[0] == 0:
-            return log_block_sizes
+        # `eps * ||H|| / 1e-8` that came with it. The pixel is the most strongly regularized one, for the reason given
+        # in `constant_mode`. Its index is traced under `jax.jit`, so instead of being deleted its row and column are
+        # replaced by those of the identity, which has the same determinant and keeps `H`'s sparsity.
+        grounded_indexes = constant_mode.level_indexes_from(
+            regularization_matrix=self.regularization_matrix_reduced,
+            blocks=intrinsic_blocks,
+            xp=self._xp,
+        )
+        log_block_sizes = float(sum(np.log(params) for _, params in intrinsic_blocks))
 
         return log_block_sizes + self._log_det_symmetric_from(
-            matrix[keep][:, keep], sparse=self._xp is np
+            constant_mode.grounded_matrix_from(
+                matrix=matrix, indexes=grounded_indexes, xp=self._xp
+            ),
+            sparse=self._xp is np,
         )
 
     @property
-    def _intrinsic_regularization_blocks(self) -> Tuple[np.ndarray, float]:
+    def _intrinsic_regularization_blocks(self) -> Tuple[Tuple[int, int], ...]:
         """
         The blocks of `regularization_matrix_reduced` whose regularization has an exact constant null mode
-        (`AbstractRegularization.has_constant_null_mode`), as the index of the first parameter of every such block
-        in `regularization_matrix_reduced` coordinates, and the sum of `log(P_b)` over their sizes `P_b`.
+        (`AbstractRegularization.has_constant_null_mode`), as the `(offset, params)` of every such block in
+        `regularization_matrix_reduced` coordinates.
 
         `regularization_matrix_reduced` is the block diagonal of every linear object's regularization matrix when
         every linear object is regularized, and otherwise the restriction of that to the mapper parameters
@@ -1746,23 +1833,20 @@ class AbstractInversion:
             getattr(linear_obj.regularization, "has_constant_null_mode", False)
             for linear_obj in linear_obj_list
         ):
-            return np.asarray([], dtype=int), 0.0
+            return ()
 
-        grounded_indexes = []
-        log_block_sizes = 0.0
+        blocks = []
         offset = 0
 
         for linear_obj in linear_obj_list:
             params = int(linear_obj.params)
-            regularization = linear_obj.regularization
 
-            if regularization is not None and regularization.has_constant_null_mode:
-                grounded_indexes.append(offset)
-                log_block_sizes += float(np.log(params))
+            if getattr(linear_obj.regularization, "has_constant_null_mode", False):
+                blocks.append((offset, params))
 
             offset += params
 
-        return np.asarray(grounded_indexes, dtype=int), log_block_sizes
+        return tuple(blocks)
 
     @property
     def reconstruction_covariance_matrix(self) -> np.ndarray:
@@ -1874,14 +1958,20 @@ class AbstractInversion:
         # inverted as though its lower triangle matched its upper.
         matrix = 0.5 * (matrix + matrix.T)
 
-        if self._xp is np and self.constant_mode_separated:
+        if self.constant_mode_separated:
             # At large coefficients `matrix` is dominated by the rounding error of `H`, so the matrix with its constant
             # mode separated is inverted instead: (F + H)^-1 = T (T^T (F + H) T)^-1 T^T.
             if ids_to_keep is None:
-                matrix, blocks = self._constant_mode_matrix, self.constant_mode_blocks
+                matrix = self._constant_mode_matrix
+                blocks = self.constant_mode_blocks
+                level_indexes = self._constant_mode_level_indexes
             else:
                 system = self._constant_mode_kept_from(ids_to_keep=ids_to_keep)
-                matrix, blocks = self._constant_mode_matrix_from(*system), system[-1]
+                matrix = self._constant_mode_matrix_from(*system)
+                blocks, level_indexes = system[3:]
+
+            matrix = np.asarray(matrix)
+            level_indexes = tuple(int(index) for index in level_indexes)
         else:
             blocks = ()
 
@@ -1892,8 +1982,10 @@ class AbstractInversion:
         )
 
         if blocks:
-            covariance = constant_mode.reconstruction_from(covariance, blocks=blocks)
-            covariance = constant_mode.reconstruction_from(covariance.T, blocks=blocks)
+            for _ in range(2):
+                covariance = constant_mode.reconstruction_from(
+                    covariance.T, blocks=blocks, level_indexes=level_indexes
+                )
 
         # cho_solve is accurate but not bitwise symmetric; a covariance matrix is symmetric by definition.
         covariance = 0.5 * (covariance + covariance.T)

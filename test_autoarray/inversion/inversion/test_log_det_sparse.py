@@ -134,10 +134,12 @@ def _dense_log_det(matrix):
 def _dense_log_pdet(matrix):
     """
     The log pseudo-determinant of an intrinsic ``H`` (constant null mode, PyAutoArray#682) by the grounding
-    identity ``pdet(H) = P * det(H with its first row and column deleted)``, with the deleted-row determinant
-    taken by the same dense Cholesky as ``_dense_log_det``.
+    identity ``pdet(H) = P * det(H with one row and column deleted)``, with the deleted-row determinant taken by the
+    same dense Cholesky as ``_dense_log_det``. The row is the one with the largest diagonal entry.
     """
-    return np.log(matrix.shape[0]) + _dense_log_det(matrix[1:, 1:])
+    keep = np.arange(matrix.shape[0]) != np.argmax(np.diag(matrix))
+
+    return np.log(matrix.shape[0]) + _dense_log_det(matrix[keep][:, keep])
 
 
 @pytest.mark.parametrize(
@@ -379,12 +381,17 @@ def test__log_det_sparse_spd_from__non_positive_definite_matrix__raises_lin_alg_
         np.linalg.cholesky(matrix)
 
 
-@pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf], ids=["nan", "inf", "-inf"])
+@pytest.mark.parametrize(
+    "bad_value", [np.nan, np.inf, -np.inf], ids=["nan", "inf", "-inf"]
+)
 @pytest.mark.parametrize(
     "pixels, band",
     [
         (300, 2),  # sparse route: large and sparse, would reach splu
-        (64, 2),  # below SPARSE_LOG_DET_MIN_PIXELS: would return None for the dense Cholesky
+        (
+            64,
+            2,
+        ),  # below SPARSE_LOG_DET_MIN_PIXELS: would return None for the dense Cholesky
         (300, 40),  # too dense: would return None for the dense Cholesky
     ],
     ids=["sparse-route", "below-size-floor", "too-dense"],
@@ -591,9 +598,7 @@ def test__log_det_regularization_matrix_term__vertex_coincident_adapt_split__num
     assert abs(log_det_np - log_det_jax) < 1.0e-6
 
     # `AdaptSplit` is intrinsic: the reference is the pseudo-determinant (PyAutoArray#682).
-    reference = np.log(matrix_np.shape[0]) + _high_precision_log_det(
-        matrix_np[1:, 1:]
-    )
+    reference = np.log(matrix_np.shape[0]) + _high_precision_log_det(matrix_np[1:, 1:])
 
     assert abs(log_det_np - reference) < 1.0e-6
     assert abs(log_det_jax - reference) < 1.0e-6
@@ -635,9 +640,7 @@ def test__log_det_regularization_matrix_term__vertex_coincident_adapt_split_high
     log_det_np = float(inversion_np.log_det_regularization_matrix_term)
     log_det_jax = float(inversion_jax.log_det_regularization_matrix_term)
 
-    reference = np.log(matrix_np.shape[0]) + _high_precision_log_det(
-        matrix_np[1:, 1:]
-    )
+    reference = np.log(matrix_np.shape[0]) + _high_precision_log_det(matrix_np[1:, 1:])
 
     assert abs(log_det_np - log_det_jax) < 1.0e-6
     assert abs(log_det_np - reference) < 1.0e-6
