@@ -507,8 +507,11 @@ def test__second_source_which_is_not_coupled(scheme, log_det_method):
     assert group.regularization_term == pytest.approx(
         s @ group.regularization_matrix @ s, rel=1.0e-7
     )
+
+    # The same freedom gives the matrix a condition number of 1e11, so rounding errors of about 3e-5 in its log
+    # determinant are expected, which depend on the processor.
     assert group.log_det_curvature_reg_matrix_term == pytest.approx(
-        np.linalg.slogdet(matrix)[1], abs=1.0e-8 if scheme == "zeroth" else 1.0e-5
+        np.linalg.slogdet(matrix)[1], abs=1.0e-8 if scheme == "zeroth" else 1.0e-4
     )
 
     # The three other sources each have a null mode and the coupled ones have one between them.
