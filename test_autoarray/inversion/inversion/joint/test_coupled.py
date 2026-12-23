@@ -308,6 +308,24 @@ def test__jax__equals_numpy():
             assert float(term_jax) == pytest.approx(term, rel=1.0e-8, abs=1.0e-8), name
 
 
+@pytest.mark.parametrize("settings", [POSITIVE_NEGATIVE, POSITIVE_ONLY])
+def test__jax__covariance_equals_numpy(settings):
+    """
+    The noise map of a reconstruction is plotted after a fit which used JAX.
+    """
+    pytest.importorskip("jax")
+
+    covariance, covariance_jax = (
+        _joint(settings=settings, xp=xp)
+        .group_inversion_list[0]
+        .reconstruction_covariance_matrix
+        for xp in (np, _jnp())
+    )
+
+    assert isinstance(covariance_jax, np.ndarray)
+    assert covariance_jax == pytest.approx(covariance, rel=1.0e-8, nan_ok=True)
+
+
 # ===================================================================
 # The coupling
 # ===================================================================
