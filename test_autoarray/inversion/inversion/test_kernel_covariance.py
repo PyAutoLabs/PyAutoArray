@@ -467,9 +467,13 @@ def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
             system, data_vector, factor_list, xp=xp
         )[0]
 
-    assert np.asarray(with_wrong(2)) == pytest.approx(
-        np.asarray(expected), rel=1.0e-8, abs=1.0e-7
-    )
+    # With many light profiles the solver of JAX has up to about 20 of them wrong.
+    assert np.sum(right) > 15
+
+    for number in (2, 15):
+        assert np.asarray(with_wrong(number)) == pytest.approx(
+            np.asarray(expected), rel=1.0e-8, abs=1.0e-7
+        )
 
     monkeypatch.setattr(kernel_covariance, "VIOLATION_STEPS", 0)
 

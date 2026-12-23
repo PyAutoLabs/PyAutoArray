@@ -35,9 +35,10 @@ Blocks = Tuple[Tuple[int, int], ...]
 JITTER_MAX = 1.0e-6
 
 # The violation of the optimality conditions (see `violation_from`), relative to the parameter with the most signal to noise,
-# above which the parameters which are zero are corrected, and the number of corrections.
+# above which the parameters which are zero are corrected, and the number of corrections. With many linear light profiles the
+# interior-point solver of JAX may have about 20 of them wrong, at which the NumPy solver has none, although it converged.
 VIOLATION_TOLERANCE = 1.0e-7
-VIOLATION_STEPS = 10
+VIOLATION_STEPS = 30
 
 # The violation above which there is no solution. It is in units of the noise and not relative to anything: relative to the
 # signal to noise of the parameters, a bright light profile would make any source acceptable.
