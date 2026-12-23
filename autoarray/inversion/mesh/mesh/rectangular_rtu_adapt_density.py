@@ -6,6 +6,7 @@ from autoarray.inversion.regularization.abstract import AbstractRegularization
 from autoarray.structures.grids.irregular_2d import Grid2DIrregular
 from autoarray.structures.grids.uniform_2d import Grid2D
 from autoarray.inversion.mesh.mesh.abstract import AbstractMesh
+from autoarray.inversion.mesh.mesh.rectangular_shared import RectangularSharedMesh
 from autoarray.inversion.mesh.border_relocator import BorderRelocator
 
 from autoarray.structures.grids import grid_2d_util
@@ -234,6 +235,31 @@ class RectangularRTUAdaptDensity(AbstractMesh):
         """
         return None
 
+    def shared_mesh_grid_from(
+        self,
+        border_relocator: Optional[BorderRelocator],
+        source_plane_data_grid: Grid2D,
+        source_plane_mesh_grid: Optional[Grid2DIrregular] = None,
+        adapt_data: np.ndarray = None,
+        xp=np,
+    ) -> RectangularSharedMesh:
+        """
+        The rectangular mesh of a reference dataset, which other datasets map onto by giving it to `interpolator_from`
+        with `relocate_mesh_grid=False`.
+
+        The mesh is overlaid on the reference dataset's relocated grid, exactly as in a fit to that dataset alone. The
+        `source_plane_mesh_grid` is not used. See `AbstractMesh.shared_mesh_grid_from` for the other parameters.
+        """
+        return RectangularSharedMesh(
+            interpolator=self.interpolator_from(
+                source_plane_data_grid=source_plane_data_grid,
+                source_plane_mesh_grid=None,
+                border_relocator=border_relocator,
+                adapt_data=adapt_data,
+                xp=xp,
+            )
+        )
+
     def interpolator_from(
         self,
         source_plane_data_grid: Grid2D,
@@ -267,22 +293,26 @@ class RectangularRTUAdaptDensity(AbstractMesh):
             A 2D grid of (y,x) coordinates associated with the unmasked 2D data after it has been transformed to the
             `source` reference frame.
         source_plane_mesh_grid
-            Not used for a rectangular pixelization, because the pixelization grid in the `source` frame is computed
-            by overlaying the `source_plane_data_grid` with the rectangular pixelization.
+            Not used if `relocate_mesh_grid` is `True`, because the pixelization grid in the `source` frame is computed
+            by overlaying the `source_plane_data_grid` with the rectangular pixelization. Otherwise, the mesh of a
+            reference dataset (`shared_mesh_grid_from`), whose pixels are used in place of steps 2 and 3.
         image_plane_mesh_grid
             Not used for a rectangular pixelization.
         adapt_data
-            Not used for a rectangular pixelization.
+            The image which the meshes that adapt to an image are weighted by. It does not change a mesh which is
+            shared, which has the weights of its reference dataset.
         relocate_mesh_grid
-            Must be `True`. A rectangular mesh is rebuilt from each dataset's own grid, so it cannot use a mesh which
-            was already relocated for another dataset, and `False` raises an `InversionException`.
+            If `False`, the `source_plane_mesh_grid` is the mesh of a reference dataset and is used as it is. The
+            `source_plane_data_grid` is always relocated against its own border, and its coordinates outside the
+            reference dataset's mesh are moved to the edge of that mesh.
         """
-        if not relocate_mesh_grid:
+        if not relocate_mesh_grid and not isinstance(
+            source_plane_mesh_grid, RectangularSharedMesh
+        ):
             raise exc.InversionException(
-                f"`relocate_mesh_grid=False` was passed to the mesh `{type(self).__name__}`. Rectangular meshes "
-                f"build their mesh from each dataset's own source-plane grid and ignore `source_plane_mesh_grid`, "
-                f"so they cannot share an already relocated mesh between datasets. Use a mesh of the Delaunay "
-                f"family (e.g. `Delaunay`, `KNNBarycentric`)."
+                f"`relocate_mesh_grid=False` was passed to the mesh `{type(self).__name__}` with a "
+                f"`source_plane_mesh_grid` of type `{type(source_plane_mesh_grid).__name__}`. A rectangular mesh is "
+                f"shared between datasets by passing the output of its `shared_mesh_grid_from` method."
             )
 
         relocated_grid = self.relocated_grid_from(
@@ -290,6 +320,20 @@ class RectangularRTUAdaptDensity(AbstractMesh):
             source_plane_data_grid=source_plane_data_grid,
             xp=xp,
         )
+
+        if not relocate_mesh_grid:
+            reference = source_plane_mesh_grid.interpolator
+
+            return self.interpolator_cls(
+                mesh=self,
+                data_grid=relocated_grid,
+                mesh_grid=reference.mesh_grid,
+                mesh_weight_map=reference.mesh_weight_map,
+                adapt_data=adapt_data,
+                reference=reference,
+                **self.interpolator_kwargs,
+                xp=xp,
+            )
 
         mesh_grid = overlay_grid_from(
             shape_native=self.shape,
