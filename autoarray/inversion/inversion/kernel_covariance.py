@@ -18,11 +18,12 @@ identity for the parameters without regularization and `C` for the others, and `
 A parameter which is held at zero (the positive-only solution, or a zeroed pixel at the edge of a mesh) replaces its row of
 the first equation by `(T v)_i = 0`. All arrays therefore have the same shape whichever parameters these are.
 
-Which parameters are zero in the positive-only solution is found from the dual problem by the solvers used for every other
-inversion. For `P` the inverse of `F + H` this is to minimize `l^T P l / 2 + l^T P D` for `l >= 0`, whose solution is
-nonzero only for the parameters which are zero. `P` is computed from a Cholesky factor of `C`, to which a tiny jitter is added.
-It decides only which parameters are zero: the solution and the evidence are then computed from `C` itself, and the solution is
-checked against the conditions it must satisfy (`positive_only_from`).
+Which parameters are zero in the positive-only solution is found by the solvers used for every other inversion, from a
+Cholesky factor of `C` to which a tiny jitter is added. NumPy solves the dual problem (`dual_from`), in which its active-set
+solver is exact. JAX solves for the parameters themselves with the matrix `F + H` of this factor (`primal_from`): with many
+linear light profiles its interior-point solver does not converge for the dual. The factor decides only which parameters are
+zero: the solution and the evidence are then computed from `C` itself, and the solution is checked against the conditions it
+must satisfy (`positive_only_from`).
 """
 
 from typing import NamedTuple, Optional, Tuple
@@ -35,8 +36,8 @@ Blocks = Tuple[Tuple[int, int], ...]
 JITTER_MAX = 1.0e-6
 
 # The violation of the optimality conditions (see `violation_from`), relative to the parameter with the most signal to noise,
-# above which the parameters which are zero are corrected, and the number of corrections. With many linear light profiles the
-# interior-point solver of JAX may have about 20 of them wrong, at which the NumPy solver has none, although it converged.
+# above which the parameters which are zero are corrected, and the number of corrections. If `C` is singular to
+# rounding error a few of them are wrong, although the solver converged.
 VIOLATION_TOLERANCE = 1.0e-7
 VIOLATION_STEPS = 30
 
@@ -225,59 +226,78 @@ def dual_from(
     data_vector: np.ndarray,
     factor_list: Tuple[np.ndarray, ...],
     ids_to_keep: Optional[np.ndarray] = None,
-    xp=np,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     The matrix `P = (F + H)^-1` and the vector `P D` of the dual problem, for the parameters `ids_to_keep` (`None` for all of
     them) with every other parameter held at zero. Both are scaled such that the diagonal of `P` is one.
+
+    The dual problem is to minimize `l^T P l / 2 + l^T P D` for `l >= 0`, whose solution is nonzero only for the parameters
+    which are zero. It is used by NumPy only.
     """
-    if xp is np:
-        from scipy.linalg import solve_triangular
-    else:
-        from jax.scipy.linalg import solve_triangular
+    from scipy.linalg import solve_triangular
+    from scipy.linalg.blas import dtrmm
 
     total = system.curvature_matrix.shape[0]
     regularized = np.zeros(total)
     regularized[regularized_ids_from(blocks=system.blocks)] = 1.0
 
-    transform = _transform_from(system=system, matrix_list=factor_list, xp=xp)
+    transform = _transform_from(system=system, matrix_list=factor_list)
 
-    if xp is np:
-        from scipy.linalg.blas import dtrmm
-
-        # The factors are lower triangular, which halves the cost of the two largest products.
-        matrix = dtrmm(1.0, transform, system.curvature_matrix, side=1, lower=1)
-        matrix = dtrmm(1.0, transform, matrix, side=0, lower=1, trans_a=1)
-    else:
-        matrix = xp.matmul(transform.T, xp.matmul(system.curvature_matrix, transform))
-
+    # The factors are lower triangular, which halves the cost of the two largest products.
+    matrix = dtrmm(1.0, transform, system.curvature_matrix, side=1, lower=1)
+    matrix = dtrmm(1.0, transform, matrix, side=0, lower=1, trans_a=1)
     matrix = matrix + np.diag(regularized)
 
     # `P = K^T K`.
-    factor = xp.linalg.cholesky(0.5 * (matrix + matrix.T))
+    factor = np.linalg.cholesky(0.5 * (matrix + matrix.T))
     root = solve_triangular(factor, transform.T, lower=True)
-    vector = xp.matmul(root, data_vector)
+    vector = np.matmul(root, data_vector)
 
     if ids_to_keep is not None and len(ids_to_keep) < total:
-        # `ids_to_keep` is not static under `jax.jit`, but its length is.
-        removed = _set(xp.ones(total), ids_to_keep, 0.0, xp=xp)
-        removed = (
-            np.flatnonzero(removed)
-            if xp is np
-            else xp.flatnonzero(removed, size=total - len(ids_to_keep))
-        )
+        removed = np.setdiff1d(np.arange(total), ids_to_keep)
         edge = root[:, removed]
-        edge = edge / xp.sqrt(xp.sum(edge**2, axis=0))
-        gram = xp.matmul(edge.T, edge) + 1.0e-12 * np.eye(len(removed))
-        edge = solve_triangular(xp.linalg.cholesky(gram), edge.T, lower=True)
+        edge = edge / np.sqrt(np.sum(edge**2, axis=0))
+        gram = np.matmul(edge.T, edge) + 1.0e-12 * np.eye(len(removed))
+        edge = solve_triangular(np.linalg.cholesky(gram), edge.T, lower=True)
 
-        vector = vector - xp.matmul(edge.T, xp.matmul(edge, vector))
+        vector = vector - np.matmul(edge.T, np.matmul(edge, vector))
         root = root[:, ids_to_keep]
-        root = root - xp.matmul(edge.T, xp.matmul(edge, root))
+        root = root - np.matmul(edge.T, np.matmul(edge, root))
 
-    root = root / xp.sqrt(xp.sum(root**2, axis=0))
+    root = root / np.sqrt(np.sum(root**2, axis=0))
 
-    return xp.matmul(root.T, root), xp.matmul(root.T, vector)
+    return np.matmul(root.T, root), np.matmul(root.T, vector)
+
+
+def primal_from(
+    system: System,
+    data_vector: np.ndarray,
+    factor_list: Tuple[np.ndarray, ...],
+    ids_to_keep: Optional[np.ndarray] = None,
+):
+    """
+    The matrix `F + H` and the vector `D` of the parameters `ids_to_keep` (`None` for all of them), where `H` is the inverse
+    of the matrices whose Cholesky factors are `factor_list`. Both are scaled such that the diagonal of the matrix is one.
+
+    It is used by JAX only.
+    """
+    import jax.numpy as jnp
+    from jax.scipy.linalg import solve_triangular
+
+    matrix = system.curvature_matrix
+
+    for (offset, params), factor in zip(system.blocks, factor_list):
+        block = slice(offset, offset + params)
+        root = solve_triangular(factor, jnp.eye(params), lower=True)
+        matrix = matrix.at[block, block].add(jnp.matmul(root.T, root))
+
+    if ids_to_keep is not None:
+        matrix = matrix[ids_to_keep][:, ids_to_keep]
+        data_vector = data_vector[ids_to_keep]
+
+    scale = 1.0 / jnp.sqrt(jnp.diagonal(matrix))
+
+    return matrix * scale[:, None] * scale[None, :], data_vector * scale
 
 
 def fixed_from(
@@ -330,23 +350,22 @@ def fixed_from(
         curvature_matrix=jax.lax.stop_gradient(system.curvature_matrix)
     )
 
-    matrix, vector = dual_from(
+    matrix, vector = primal_from(
         system=system,
         data_vector=data_vector,
         factor_list=factor_list,
         ids_to_keep=ids_to_keep,
-        xp=xp,
     )
-    multipliers, _, _ = solve_nnls_primal_with_status(
+    values, _, _ = solve_nnls_primal_with_status(
         matrix,
-        -vector,
+        vector,
         target_kappa=1.0e-11,
         solver_tol=solver_tol,
         max_iter=50 if max_iter is None else max_iter,
     )
 
     # An interior-point solution has no exact zeros: of every parameter and its multiplier the smaller is the zero.
-    values = xp.matmul(matrix, multipliers) + vector
+    multipliers = xp.matmul(matrix, values) - vector
 
     return xp.ones(total, dtype=bool).at[ids].set(multipliers > values)
 

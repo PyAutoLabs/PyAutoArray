@@ -467,7 +467,6 @@ def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
             system, data_vector, factor_list, xp=xp
         )[0]
 
-    # With many light profiles the solver of JAX has up to about 20 of them wrong.
     assert np.sum(right) > 15
 
     for number in (2, 15):
@@ -482,6 +481,53 @@ def test__positive_only_from__wrong_zero_parameters__corrected_or_no_solution(
     else:
         with pytest.raises(RuntimeError):
             with_wrong(np.sum(right))
+
+
+def test__fixed_from__many_light_profiles__numpy_and_jax_agree():
+    """
+    At a high signal to noise the solver of JAX does not converge for the dual problem of so many light profiles, whose
+    solution has more than 40 of these parameters wrong.
+    """
+    jnp = pytest.importorskip("jax").numpy
+    rng = np.random.default_rng(0)
+    grid = np.linspace(-1.0, 1.0, 30)
+    y, x = [a.ravel() for a in np.meshgrid(grid, grid, indexing="ij")]
+    points = rng.uniform(-1.0, 1.0, (100, 2))
+    distances = (y[:, None] - points[:, 0]) ** 2 + (x[:, None] - points[:, 1]) ** 2
+    nearest = np.argsort(distances, axis=1)
+
+    pixels = np.zeros((900, 100))
+    for i, weight in enumerate([0.5, 0.3, 0.2]):
+        pixels[np.arange(900), nearest[:, i]] += weight
+
+    r_squared = y**2 + x**2
+    sigmas = np.logspace(-1.7, 0.3, 60)
+    gaussians = np.exp(-r_squared[:, None] / (2.0 * sigmas**2))
+    mapping_matrix = np.hstack([gaussians, pixels]) / 1.0e-3
+    data = np.exp(-((y - 0.2) ** 2 + x**2) / 0.02) + np.exp(-r_squared / 0.1)
+    data = data / 1.0e-3 + rng.normal(size=900)
+
+    curvature_matrix = mapping_matrix.T @ mapping_matrix
+    curvature_matrix[np.arange(60), np.arange(60)] += 1.0e-3
+    data_vector = mapping_matrix.T @ data
+
+    def fixed(xp):
+        covariance = matern_cov_matrix_from(
+            scale=1.0, nu=1.5, pixel_points=xp.asarray(points), jitter=0.0, xp=xp
+        )
+        system = kernel_covariance.system_from(
+            xp.asarray(curvature_matrix), (covariance,), ((60, 100),), xp=xp
+        )
+        return np.asarray(
+            kernel_covariance.fixed_from(
+                system,
+                xp.asarray(data_vector),
+                kernel_covariance.cholesky_factors_from(system, xp=xp),
+                xp=xp,
+            )
+        )
+
+    assert np.sum(fixed(np) != fixed(jnp)) <= 2
 
 
 def test__jax__factor_not_finite__no_solution():
