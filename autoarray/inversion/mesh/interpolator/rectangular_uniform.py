@@ -1,4 +1,4 @@
-from typing import Tuple
+from typing import Optional, Tuple
 import numpy as np
 
 from autonerves import cached_property
@@ -108,6 +108,7 @@ class InterpolatorRectangularUniform(AbstractInterpolator):
         data_grid,
         adapt_data: np.ndarray = None,
         mesh_weight_map: np.ndarray = None,
+        reference: Optional["InterpolatorRectangularUniform"] = None,
         xp=np,
     ):
         """
@@ -136,6 +137,9 @@ class InterpolatorRectangularUniform(AbstractInterpolator):
             it is converted to a (float, float) structure.
         origin
             The (y,x) origin of the pixelization.
+        reference
+            The interpolator of the dataset whose mesh is used, if this dataset maps onto a mesh shared with others
+            (see `RectangularSharedMesh`). If `None`, the mesh was overlaid on this dataset's own `data_grid`.
         """
         super().__init__(
             mesh=mesh,
@@ -145,9 +149,13 @@ class InterpolatorRectangularUniform(AbstractInterpolator):
             xp=xp,
         )
         self.mesh_weight_map = mesh_weight_map
+        self.reference = reference
 
     @cached_property
     def mesh_geometry(self):
+
+        if self.reference is not None:
+            return self.reference.mesh_geometry
 
         from autoarray.inversion.mesh.mesh_geometry.rectangular import (
             MeshGeometryRectangular,
@@ -165,10 +173,23 @@ class InterpolatorRectangularUniform(AbstractInterpolator):
     @cached_property
     def _mappings_sizes_weights(self):
 
+        data_grid = self.data_grid.over_sampled.array
+
+        if self.reference is not None:
+            # The mesh covers its reference dataset's grid. Coordinates of this dataset outside it are moved to its
+            # edge, as the bilinear weights would otherwise be extrapolated without limit.
+            edges = self.mesh_geometry.edges_transformed
+
+            data_grid = self._xp.clip(
+                data_grid,
+                self._xp.min(edges, axis=0),
+                self._xp.max(edges, axis=0),
+            )
+
         mappings, weights = rectangular_mappings_weights_via_interpolation_from(
             shape_native=self.mesh.shape,
             mesh_grid=self.mesh_grid.array,
-            data_grid=self.data_grid.over_sampled.array,
+            data_grid=data_grid,
             xp=self._xp,
         )
 

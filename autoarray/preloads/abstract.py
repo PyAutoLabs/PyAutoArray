@@ -69,6 +69,8 @@ class AbstractPreloads:
             Whether `source_plane_mesh_grid` has already been relocated against the border of the dataset it was
             computed from. If `True`, consumers pass `relocate_mesh_grid=False` to `AbstractMesh.interpolator_from`, so
             every dataset uses identical mesh vertices.
+            It is computed by `AbstractMesh.shared_mesh_grid_from`, which for a rectangular mesh returns a
+            `RectangularSharedMesh` instead of a grid.
         """
         self.curvature_matrix = curvature_matrix
         self.mapper_galaxy_dict = mapper_galaxy_dict

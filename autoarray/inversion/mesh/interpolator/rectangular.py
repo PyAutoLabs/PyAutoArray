@@ -801,8 +801,17 @@ class InterpolatorRectangular(AbstractInterpolator):
         bandwidth: float = KERNEL_CDF_DEFAULT_BANDWIDTH,
         n_knots: int = KERNEL_CDF_DEFAULT_KNOTS,
         transform: str = "kernel",
+        reference: Optional["InterpolatorRectangular"] = None,
         xp=np,
     ):
+        """
+        Parameters
+        ----------
+        reference
+            The interpolator of the dataset whose mesh is used, if this dataset maps onto a mesh shared with others
+            (see `RectangularSharedMesh`). The transform is then computed from the reference's `data_grid`, and only
+            the coordinates which are mapped are this dataset's own. If `None`, the mesh is built from `data_grid`.
+        """
         super().__init__(
             mesh=mesh,
             mesh_grid=mesh_grid,
@@ -814,9 +823,13 @@ class InterpolatorRectangular(AbstractInterpolator):
         self.bandwidth = bandwidth
         self.n_knots = n_knots
         self.transform = transform
+        self.reference = reference
 
     @cached_property
     def mesh_geometry(self):
+        if self.reference is not None:
+            return self.reference.mesh_geometry
+
         from autoarray.inversion.mesh.mesh_geometry.rectangular import (
             MeshGeometryRectangular,
         )
@@ -845,16 +858,24 @@ class InterpolatorRectangular(AbstractInterpolator):
         Distances on the true pixel centres gave a lower Bayesian evidence on a test lens, so the lattice is the
         deliberate choice (PyAutoArray#667).
         """
+        if self.reference is not None:
+            return self.reference.source_plane_mesh_grid
+
         from autoarray.structures.grids.irregular_2d import Grid2DIrregular
 
         return Grid2DIrregular(values=self.mesh_geometry.node_centres)
 
     @cached_property
     def _mappings_sizes_weights(self):
+        mesh_data_grid = (
+            self.data_grid if self.reference is None else self.reference.data_grid
+        )
+
+        # Coordinates outside the range of `mesh_data_grid` are clipped to the edge of the mesh by the transform.
         mappings, weights = (
             adaptive_rectangular_mappings_weights_via_interpolation_from(
                 source_grid_size=self.mesh.shape[0],
-                data_grid=self.data_grid.array,
+                data_grid=mesh_data_grid.array,
                 data_grid_over_sampled=self.data_grid.over_sampled.array,
                 mesh_weight_map=self.mesh_weight_map,
                 bandwidth=self.bandwidth,
