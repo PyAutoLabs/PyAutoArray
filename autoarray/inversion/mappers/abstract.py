@@ -541,6 +541,7 @@ class Mapper(LinearObj):
             slim_index_for_sub_slim_index=self.over_sampler.slim_for_sub_slim,
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=self.interpolator.exclude_zero_weight_mappings,
+            zero_weight_tolerance=self.interpolator.zero_weight_tolerance,
             xp=xp,
         )
 

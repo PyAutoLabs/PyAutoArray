@@ -916,6 +916,165 @@ def test__mapper_pixel_signals_from__delaunay_excludes_zero_weights():
         )
 
 
+# ----------------------------------------------------------------------------
+# Zero weights which are rounding errors (PyAutoArray#769).
+#
+# The zero weights above are exactly zero only if every operation happens to round that way. `jax.jit`
+# fuses multiplications and additions, which leaves rounding errors of order 1e-17 instead, and NumPy leaves
+# them too for a mesh point computed separately from the data point it coincides with. The tests above run
+# JAX outside of `jit`, where the weights stay exactly zero.
+# ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["numba", "numpy", "jax"])
+def test__adaptive_pixel_signals_from__zero_weight_tolerance__rounding_errors_not_counted(
+    backend, monkeypatch
+):
+    from autoarray.inversion.mappers import mapper_util
+
+    xp = np
+
+    if backend == "jax":
+        jax = pytest.importorskip("jax")
+        jax.config.update("jax_enable_x64", True)
+        import jax.numpy as xp
+    else:
+        monkeypatch.setattr(mapper_util, "_use_numba", lambda: backend == "numba")
+
+    def signals_from(weights, tolerance):
+        return np.asarray(
+            mapper_util.adaptive_pixel_signals_from(
+                pixels=5,
+                signal_scale=1.0,
+                pixel_weights=xp.asarray(weights),
+                pix_indexes_for_sub_slim_index=xp.asarray(
+                    [[0, 1, 2], [0, 1, 3], [0, 3, 4]]
+                ),
+                pix_size_for_sub_slim_index=xp.asarray([3, 3, 3]),
+                slim_index_for_sub_slim_index=xp.asarray([0, 1, 2]),
+                adapt_data=xp.asarray([3.0, 1.0, 2.0]),
+                exclude_zero_weight_mappings=True,
+                xp=xp,
+                zero_weight_tolerance=tolerance,
+            )
+        )
+
+    exact = np.array([[1.0, 0.0, 0.0], [0.2, 0.3, 0.5], [0.6, 0.1, 0.3]])
+    rounded = np.array([[1.0, 3.0e-17, -2.0e-13], [0.2, 0.3, 0.5], [0.6, 0.1, 0.3]])
+    genuine = np.array([[1.0, 1.0e-7, 0.0], [0.2, 0.3, 0.5], [0.6, 0.1, 0.3]])
+
+    signals = signals_from(exact, tolerance=1.0e-9)
+
+    assert signals == pytest.approx(signals_from(exact, tolerance=0.0), rel=1.0e-14)
+    assert signals == pytest.approx(signals_from(rounded, tolerance=1.0e-9), rel=1e-14)
+
+    # Pixel 1 is mapped by two data points instead of one, whose mean signal is half as large.
+    halved = signals_from(rounded, tolerance=0.0)
+    assert halved[1] == pytest.approx(0.5 * signals[1], rel=1.0e-14)
+    assert signals_from(genuine, tolerance=1.0e-9)[1] == pytest.approx(
+        halved[1], rel=1.0e-5
+    )
+
+    # A NaN is not hidden by the tolerance.
+    invalid = np.array([[1.0, np.nan, 0.0], [0.2, 0.3, 0.5], [0.6, 0.1, 0.3]])
+    assert np.isnan(signals_from(invalid, tolerance=1.0e-9)).any()
+
+
+def _delaunay_pixel_signals_from(data_grid, mesh_grid, adapt_data):
+    """
+    The NumPy pixel signals of a `Mapper` whose data points are exactly those of `data_grid`.
+    """
+    points = aa.Grid2D.no_mask(
+        values=data_grid, shape_native=(data_grid.shape[0], 1), pixel_scales=1.0
+    )
+
+    interpolator = aa.mesh.Delaunay(pixels=mesh_grid.shape[0]).interpolator_from(
+        source_plane_data_grid=aa.Grid2D(
+            values=data_grid,
+            mask=points.mask,
+            over_sample_size=1,
+            over_sampled=aa.Grid2DIrregular(data_grid),
+        ),
+        source_plane_mesh_grid=aa.Grid2DIrregular(mesh_grid),
+        adapt_data=aa.Array2D.no_mask(
+            values=adapt_data, shape_native=(adapt_data.shape[0], 1), pixel_scales=1.0
+        ),
+    )
+
+    return aa.Mapper(interpolator=interpolator).pixel_signals_from(signal_scale=1.0)
+
+
+def test__mapper_pixel_signals_from__delaunay__separately_computed_mesh_points():
+    """
+    NumPy only: the same mesh, once with vertices identical to the data points they coincide with and once with
+    vertices which differ from them by a rounding error. The data and mesh are the same to 1e-15, so the pixel
+    signals must be too.
+    """
+    data_grid, mesh_grid, adapt_data = _vertex_coincident_delaunay_setup()
+
+    signs = np.random.default_rng(1).choice([-1.0, 1.0], size=mesh_grid.shape)
+
+    signals, signals_rounded = (
+        _delaunay_pixel_signals_from(data_grid, grid, adapt_data)
+        for grid in (mesh_grid, mesh_grid + 4.0e-16 * signs)
+    )
+
+    np.testing.assert_allclose(signals_rounded, signals, rtol=0.0, atol=1.0e-12)
+
+
+@requires_jax
+def test__adaptive_pixel_signals_from__jitted_delaunay_tables__agree_with_numpy():
+    """
+    The Delaunay tables and the pixel signals inside one `jax.jit`, as in a jitted likelihood.
+    """
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+
+    from autoarray.inversion.mesh.interpolator.delaunay import (
+        InterpolatorDelaunay,
+        jax_delaunay,
+        pixel_weights_delaunay_from,
+    )
+
+    data_grid, mesh_grid, adapt_data = _vertex_coincident_delaunay_setup()
+
+    @jax.jit
+    def weights_and_signals_from(data_grid, mesh_grid):
+        mappings = jax_delaunay(mesh_grid, data_grid, 0.5)[2]
+        weights = pixel_weights_delaunay_from(
+            data_grid=data_grid,
+            mesh_grid=mesh_grid,
+            pix_indexes_for_sub_slim_index=mappings,
+            xp=jnp,
+        )
+        return weights, aa.util.mapper.adaptive_pixel_signals_from(
+            pixels=mesh_grid.shape[0],
+            pixel_weights=weights,
+            signal_scale=1.0,
+            pix_indexes_for_sub_slim_index=mappings,
+            pix_size_for_sub_slim_index=jnp.sum(mappings >= 0, axis=1),
+            slim_index_for_sub_slim_index=jnp.arange(data_grid.shape[0]),
+            adapt_data=jnp.asarray(adapt_data),
+            exclude_zero_weight_mappings=InterpolatorDelaunay.exclude_zero_weight_mappings,
+            xp=jnp,
+            zero_weight_tolerance=InterpolatorDelaunay.zero_weight_tolerance,
+        )
+
+    weights, signals_jit = weights_and_signals_from(
+        jnp.asarray(data_grid), jnp.asarray(mesh_grid)
+    )
+
+    # The rounding errors are far below the tolerance, and the genuine weights far above it.
+    weights = np.abs(np.asarray(weights))
+    assert not ((weights > 1.0e-12) & (weights < 1.0e-6)).any()
+
+    signals = _delaunay_pixel_signals_from(data_grid, mesh_grid, adapt_data)
+
+    np.testing.assert_allclose(np.asarray(signals_jit), signals, rtol=0.0, atol=1.0e-12)
+
+
 def _invalid_slot_table():
     """
     A hand-built stencil table with every kind of entry `mapping_matrix_from` drops:

@@ -743,6 +743,11 @@ class InterpolatorDelaunay(AbstractInterpolator):
     # not count towards adaptive pixel signals (PyAutoArray#627).
     exclude_zero_weight_mappings = True
 
+    # Those zero weights are often rounding errors instead of exactly zero, and `jax.jit` rounds differently from
+    # NumPy. On traced lens grids the rounding errors are at most 1e-12, and a genuine weight is below 1e-9 only
+    # about once per 5e7 mapping entries, so this tolerance separates the two (PyAutoArray#769).
+    zero_weight_tolerance = 1.0e-9
+
     def __init__(
         self,
         mesh,
