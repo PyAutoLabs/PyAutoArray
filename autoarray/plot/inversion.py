@@ -617,6 +617,7 @@ def interpolated_reconstruction_from(
     """
     from scipy.spatial import Delaunay
 
+    from autoarray.structures.grids.irregular_2d import Grid2DIrregular
     from autoarray.structures.grids.uniform_2d import Grid2D
 
     if shape_native is None:
@@ -637,6 +638,15 @@ def interpolated_reconstruction_from(
         # The grid must cover `extent` exactly; small-dataset mode would shrink
         # its shape without rescaling its pixels.
         respect_small_datasets=False,
+    )
+    # The interpolators evaluate `data_grid.over_sampled`, which must be the pixel
+    # centres themselves. Small-dataset mode sets every grid's `over_sample_size`
+    # to 2, whatever was input, so the points are passed explicitly.
+    grid = Grid2D(
+        values=grid.array,
+        mask=grid.mask,
+        over_sample_size=1,
+        over_sampled=Grid2DIrregular(values=grid.array),
     )
 
     interpolator = mapper.interpolator

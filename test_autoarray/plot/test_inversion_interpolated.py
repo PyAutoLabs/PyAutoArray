@@ -118,6 +118,33 @@ def test__interpolated_view__equals_mapping_matrix_times_reconstruction(mesh):
 
 
 @pytest.mark.parametrize(
+    "mesh", MESHES, ids=lambda m: type(m).__name__ if not isinstance(m, str) else m
+)
+def test__interpolated_view__small_datasets_env__image_unchanged(mesh, monkeypatch):
+    """
+    Small-dataset mode sets the `over_sample_size` of every grid to 2, which must not
+    reach the plot grid: it gave four values per image pixel, so the reshape raised.
+    """
+    mapper = _mapper_for(mesh)
+    values = np.random.default_rng(2).uniform(0.5, 2.0, size=mapper.pixels)
+
+    kwargs = dict(
+        mapper=mapper,
+        pixel_values=values,
+        extent=(-1.2, 1.2, -1.0, 1.4),
+        shape_native=(20, 18),
+    )
+
+    image = interpolated_reconstruction_from(**kwargs)
+
+    monkeypatch.setenv("PYAUTO_SMALL_DATASETS", "1")
+    image_small = interpolated_reconstruction_from(**kwargs)
+
+    assert image_small.shape == (20, 18)
+    np.testing.assert_array_equal(image_small, image)
+
+
+@pytest.mark.parametrize(
     "mesh", [aa.mesh.Delaunay(pixels=34), aa.mesh.DelaunayNN(pixels=34)]
 )
 def test__interpolated_view__reproduces_linear_source_exactly(mesh):
