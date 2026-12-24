@@ -13,6 +13,7 @@ def adaptive_pixel_signals_from(
     adapt_data: np.ndarray,
     exclude_zero_weight_mappings: bool = False,
     xp=np,
+    zero_weight_tolerance: float = 0.0,
 ) -> np.ndarray:
     """
     Returns the signal in each pixel, where the signal is the sum of its mapped data values.
@@ -44,19 +45,27 @@ def adaptive_pixel_signals_from(
     adapt_data
         The image of the galaxy which is used to compute the weigghted pixel signals.
     exclude_zero_weight_mappings
-        If `True`, mapping entries whose weight is exactly zero are not counted towards a pixel's number of
-        mapped data points. Delaunay interpolators set this (via their `exclude_zero_weight_mappings` class
-        attribute): a data point lying exactly on a Delaunay vertex has barycentric weights (0, 0, 1) in *any*
-        triangle around that vertex (a point on an edge has a zero weight in either neighbouring triangle), and
-        scipy's `find_simplex` and the JAX Delaunay walk legitimately choose different triangles. Counting those
-        zero-weight duplicates made the pixel signals, and through them the adaptive regularization matrix,
-        differ between the NumPy and JAX backends from identical inputs (PyAutoArray#627). The set of non-zero
-        (index, weight) pairs is unique, so excluding zero weights makes the result independent of that choice.
+        If `True`, mapping entries whose weight is zero (to within `zero_weight_tolerance`) are not counted towards
+        a pixel's number of mapped data points. Delaunay interpolators set this (via their
+        `exclude_zero_weight_mappings` class attribute): a data point lying exactly on a Delaunay vertex has
+        barycentric weights (0, 0, 1) in *any* triangle around that vertex (a point on an edge has a zero weight in
+        either neighbouring triangle), and scipy's `find_simplex` and the JAX Delaunay walk legitimately choose
+        different triangles. Counting those zero-weight duplicates made the pixel signals, and through them the
+        adaptive regularization matrix, differ between the NumPy and JAX backends from identical inputs
+        (PyAutoArray#627). The set of non-zero (index, weight) pairs is unique, so excluding zero weights makes the
+        result independent of that choice.
 
         It is `False` for every other interpolator. In particular `KNNBarycentric` clips negative barycentric
         weights to exactly zero for every data point outside the triangle formed by its 3 nearest vertices --
         whole regions, not rare coincidences -- so excluding them there would change pixel signals broadly
         and make the count (and hence the likelihood) jump wherever a clipped weight reaches zero.
+    zero_weight_tolerance
+        The largest absolute weight treated as zero when `exclude_zero_weight_mappings=True`; it has no effect
+        otherwise. A weight which is zero in exact arithmetic is often a rounding error of 1e-19 to 1e-12 instead,
+        depending on the backend: `jax.jit` fuses multiplications and additions, so it rounds differently from
+        NumPy and from JAX outside of `jit`. A count of the weights which are exactly zero is therefore decided by
+        rounding, and differs between backends (PyAutoArray#769). Interpolators pass their class attribute of the
+        same name. The default of 0.0 is for weights which already have their rounding errors set to zero.
     """
 
     if xp.__name__.startswith("jax"):
@@ -68,6 +77,7 @@ def adaptive_pixel_signals_from(
             slim_index_for_sub_slim_index=slim_index_for_sub_slim_index,
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=exclude_zero_weight_mappings,
+            zero_weight_tolerance=zero_weight_tolerance,
             xp=xp,
         )
     elif _use_numba():
@@ -83,6 +93,7 @@ def adaptive_pixel_signals_from(
             slim_index_for_sub_slim_index=np.asarray(slim_index_for_sub_slim_index),
             adapt_data=np.asarray(adapt_data),
             exclude_zero_weight_mappings=bool(exclude_zero_weight_mappings),
+            zero_weight_tolerance=float(zero_weight_tolerance),
         )
     else:
         pixel_signals, pixel_counts = _pixel_signal_sums_numpy(
@@ -93,6 +104,7 @@ def adaptive_pixel_signals_from(
             slim_index_for_sub_slim_index=slim_index_for_sub_slim_index,
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=exclude_zero_weight_mappings,
+            zero_weight_tolerance=zero_weight_tolerance,
         )
 
     # 7) Normalize
@@ -167,6 +179,7 @@ def _pixel_signal_sums_jax(
     adapt_data,
     exclude_zero_weight_mappings,
     xp,
+    zero_weight_tolerance,
 ):
     """
     The JAX branch of `adaptive_pixel_signals_from` steps 1-6: the summed weighted adapt-data signal and the
@@ -185,11 +198,11 @@ def _pixel_signal_sums_jax(
     # 3) Mask out any k >= pix_size_for_sub_slim_index[i] and, for Delaunay tables, any entry whose
     #    weight is zero (see `exclude_zero_weight_mappings` above, PyAutoArray#627). The flag is a
     #    static Python bool, so this is jit-safe; the mask is not differentiated, so the function
-    #    stays differentiable under JAX.
+    #    stays differentiable under JAX. The negated `<=` keeps a NaN weight, so it is not hidden.
     valid = (xp.arange(B)[None, :] < pix_size_for_sub_slim_index[:, None]).reshape(-1)
 
     if exclude_zero_weight_mappings:
-        valid = valid & (flat_weights != 0)
+        valid = valid & ~(xp.abs(flat_weights) <= zero_weight_tolerance)
 
     flat_weights = xp.where(valid, flat_weights, 0.0)
     flat_pixidx = xp.where(
@@ -219,6 +232,7 @@ def _pixel_signal_sums_numpy(
     slim_index_for_sub_slim_index,
     adapt_data,
     exclude_zero_weight_mappings,
+    zero_weight_tolerance,
 ):
     """
     The NumPy branch of `adaptive_pixel_signals_from` steps 1-6, computed over the live mapping entries only.
@@ -246,7 +260,7 @@ def _pixel_signal_sums_numpy(
     valid = np.arange(width)[None, :] < sizes[:, None]
 
     if exclude_zero_weight_mappings:
-        valid &= weights != 0
+        valid &= ~(np.abs(weights) <= zero_weight_tolerance)
 
     # A `-1` index inside a row's size only ever landed in the padded scatter's out-of-bounds slot.
     valid &= pix_indexes >= 0
