@@ -33,6 +33,17 @@ class Grid2DContour:
         self._contour_array = contour_array
 
     @property
+    def origin(self):
+        """
+        The (y,x) scaled origin of the uniform grid of pixels the contours are computed on.
+
+        This is the ``origin`` of the input ``grid`` if it is a ``Grid2D``, which is not (0.0, 0.0) for example when
+        the grid covers the zoomed region of a mask that is not centred on (0.0, 0.0). Irregular grids and ndarrays
+        have no origin, therefore the pixels are centred on (0.0, 0.0).
+        """
+        return getattr(self.grid, "origin", (0.0, 0.0))
+
+    @property
     def contour_array(self):
 
         if self._contour_array is not None:
@@ -42,6 +53,7 @@ class Grid2DContour:
             grid_scaled_2d_slim=np.array(self.grid),
             shape_native=self.shape_native,
             pixel_scales=self.pixel_scales,
+            origin=self.origin,
         ).astype("int")
 
         arr = np.zeros(self.shape_native)
@@ -73,6 +85,7 @@ class Grid2DContour:
                 grid_pixels_2d_slim=contour_indices,
                 shape_native=self.shape_native,
                 pixel_scales=self.pixel_scales,
+                origin=self.origin,
             )
 
             factor = 0.5 * np.array(self.pixel_scales) * np.array([-1.0, 1.0])
