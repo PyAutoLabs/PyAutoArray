@@ -112,6 +112,8 @@ JAX is imported inside functions, never at module level (see
 ``xp=jnp`` path.
 """
 
+from autoarray.util.lazy_jit import lazy_jit
+
 
 def _as_float64(Q, q):
     import jax.numpy as jnp
@@ -193,6 +195,35 @@ def certify(Q, q, x, fixed, permanent, tau_rel):
     return certified, primal_violations, dual_violations
 
 
+@lazy_jit()
+def _active_set_loop(Q, q, permanent, fixed, certified, passes, pass_budget, tau_rel):
+    """
+    The restricted passes of :func:`active_set_search`, from the fixed set, certification flag and number of passes
+    of pass 0.
+
+    A module-level function whose arrays are all arguments, so that an eager search (``fit_for_visualization``)
+    reuses its compiled loop (see :func:`autoarray.util.lazy_jit.lazy_jit`).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def cond_fun(carry):
+        _, certified, passes = carry
+        return (~certified) & (passes < pass_budget)
+
+    def body_fun(carry):
+        fixed, _, passes = carry
+        x = masked_solve(Q, q, fixed)
+        certified, primal_violations, dual_violations = certify(
+            Q, q, x, fixed, permanent, tau_rel
+        )
+        fixed_new = (fixed | primal_violations) & ~dual_violations
+        fixed_next = jnp.where(certified, fixed, fixed_new)
+        return fixed_next, certified, passes + 1
+
+    return jax.lax.while_loop(cond_fun, body_fun, (fixed, certified, passes))
+
+
 def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
     """
     Find the certified fixed (active) set of the NNLS problem.
@@ -243,23 +274,16 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
     # violation, so it is already certified and no restricted pass is needed.
     certified0 = ~jnp.any(negative0)
 
-    def cond_fun(carry):
-        _, certified, passes = carry
-        return (~certified) & (passes < pass_budget)
-
-    def body_fun(carry):
-        fixed, _, passes = carry
-        x = masked_solve(Q, q, fixed)
-        certified, primal_violations, dual_violations = certify(
-            Q, q, x, fixed, permanent, tau_rel
-        )
-        fixed_new = (fixed | primal_violations) & ~dual_violations
-        fixed_next = jnp.where(certified, fixed, fixed_new)
-        return fixed_next, certified, passes + 1
-
-    init = (fixed0, certified0, jnp.asarray(0, dtype=jnp.int32))
-
-    return jax.lax.while_loop(cond_fun, body_fun, init)
+    return _active_set_loop(
+        Q=Q,
+        q=q,
+        permanent=permanent,
+        fixed=fixed0,
+        certified=certified0,
+        passes=jnp.asarray(0, dtype=jnp.int32),
+        pass_budget=pass_budget,
+        tau_rel=tau_rel,
+    )
 
 
 def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
@@ -343,6 +367,11 @@ def solve_certified_with_fallback(
     )
 
     if fallback:
-        x = jax.lax.cond(certified, lambda: x, pdip_fn)
+        if isinstance(certified, jax.core.Tracer):
+            x = jax.lax.cond(certified, lambda: x, pdip_fn)
+        elif not certified:
+            # An eager call knows the flag. `lax.cond` would compile both branches on every call, because `pdip_fn`
+            # is a new function each time.
+            x = pdip_fn()
 
     return x, certified, passes

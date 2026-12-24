@@ -60,6 +60,7 @@ from autonerves import cached_property
 from autoarray import numba_util
 
 from autoarray.inversion.mesh.interpolator.abstract import AbstractInterpolator
+from autoarray.util.lazy_jit import lazy_jit
 
 
 def forward_interp(xp, yp, x):
@@ -316,6 +317,31 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
     return transform, inv_transform
 
 
+@lazy_jit(static_argnames=("block_size",))
+def _kernel_cdf_blocked(q, points, w, h, block_size):
+    """
+    The un-normalised kernel CDF of ``create_transforms`` at the (M, 2) coordinates ``q`` on the JAX path, evaluated
+    in blocks of ``block_size`` rows to bound the memory.
+
+    A module-level function whose arrays are all arguments, so that an eager call (``Analysis.fit_for_visualization``)
+    reuses its compiled loop (see ``autoarray.util.lazy_jit.lazy_jit``).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def F_raw_block(q_block):
+        t = (q_block[:, None, :] - points[None, :, :]) / h[None, None, :]
+        return jnp.sum(w[None, :, None] * _norm_cdf(t, jnp), axis=1)
+
+    M = q.shape[0]
+    n_blocks = -(-M // block_size)
+    pad = n_blocks * block_size - M
+    q_padded = jnp.pad(q, ((0, pad), (0, 0)))
+    blocks = q_padded.reshape(n_blocks, block_size, 2)
+    out = jax.lax.map(F_raw_block, blocks)
+    return out.reshape(n_blocks * block_size, 2)[:M]
+
+
 def create_transforms(
     traced_points,
     mesh_pixels: int,
@@ -364,28 +390,18 @@ def create_transforms(
     span = hi - lo
     h = bandwidth * span / mesh_pixels
 
-    def F_raw_block(q_block):
-        t = (q_block[:, None, :] - points[None, :, :]) / h[None, None, :]
-        return xp.sum(w[None, :, None] * _norm_cdf(t, xp), axis=1)
-
     if xp.__name__.startswith("jax"):
 
         def F_raw(q):
-            import jax
-
-            M = q.shape[0]
-            n_blocks = -(-M // KERNEL_FORWARD_BLOCK)
-            pad = n_blocks * KERNEL_FORWARD_BLOCK - M
-            q_padded = xp.pad(q, ((0, pad), (0, 0)))
-            blocks = q_padded.reshape(n_blocks, KERNEL_FORWARD_BLOCK, 2)
-            out = jax.lax.map(F_raw_block, blocks)
-            return out.reshape(n_blocks * KERNEL_FORWARD_BLOCK, 2)[:M]
+            return _kernel_cdf_blocked(
+                q=q, points=points, w=w, h=h, block_size=KERNEL_FORWARD_BLOCK
+            )
 
     else:
         # numpy fast path: per-dimension sorted points + weight prefix sums,
         # evaluated by the windowed numba kernel. Same values as the blocked
-        # broadcast above to ~1e-13; that implementation stays as the JAX
-        # branch and the differentiable reference.
+        # broadcast of `_kernel_cdf_blocked` to ~1e-13; that implementation stays
+        # as the JAX branch and the differentiable reference.
         _p_sorted = []
         _w_sorted = []
         _w_prefix = []

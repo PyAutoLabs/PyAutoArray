@@ -6,6 +6,7 @@ from autoarray.inversion.mesh.interpolator.abstract import AbstractInterpolator
 from autoarray.inversion.regularization.regularization_util import (
     split_points_from,
 )
+from autoarray.util.lazy_jit import lazy_jit
 
 
 def scipy_delaunay(points_np, query_points_np, areas_factor):
@@ -136,6 +137,16 @@ def scipy_delaunay_tri_only(points_np):
     return simplices_padded, simplex_neighbors, vertex_simplex
 
 
+def _scipy_delaunay_tri_only_callback(points):
+    """The host callback of :func:`_jax_delaunay_tables`.
+
+    A module-level function because JAX finds the compiled program of an eager
+    ``pure_callback`` through the callback's identity: a lambda would be
+    compiled again on every call outside ``jax.jit``.
+    """
+    return scipy_delaunay_tri_only(np.asarray(points))
+
+
 def _jax_delaunay_tables(points):
     """Run the qhull-only callback with fixed output shapes.
 
@@ -159,7 +170,7 @@ def _jax_delaunay_tables(points):
 
     N = points.shape[0]
     return jax.pure_callback(
-        lambda pts: scipy_delaunay_tri_only(np.asarray(pts)),
+        _scipy_delaunay_tri_only_callback,
         (
             jax.ShapeDtypeStruct((2 * N, 3), jnp.int32),
             jax.ShapeDtypeStruct((2 * N, 3), jnp.int32),
@@ -170,7 +181,7 @@ def _jax_delaunay_tables(points):
     )
 
 
-def _nearest_vertex_seed_from(query_points, points, xp=np):
+def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE_CHUNK):
     """Nearest mesh vertex of every query point — the visibility walk's start.
 
     Returns a ``(Q,)`` int32 array of vertex indices (a brute-force distance
@@ -179,7 +190,7 @@ def _nearest_vertex_seed_from(query_points, points, xp=np):
 
     The ``(Q, N)`` squared-distance intermediate is the only large temporary
     in point location, so on the JAX path the queries are processed in
-    ``DELAUNAY_LOCATE_CHUNK``-sized chunks through ``jax.lax.map`` and only
+    ``chunk``-sized chunks through ``jax.lax.map`` and only
     the per-chunk ``argmin`` is kept. That bounds the live intermediate at
     ``(chunk, N)`` even when the likelihood is vmapped over many live points.
     ``Q`` is padded up to a multiple of the chunk with rows at 1e9 (far
@@ -196,7 +207,6 @@ def _nearest_vertex_seed_from(query_points, points, xp=np):
     import jax
 
     Q = query_points.shape[0]
-    chunk = DELAUNAY_LOCATE_CHUNK
     pad = (-Q) % chunk
     q_padded = xp.concatenate(
         [query_points, xp.full((pad, 2), 1.0e9, dtype=query_points.dtype)]
@@ -213,6 +223,7 @@ def _walk_from_seed(
     simplex_neighbors,
     vertex_simplex,
     xp=np,
+    walk_steps=DELAUNAY_WALK_STEPS,
 ):
     """Visibility walk from a per-query start simplex to its containing simplex.
 
@@ -225,7 +236,7 @@ def _walk_from_seed(
     All ``Q`` queries walk in lockstep with ``done`` / ``outside`` masks, so the
     body is fixed-shape and JIT/vmap-safe. Both backends exit as soon as every
     query is resolved: NumPy with a ``break``, JAX with a ``lax.while_loop``
-    whose condition is ``step < DELAUNAY_WALK_STEPS and any(~done & ~outside)``.
+    whose condition is ``step < walk_steps and any(~done & ~outside)``.
     (Under ``vmap`` the loop necessarily runs to the slowest lane.)
 
     Returns ``(cur, done, outside)``: the current simplex index, and the two
@@ -275,7 +286,7 @@ def _walk_from_seed(
     outside = xp.zeros(query_points.shape[0], dtype=bool)
 
     if xp is np:
-        for _ in range(DELAUNAY_WALK_STEPS):
+        for _ in range(walk_steps):
             cur, done, outside = walk_step((cur, done, outside))
             if (done | outside).all():
                 break
@@ -285,7 +296,7 @@ def _walk_from_seed(
 
     def cond(carry):
         step, _, done, outside = carry
-        return (step < DELAUNAY_WALK_STEPS) & xp.any(~done & ~outside)
+        return (step < walk_steps) & xp.any(~done & ~outside)
 
     def body(carry):
         step, cur, done, outside = carry
@@ -298,6 +309,39 @@ def _walk_from_seed(
         (xp.zeros((), dtype=xp.int32), cur, done, outside),
     )
     return cur, done, outside
+
+
+@lazy_jit(static_argnames=("chunk", "walk_steps"))
+def _seed_and_walk_jax(
+    query_points,
+    points,
+    simplices_padded,
+    simplex_neighbors,
+    vertex_simplex,
+    chunk,
+    walk_steps,
+):
+    """The two loops of :func:`pix_indexes_delaunay_walk_from` on the JAX path:
+    ``(seed, cur, done)`` of :func:`_nearest_vertex_seed_from` and
+    :func:`_walk_from_seed`.
+
+    Under :func:`~autoarray.util.lazy_jit.lazy_jit` so that eager calls
+    (``Analysis.fit_for_visualization``) compile the loops once, not every call.
+    """
+    import jax.numpy as jnp
+
+    seed = _nearest_vertex_seed_from(query_points, points, xp=jnp, chunk=chunk)
+    cur, done, _ = _walk_from_seed(
+        query_points=query_points,
+        seed=seed,
+        points=points,
+        simplices_padded=simplices_padded,
+        simplex_neighbors=simplex_neighbors,
+        vertex_simplex=vertex_simplex,
+        xp=jnp,
+        walk_steps=walk_steps,
+    )
+    return seed, cur, done
 
 
 def pix_indexes_delaunay_walk_from(
@@ -348,17 +392,29 @@ def pix_indexes_delaunay_walk_from(
         query_points = jax.lax.stop_gradient(query_points)
         points = jax.lax.stop_gradient(points)
 
-    seed = _nearest_vertex_seed_from(query_points, points, xp=xp)
+        seed, cur, done = _seed_and_walk_jax(
+            query_points=query_points,
+            points=points,
+            simplices_padded=simplices_padded,
+            simplex_neighbors=simplex_neighbors,
+            vertex_simplex=vertex_simplex,
+            chunk=DELAUNAY_LOCATE_CHUNK,
+            walk_steps=DELAUNAY_WALK_STEPS,
+        )
 
-    cur, done, _ = _walk_from_seed(
-        query_points=query_points,
-        seed=seed,
-        points=points,
-        simplices_padded=simplices_padded,
-        simplex_neighbors=simplex_neighbors,
-        vertex_simplex=vertex_simplex,
-        xp=xp,
-    )
+    else:
+
+        seed = _nearest_vertex_seed_from(query_points, points, xp=xp)
+
+        cur, done, _ = _walk_from_seed(
+            query_points=query_points,
+            seed=seed,
+            points=points,
+            simplices_padded=simplices_padded,
+            simplex_neighbors=simplex_neighbors,
+            vertex_simplex=vertex_simplex,
+            xp=xp,
+        )
 
     verts = simplices_padded[cur]
     fallback = xp.stack([seed, -xp.ones_like(seed), -xp.ones_like(seed)], axis=1)

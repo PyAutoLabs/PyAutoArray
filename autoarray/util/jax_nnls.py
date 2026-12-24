@@ -50,6 +50,25 @@ the ``lru_cache`` returns the same function object for repeated settings so
 from functools import lru_cache
 
 
+@lru_cache(maxsize=None)
+def _converged_check_from(max_iter):
+    """
+    The ``while_loop`` condition of :func:`solve_nnls` for one iteration cap.
+
+    Cached so that repeated solves pass the same function object. JAX finds the
+    compiled program of an eager ``while_loop`` through the identity of its
+    functions, so a condition defined inside :func:`solve_nnls` made every solve
+    outside ``jax.jit`` (e.g. ``Analysis.fit_for_visualization``) compile again.
+    """
+    import jax.numpy as jnp
+
+    def converged_check(inputs):
+        _, _, _, _, _, _, converged, pdip_iter = inputs
+        return jnp.logical_and(pdip_iter < max_iter, converged == 0)
+
+    return converged_check
+
+
 def solve_nnls(Q, q, solver_tol=None, max_iter=50, init=None):
     """
     Solve the non-negative least squares problem with the jaxnnls PDIP
@@ -90,12 +109,10 @@ def solve_nnls(Q, q, solver_tol=None, max_iter=50, init=None):
         solver_tol = jax.lax.min(Q.shape[0] * EPSILON, 1e-2)
     solver_tol = jnp.asarray(solver_tol, dtype=q.dtype)
 
-    def converged_check(inputs):
-        _, _, _, _, _, _, converged, pdip_iter = inputs
-        return jnp.logical_and(pdip_iter < max_iter, converged == 0)
-
     init_inputs = (Q, q, x, s, z, solver_tol, 0, 0)
-    outputs = jax.lax.while_loop(converged_check, pdip_pc_step, init_inputs)
+    outputs = jax.lax.while_loop(
+        _converged_check_from(max_iter), pdip_pc_step, init_inputs
+    )
     _, _, x, s, z, _, converged, pdip_iter = outputs
     return x, s, z, converged, pdip_iter
 
