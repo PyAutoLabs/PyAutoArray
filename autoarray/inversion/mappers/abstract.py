@@ -318,11 +318,24 @@ class Mapper(LinearObj):
         so it consumes this matrix instead; binning its rows by the mean of each
         sub-block reproduces `mapping_matrix` exactly.
 
-        The matrix has shape [total_sub_pixels, source_pixels] and is the input
-        format of `Convolver.convolved_mapping_matrix_from` when oversampled.
+        The matrix has shape [total_sub_pixels, source_pixels], including for an
+        adaptive (non-uniform) over sampling, where pixels contribute different
+        numbers of rows. For a uniform over sampling it is the input format of
+        `Convolver.convolved_mapping_matrix_from` when oversampled; an adaptive one
+        must use `mapping_matrix_over_sampled_for`, which bins to a uniform size.
         """
-        return self.mapping_matrix_over_sampled_for(
-            convolve_over_sample_size=int(self.over_sampler.sub_size[0])
+        sub_total = self.over_sampler.sub_total
+
+        return mapper_util.mapping_matrix_from(
+            pix_indexes_for_sub_slim_index=self.pix_indexes_for_sub_slim_index,
+            pix_size_for_sub_slim_index=self.pix_sizes_for_sub_slim_index,
+            pix_weights_for_sub_slim_index=self.pix_weights_for_sub_slim_index,
+            pixels=self.pixels,
+            total_mask_pixels=sub_total,
+            slim_index_for_sub_slim_index=np.arange(sub_total),
+            sub_fraction=np.ones(sub_total),
+            use_mixed_precision=self.settings.use_mixed_precision,
+            xp=self._xp,
         )
 
     def mapping_matrix_over_sampled_for(

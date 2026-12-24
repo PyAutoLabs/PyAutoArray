@@ -163,6 +163,41 @@ def test__mapping_matrix_over_sampled__delta_kernel_bins_to_mapping_matrix(
     assert binned == pytest.approx(mapping_matrix, abs=1.0e-14)
 
 
+@pytest.mark.parametrize("sub_size_first, sub_size_rest", [(2, 4), (4, 2)])
+def test__mapping_matrix_over_sampled__adaptive_sub_size__one_row_per_sub_pixel(
+    mask_2d_7x7, sub_size_first, sub_size_rest
+):
+    # The first pixel's sub-size is not the sub-size of every pixel: an adaptive over
+    # sampling gives one row per sub-pixel, and the mean of each pixel's (ragged) rows
+    # is the regular mapping matrix.
+    sub_size = np.full(mask_2d_7x7.pixels_in_mask, sub_size_rest)
+    sub_size[0] = sub_size_first
+
+    grid = aa.Grid2D.from_mask(
+        mask=mask_2d_7x7,
+        over_sample_size=aa.Array2D(values=sub_size, mask=mask_2d_7x7),
+    )
+
+    interpolator = aa.mesh.RectangularUniform(shape=(3, 3)).interpolator_from(
+        source_plane_data_grid=grid,
+        source_plane_mesh_grid=None,
+    )
+    mapper = aa.Mapper(interpolator=interpolator)
+
+    mapping_matrix_sub = np.array(mapper.mapping_matrix_over_sampled)
+
+    assert mapping_matrix_sub.shape == (np.sum(sub_size**2), 9)
+
+    binned = np.array(
+        [
+            rows.mean(axis=0)
+            for rows in np.split(mapping_matrix_sub, np.cumsum(sub_size**2)[:-1])
+        ]
+    )
+
+    assert binned == pytest.approx(np.array(mapper.mapping_matrix), abs=1.0e-14)
+
+
 def _oversampled_psf_for(mask, s, kernel_n=5, sigma_frac=0.4):
     ps = mask.pixel_scales[0]
     c = (np.arange(kernel_n) - (kernel_n - 1) / 2.0) * (ps / s)
