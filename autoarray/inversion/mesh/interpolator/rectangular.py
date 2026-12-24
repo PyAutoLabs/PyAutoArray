@@ -183,6 +183,40 @@ def _norm_cdf(t, xp):
     return 0.5 * (1.0 + erf(t / _SQRT2))
 
 
+# Scaled coordinates (standard deviation of order one) closer than this are tied in the rank CDF. Rounding separates
+# coordinates which should be equal by up to ~1e-15, and distinct traced coordinates are very rarely this close.
+_RANK_CDF_TIE_TOLERANCE: float = 1.0e-12
+
+
+def _tied_coordinates_shared_from(sorted_coordinates, xp=np):
+    """
+    The sorted (N,) coordinates of one axis, with every point of a tie block moved
+    to one shared coordinate just below the block.
+
+    Points are tied if they are within ``_RANK_CDF_TIE_TOLERANCE`` of each other.
+    The shared coordinate is that tolerance below the lowest of them, so a query
+    which rounding places at either side of the block is above it. Points which
+    are not tied are unchanged bit-for-bit.
+    """
+    first = xp.searchsorted(
+        sorted_coordinates, sorted_coordinates - _RANK_CDF_TIE_TOLERANCE, side="left"
+    )
+    last = (
+        xp.searchsorted(
+            sorted_coordinates,
+            sorted_coordinates + _RANK_CDF_TIE_TOLERANCE,
+            side="right",
+        )
+        - 1
+    )
+
+    return xp.where(
+        last > first,
+        sorted_coordinates[first] - _RANK_CDF_TIE_TOLERANCE,
+        sorted_coordinates,
+    )
+
+
 def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
     """
     Build the per-axis empirical rank-CDF transform pair (the ``Bilinear``
@@ -199,6 +233,15 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
     tie-break and of the input ordering (PyAutoArray#552). The unweighted
     branch keeps its historical rank staircase (ranks are the same whichever
     tied point is picked, so it was never backend-dependent).
+
+    Ties can be split by rounding. A lens which is symmetric about a grid axis
+    ties mirrored pixels, and border relocation then separates a few of them by
+    ~1e-16, not the same ones in every backend. The CDF would step by a whole
+    point's weight across that gap, so coordinates within
+    ``_RANK_CDF_TIE_TOLERANCE`` of each other are first put back on one shared
+    coordinate (PyAutoArray#781). Coordinates which are not tied are unchanged
+    bit-for-bit.
+
     Recovered from the pre-consolidation implementation (PR #402 deleted it
     when the kernel CDF took the plain class names); see the module
     docstring for the gradient trade-off versus the kernel CDF.
@@ -230,6 +273,13 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
         t = xp.take_along_axis(t, sdx, axis=0)
         t = xp.cumsum(t, axis=0)
 
+    highest = sort_points[-1:] + _RANK_CDF_TIE_TOLERANCE
+    sort_points = xp.stack(
+        [_tied_coordinates_shared_from(sort_points[:, d], xp=xp) for d in range(2)],
+        axis=1,
+    )
+
+    if mesh_weight_map is not None:
         # Tied coordinates: every point of a tie block takes the block's final
         # cumulative weight -- the right-continuous empirical CDF -- so the
         # transform is a function of the point multiset only. Without this the
@@ -251,12 +301,17 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
             axis=1,
         )
 
+    # The points of the uppermost tie block are above its shared coordinate, but
+    # not outside the CDF, so the forward table ends at the highest traced point.
+    forward_points = xp.concatenate([sort_points, highest])
+    forward_t = xp.concatenate([t, t[-1:]])
+
     if xp.__name__.startswith("jax"):
-        transform = partial(forward_interp, sort_points, t)
+        transform = partial(forward_interp, forward_points, forward_t)
         inv_transform = partial(reverse_interp, t, sort_points)
         return transform, inv_transform
 
-    transform = partial(forward_interp_np, sort_points, t)
+    transform = partial(forward_interp_np, forward_points, forward_t)
     inv_transform = partial(reverse_interp_np, t, sort_points)
     return transform, inv_transform
 

@@ -736,3 +736,95 @@ def test__create_transforms_rank__weighted__cdf_at_a_tie_is_the_whole_block():
     dense = np.linspace(points.min(axis=0) - 0.3, points.max(axis=0) + 0.3, 500)
 
     assert np.all(np.diff(fwd(dense), axis=0) >= 0.0)
+
+
+def test__create_transforms_rank__unweighted__keeps_the_rank_staircase_at_ties():
+    # Between two tied columns the unweighted CDF is flat up to one rank, and it steps by a whole column at each
+    # tie. A CDF which is linear between the columns gives less accurate mesh magnifications on an unlensed grid.
+    points, _, _ = _tied_lattice(n=7)
+    N = points.shape[0]
+
+    fwd, _ = create_transforms_rank(points, xp=np)
+
+    columns = np.unique(points[:, 1])
+    below = fwd(np.stack([columns - 1.0e-6] * 2, axis=1))[1:, 1]
+    above = fwd(np.stack([columns + 1.0e-6] * 2, axis=1))[:-1, 1]
+
+    assert above == pytest.approx(7.0 * np.arange(1, 7) / (N + 1), abs=1.0e-6)
+    assert below == pytest.approx((7.0 * np.arange(1, 7) + 1.0) / (N + 1), abs=1.0e-6)
+
+
+def _split_ties(points, seed):
+    """
+    The `points` with rounding-sized noise, which separates tied coordinates by up to ~1e-15 in a random order.
+    """
+    rng = np.random.default_rng(seed)
+    return points + rng.uniform(-5.0e-16, 5.0e-16, size=points.shape)
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+def test__create_transforms_rank__ties_split_by_rounding__same_as_exact_ties(weighted):
+    # Border relocation separates a few tied coordinates by rounding, and not the same ones in NumPy and JAX
+    # (PyAutoArray#781). Every point must still take the CDF of its whole tie block.
+    points, weights, queries = _tied_lattice(seed=4)
+    weights = weights if weighted else None
+
+    split = _split_ties(points, seed=1)
+
+    # The fixture must actually split the ties, or the test proves nothing.
+    assert np.unique(points[:, 0]).size == 7
+    assert np.unique(split[:, 0]).size > 20
+
+    fwd, rev = create_transforms_rank(points, mesh_weight_map=weights, xp=np)
+    fwd_split, rev_split = create_transforms_rank(split, mesh_weight_map=weights, xp=np)
+
+    probes = np.random.default_rng(9).uniform(0.05, 0.95, size=(23, 2))
+
+    assert fwd_split(queries) == pytest.approx(fwd(queries), abs=1.0e-12)
+    assert rev_split(probes) == pytest.approx(rev(probes), abs=1.0e-12)
+
+    # The points themselves are the queries when there is no over sampling.
+    assert fwd_split(split) == pytest.approx(fwd(points), abs=1.0e-12)
+
+    # Queries are rounded too, and may be at either side of a tie.
+    for offset in (-1.0e-15, 1.0e-15):
+        assert fwd_split(points + offset) == pytest.approx(fwd(points), abs=1.0e-12)
+
+
+@requires_jax
+@pytest.mark.parametrize("weighted", [True, False])
+def test__rank__mappings__ties_split_by_rounding__numpy_matches_jax(weighted):
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+
+    points, weights, queries = _tied_lattice(seed=5)
+    weights = weights if weighted else None
+
+    def dense_mapping_from(data_grid, xp):
+        # The points are among the queries, as when there is no over sampling.
+        grid = np.concatenate([data_grid, queries])
+
+        indices, mapping_weights = (
+            adaptive_rectangular_mappings_weights_via_interpolation_from(
+                source_grid_size=9,
+                data_grid=xp.asarray(data_grid),
+                data_grid_over_sampled=xp.asarray(grid),
+                mesh_weight_map=None if weights is None else xp.asarray(weights),
+                transform="rank",
+                xp=xp,
+            )
+        )
+        dense = np.zeros((grid.shape[0], 81))
+        np.add.at(
+            dense,
+            (np.arange(grid.shape[0])[:, None], np.asarray(indices)),
+            np.asarray(mapping_weights),
+        )
+        return dense
+
+    # The backends round differently, so each is given ties which are split differently.
+    assert dense_mapping_from(_split_ties(points, seed=2), jnp) == pytest.approx(
+        dense_mapping_from(_split_ties(points, seed=3), np), abs=1.0e-10
+    )
