@@ -24,6 +24,21 @@ from autoarray import exc
 """
 
 
+def value_tolerance_from(ZTZ) -> np.ndarray:
+    """
+    For each value `fnnls_cholesky` solves for, the size at or below which it counts as zero.
+
+    The diagonal of `ZTZ` sets the natural size of a value: `value * sqrt(diagonal)` does not change if the
+    units of the value do. The tolerance is therefore rounding error in that product. A single tolerance for
+    every value fails when the regularization is strong. The diagonal can then exceed 1e16, a value that has
+    just been added is correct but smaller than any fixed tolerance, and it is removed again at once. After a
+    few such steps the solver would stop, well short of the solution.
+    """
+    diagonal = np.diag(ZTZ)
+    scale = np.sqrt(np.where(diagonal > 0.0, diagonal, 1.0))
+    return 2.2204e-16 * len(diagonal) / scale
+
+
 def fnnls_cholesky(
     ZTZ,
     ZTx,
@@ -85,6 +100,7 @@ def fnnls_cholesky(
     n = np.shape(ZTZ)[0]
     epsilon = 2.2204e-16
     tolerance = epsilon * n
+    value_tolerance = value_tolerance_from(ZTZ)
     max_repetitions = 3
     no_update = 0
     loop_count = 0
@@ -152,8 +168,10 @@ def fnnls_cholesky(
         # It terminates (`P` strictly shrinks) and cannot increase the
         # objective (the surviving subspace still contains the zero vector), so
         # the outer loop receives a feasible iterate exactly as it expects.
-        while P_inorder.size and np.min(s_chol[P_inorder]) <= tolerance:
-            id_delete = np.where(s_chol[P_inorder] <= tolerance)[0]
+        while P_inorder.size and np.any(
+            s_chol[P_inorder] <= value_tolerance[P_inorder]
+        ):
+            id_delete = np.where(s_chol[P_inorder] <= value_tolerance[P_inorder])[0]
 
             k_active = choldeleteindexes_inplace(U_buffer, k_active, id_delete)
 
@@ -205,7 +223,7 @@ def fnnls_cholesky(
         s_chol[P_inorder] = _cho_solve_buffer(U_buffer, k_active, ZTx[P_inorder])
 
         P[idmax] = True
-        while np.any(P) and np.min(s_chol[P]) <= tolerance:
+        while np.any(P) and np.any(s_chol[P] <= value_tolerance[P]):
             s_chol, d, P, P_inorder, k_active = fix_constraint_cholesky(
                 ZTx=ZTx,
                 s_chol=s_chol,
@@ -214,7 +232,7 @@ def fnnls_cholesky(
                 P_inorder=P_inorder,
                 U_buffer=U_buffer,
                 k_active=k_active,
-                tolerance=tolerance,
+                tolerance=value_tolerance,
             )
 
             loop_count2 += 1
@@ -284,6 +302,8 @@ def fix_constraint_cholesky(ZTx, s_chol, d, P, P_inorder, U_buffer, k_active, to
         3. Solving the lstsq by using the new Cholesky factorisation.
     As some solutions are taken out from the passive set, the Cholesky factorisation needs to be
             updated in place by `choldeleteindexes_inplace` from cholesky_funcs.
+
+    `tolerance` is one number, or one for each value (see `value_tolerance_from`).
     """
     q = P * (s_chol <= tolerance)
     alpha = np.min(d[q] / (d[q] - s_chol[q]))
@@ -291,7 +311,7 @@ def fix_constraint_cholesky(ZTx, s_chol, d, P, P_inorder, U_buffer, k_active, to
     # set d as close to s as possible while maintaining non-negativity
     d = d + alpha * (s_chol - d)
 
-    id_delete = np.where(d[P_inorder] <= tolerance)[0]
+    id_delete = np.where((d <= tolerance)[P_inorder])[0]
 
     # update the Cholesky factorisation
 
