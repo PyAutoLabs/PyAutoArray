@@ -309,6 +309,10 @@ class MaternKernel(AbstractRegularization):
             ``None`` (default) uses the historical value 1e-8 — behaviour is identical
             to not having this parameter (it is a fixed setting, not a free model
             parameter, hence the ``None`` default).
+            It is used only where the regularization matrix ``H = C^-1`` is formed: an inversion whose regularized
+            objects all have a covariance matrix reconstructs the source and computes the evidence without it (see
+            ``autoarray.inversion.inversion.kernel_covariance``). A joint inversion of
+            many datasets does form it, so its evidence depends on the jitter.
         jitter_relative
             If ``True`` the jitter is applied *relative* to each pixel's own variance
             (``C_ii *= 1 + jitter``) rather than as a fixed absolute ``jitter * I``.
@@ -349,6 +353,23 @@ class MaternKernel(AbstractRegularization):
         The regularization weights.
         """
         return self.coefficient * xp.ones(linear_obj.params)
+
+    has_covariance_matrix = True
+
+    def covariance_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the covariance matrix `C / coefficient` of the source pixels, with no jitter on its diagonal: see
+        `AbstractRegularization.covariance_matrix_from`.
+        """
+        covariance_matrix = matern_cov_matrix_from(
+            scale=self.scale,
+            pixel_points=regularization_mesh_grid_from(linear_obj).array,
+            nu=self.nu,
+            jitter=0.0,
+            xp=xp,
+        )
+
+        return covariance_matrix / self.coefficient
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """

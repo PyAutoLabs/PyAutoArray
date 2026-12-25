@@ -251,6 +251,30 @@ class AbstractRegularization:
 
         return 1e-8 * xp.ones(int(linear_obj.params))
 
+    has_covariance_matrix = False
+    """
+    Whether `covariance_matrix_from` returns the inverse of this scheme's regularization matrix.
+    """
+
+    def covariance_matrix_from(
+        self, linear_obj: LinearObj, xp=np
+    ) -> Optional[np.ndarray]:
+        """
+        Returns the covariance matrix `C = H^-1` of a scheme which is defined by one, with no jitter on its diagonal, or
+        `None` for every other scheme.
+
+        An inversion solves for the source and computes the evidence from it directly, without forming `H` (see
+        `autoarray.inversion.inversion.kernel_covariance`).
+
+        Parameters
+        ----------
+        linear_obj
+            The linear object (e.g. a ``Mapper``) which uses this matrix to perform regularization.
+        xp
+            The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+        """
+        return None
+
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
         Returns the regularization weights of this regularization scheme.
