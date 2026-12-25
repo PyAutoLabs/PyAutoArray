@@ -1,10 +1,12 @@
 import numpy as np
+import pytest
 from scipy.spatial import Delaunay, cKDTree
 
 from autoarray.inversion.mesh.interpolator.delaunay import (
     _nearest_vertex_seed_from,
     _walk_from_seed,
     pix_indexes_delaunay_walk_from,
+    scipy_delaunay_matern,
     scipy_delaunay_tri_only,
 )
 
@@ -315,3 +317,53 @@ def test__walk_locator__shapes_and_dtypes_on_an_odd_query_count():
         np.sort(simplices_padded[simplex_indexes[inside]], axis=1)
         == np.sort(mappings[inside], axis=1)
     ).all()
+
+
+def _rotated_lattice(pixels, half_width, angle):
+    axis = np.linspace(-half_width, half_width, pixels)
+    y, x = np.meshgrid(axis, axis, indexing="ij")
+    c, s = np.cos(angle), np.sin(angle)
+    return np.stack([y.ravel(), x.ravel()], axis=1) @ np.array([[c, -s], [s, c]])
+
+
+def _assert_numpy_mappings_match_walk(points, query):
+    """The mappings of the NumPy path have the same hull membership and nearest
+    vertices as the walk which the JAX path uses."""
+    mappings = scipy_delaunay_matern(points, query)[2]
+    walk = _locate(query, points)
+    outside = walk[:, 1] < 0
+
+    assert outside.any()
+    assert ((mappings[:, 1] < 0) == outside).all()
+    assert (mappings[outside] == walk[outside]).all()
+
+
+@pytest.mark.parametrize("angle", [0.0, 0.3, 0.7])
+def test__outside_hull__equally_near_vertices__lowest_index(angle):
+    points = _rotated_lattice(pixels=5, half_width=1.0, angle=angle)
+
+    # Points beyond one side of the lattice, midway between two of its vertices.
+    side = _rotated_lattice(pixels=5, half_width=1.0, angle=0.0)
+    query = 0.5 * (side[20:24] + side[21:25]) + np.array([0.5, 0.0])
+    c, s = np.cos(angle), np.sin(angle)
+    query = query @ np.array([[c, -s], [s, c]])
+
+    mappings = scipy_delaunay_matern(points, query)[2]
+
+    assert (mappings[:, 0] == np.arange(20, 24)).all()
+    assert (mappings[:, 1:] == -1).all()
+
+    # A larger set of points, most of which are ties.
+    _assert_numpy_mappings_match_walk(
+        points, _rotated_lattice(pixels=41, half_width=2.0, angle=angle)
+    )
+
+
+def test__points_on_edge_of_hull__numpy_mappings_match_walk():
+    offset = np.array([1.0, 0.7])
+    points = _rotated_lattice(pixels=20, half_width=1.0, angle=0.3) + offset
+    query = _rotated_lattice(pixels=77, half_width=1.0, angle=0.3) + offset
+
+    query = np.concatenate([query, 2.0 * (points - offset) + offset])
+
+    _assert_numpy_mappings_match_walk(points, query)
