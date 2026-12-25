@@ -25,6 +25,7 @@ from autoarray.inversion.mesh.interpolator.delaunay import (
     barycentric_dual_area_from,
     pix_indexes_delaunay_walk_from,
     pix_indexes_for_sub_slim_index_delaunay_from,
+    simplex_indexes_from,
 )
 from autoarray.inversion.regularization.regularization_util import (
     split_points_from,
@@ -1041,7 +1042,7 @@ def sibson_mappings_weights_from(
     simplices_padded[:simplex_count] = triangle.simplices.astype(np.int32)
     neighbors_padded[:simplex_count] = triangle.neighbors.astype(np.int32)
 
-    simplex_indexes = triangle.find_simplex(query_points_np).astype(np.int32)
+    simplex_indexes = simplex_indexes_from(triangle, query_points_np)
     delaunay_mappings = pix_indexes_for_sub_slim_index_delaunay_from(
         data_grid=query_points_np,
         simplex_index_for_sub_slim_index=simplex_indexes,
@@ -1083,7 +1084,7 @@ def scipy_delaunay_nn(
     neighbors_padded[:simplex_count] = triangle.neighbors.astype(np.int32)
 
     def mappings_weights_for(query_points):
-        simplex_indexes = triangle.find_simplex(query_points).astype(np.int32)
+        simplex_indexes = simplex_indexes_from(triangle, query_points)
         delaunay_mappings = pix_indexes_for_sub_slim_index_delaunay_from(
             data_grid=query_points,
             simplex_index_for_sub_slim_index=simplex_indexes,

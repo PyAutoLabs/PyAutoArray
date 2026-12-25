@@ -34,7 +34,7 @@ def scipy_delaunay(points_np, query_points_np, areas_factor):
     simplices_padded[: simplices.shape[0]] = simplices
 
     # ---------- find_simplex for source plane data grid ----------
-    simplex_idx = tri.find_simplex(query_points_np).astype(np.int32)  # (Q,)
+    simplex_idx = simplex_indexes_from(tri, query_points_np)  # (Q,)
 
     mappings = pix_indexes_for_sub_slim_index_delaunay_from(
         data_grid=query_points_np,
@@ -60,7 +60,7 @@ def scipy_delaunay(points_np, query_points_np, areas_factor):
     )
 
     # ---------- find_simplex for split cross points ----------
-    split_points_idx = tri.find_simplex(split_points)
+    split_points_idx = simplex_indexes_from(tri, split_points)
 
     splitted_mappings = pix_indexes_for_sub_slim_index_delaunay_from(
         data_grid=split_points,
@@ -86,6 +86,13 @@ DELAUNAY_LOCATE_CHUNK = 1024
 # slivers) falls back to its nearest-vertex mapping, the outside-hull
 # convention.
 DELAUNAY_WALK_STEPS = 128
+
+# Mesh vertices whose squared distances to a point agree to this relative
+# tolerance are equally near to it, and the one with the lowest index is used.
+# On symmetric grids the distances of a tie differ by rounding (~1e-14), which is
+# not the same on NumPy, on JAX and inside `jax.jit`, so comparing them exactly
+# does not give the same vertex. Points which are not tied are unaffected.
+DELAUNAY_TIE_TOLERANCE = 1.0e-12
 
 
 def scipy_delaunay_tri_only(points_np):
@@ -185,8 +192,10 @@ def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE
     """Nearest mesh vertex of every query point — the visibility walk's start.
 
     Returns a ``(Q,)`` int32 array of vertex indices (a brute-force distance
-    ``argmin``, exact and tie-broken by lowest index, matching what
-    ``cKDTree(points).query`` returns away from exact ties).
+    search). Of the vertices which are equally near, to a relative tolerance of
+    ``DELAUNAY_TIE_TOLERANCE``, the one with the lowest index is returned. This
+    is the tie-breaking rule of both backends: ``nearest_vertex_kdtree_from``
+    uses this function for its ties.
 
     The ``(Q, N)`` squared-distance intermediate is the only large temporary
     in point location, so on the JAX path the queries are processed in
@@ -199,7 +208,9 @@ def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE
 
     def argmin_chunk(q_chunk):
         d2 = ((q_chunk[:, None, :] - points[None, :, :]) ** 2).sum(-1)
-        return xp.argmin(d2, axis=1).astype(xp.int32)
+        nearest = d2.min(axis=1, keepdims=True) * (1.0 + DELAUNAY_TIE_TOLERANCE)
+        # `argmax` of booleans is the first `True`, i.e. the lowest index.
+        return xp.argmax(d2 <= nearest, axis=1).astype(xp.int32)
 
     if xp is np:
         return argmin_chunk(query_points)
@@ -213,6 +224,61 @@ def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE
     )
     seed = jax.lax.map(argmin_chunk, q_padded.reshape(-1, chunk, 2))
     return seed.reshape(-1)[:Q]
+
+
+def nearest_vertex_kdtree_from(query_points, points):
+    """The NumPy path's equal of :func:`_nearest_vertex_seed_from`, via a KDTree.
+
+    A KDTree returns an arbitrary one of several equally near vertices, so the
+    (rare) tied points are passed to :func:`_nearest_vertex_seed_from`, which
+    has the tie-breaking rule that the JAX path uses. All other points keep the
+    vertex which the KDTree returns.
+    """
+    from scipy.spatial import cKDTree
+
+    distances, indexes = cKDTree(points).query(query_points, k=2)
+    nearest = indexes[:, 0].astype(np.int32)
+
+    # Wider than the tolerance of the rule, so rounding here cannot miss a tie.
+    tied = distances[:, 1] <= distances[:, 0] * (1.0 + 10.0 * DELAUNAY_TIE_TOLERANCE)
+    if tied.any():
+        nearest[tied] = _nearest_vertex_seed_from(query_points[tied], points)
+
+    return nearest
+
+
+def simplex_indexes_from(tri, query_points):
+    """The simplex of a ``scipy.spatial.Delaunay`` which contains each query
+    point, or -1 outside the convex hull, as a ``(Q,)`` int32 array.
+
+    ``find_simplex`` and the walk of the JAX path have different rounding
+    tolerances, so for a point on the edge of the hull one can return a simplex
+    and the other -1. The points which ``find_simplex`` puts outside the hull
+    but within rounding of a simplex are therefore passed to the walk, starting
+    from that simplex, and the walk decides, as it does on JAX.
+    """
+    simplex_indexes = tri.find_simplex(query_points).astype(np.int32)
+
+    outside = np.where(simplex_indexes < 0)[0]
+    if outside.size == 0:
+        return simplex_indexes
+
+    # Much wider than the walk's tolerance (1e-12), so it only selects candidates.
+    nearby = tri.find_simplex(query_points[outside], tol=1.0e-9).astype(np.int32)
+    outside, nearby = outside[nearby >= 0], nearby[nearby >= 0]
+    if outside.size == 0:
+        return simplex_indexes
+
+    current, inside, _ = _walk_from_seed(
+        query_points=query_points[outside],
+        seed=np.arange(outside.size),
+        points=tri.points,
+        simplices_padded=tri.simplices,
+        simplex_neighbors=tri.neighbors,
+        vertex_simplex=nearby,
+    )
+    simplex_indexes[outside[inside]] = current[inside]
+    return simplex_indexes
 
 
 def _walk_from_seed(
@@ -577,11 +643,9 @@ def pix_indexes_for_sub_slim_index_delaunay_from(
     # Case 2: Outside → KDTree NN
     # ---------------------------
     if outside_mask.any():
-        from scipy.spatial import cKDTree
-
-        tree = cKDTree(delaunay_points)
-        _, idx = tree.query(data_grid[outside_mask], k=1)
-        out[outside_mask, 0] = idx.astype(np.int32)
+        out[outside_mask, 0] = nearest_vertex_kdtree_from(
+            query_points=data_grid[outside_mask], points=delaunay_points
+        )
 
     out = out.astype(np.int32)
 
@@ -618,7 +682,7 @@ def scipy_delaunay_matern(points_np, query_points_np):
     simplices_padded[: simplices.shape[0]] = simplices
 
     # --- find_simplex for query points ---
-    simplex_idx = tri.find_simplex(query_points_np).astype(np.int32)  # (Q,)
+    simplex_idx = simplex_indexes_from(tri, query_points_np)  # (Q,)
 
     mappings = pix_indexes_for_sub_slim_index_delaunay_from(
         data_grid=query_points_np,
