@@ -526,14 +526,14 @@ def test__factor_published_is_the_fallback_solve_s__when_a_memo_seed_raises():
     calls = []
 
     def _raise_first(
-        ZTZ, ZTx, P_initial=np.zeros(0, dtype=int), stats=None, factor=None
+        ZTZ, ZTx, P_initial=np.zeros(0, dtype=int), stats=None, factor=None, **kwargs
     ):
         calls.append(P_initial)
 
         if len(calls) == 1:
             raise np.linalg.LinAlgError("forced failure of the seeded attempt")
 
-        return original(ZTZ, ZTx, P_initial, stats=stats, factor=factor)
+        return original(ZTZ, ZTx, P_initial, stats=stats, factor=factor, **kwargs)
 
     factor = {}
 

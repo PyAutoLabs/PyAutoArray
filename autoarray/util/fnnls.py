@@ -1,6 +1,6 @@
 import numpy as np
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from autoarray.util.cholesky_funcs import (
     _cho_solve_buffer,
@@ -24,12 +24,140 @@ from autoarray import exc
 """
 
 
+class InitialPassiveSet(NamedTuple):
+    """
+    The starting point `initial_passive_set_from` hands to `fnnls_cholesky`.
+
+    `passive_set` is the set to start from, as indices in ascending order if the guess was given as indices
+    and as a boolean mask otherwise. `guess` is the set it was improved from, as a boolean mask, and
+    `factor` the upper Cholesky factor of the matrix restricted to `passive_set` in index order, or `None`
+    if that set has not been factorised.
+    """
+
+    passive_set: np.ndarray
+    guess: np.ndarray
+    factor: Optional[np.ndarray]
+
+
+def _solve_on_set(ZTZ, ZTx, passive):
+    """
+    The unconstrained solution restricted to the values in `passive` (zero elsewhere) and the upper Cholesky
+    factor it came from, or `(None, None)` if the restricted matrix is not positive definite to working
+    precision.
+    """
+    from scipy.linalg import lapack
+
+    index = np.flatnonzero(passive)
+    if index.size == 0:
+        return None, None
+
+    restricted = ZTZ if index.size == len(ZTx) else ZTZ[np.ix_(index, index)]
+    lower, info = lapack.dpotrf(restricted, lower=1, clean=1)
+    if info != 0:
+        return None, None
+    solution = np.zeros(len(ZTx))
+    solution[index] = lapack.dpotrs(lower, ZTx[index], lower=1)[0]
+    if not np.all(np.isfinite(solution)):
+        return None, None
+    return solution, lower.T
+
+
+def initial_passive_set_from(
+    ZTZ, ZTx, guess=None, stop_at=None, max_rises=3, max_solves=20
+) -> InitialPassiveSet:
+    """
+    A starting passive set for `fnnls_cholesky`, improved from a guess.
+
+    `fnnls_cholesky` corrects one value per iteration. When hundreds of values of its starting set are wrong,
+    which is usual when linear light profiles and a pixelization are solved for together, those iterations
+    are most of a likelihood evaluation. This function instead moves every value on the wrong side at once (a
+    negative value in the passive set, or a positive gradient outside it) and solves again.
+
+    It stops once `stop_at` or fewer values are wrong, because `fnnls_cholesky` corrects those faster than
+    another full factorisation, and passes on the factor it has already made. A guess that is good enough is
+    therefore returned unchanged at almost no cost. Moving every value at once is not guaranteed to converge,
+    so it also stops when the number of wrong values has failed to fall `max_rises` times, or after
+    `max_solves` solves. The set is only a starting point: `fnnls_cholesky` corrects whatever is still wrong,
+    so the solution does not depend on it.
+
+    Parameters
+    ----------
+    ZTZ
+        The matrix of the normal equations (for an inversion, the curvature plus regularization matrix).
+    ZTx
+        The vector of the normal equations (for an inversion, the data vector).
+    guess
+        The set to improve, as a boolean mask or an array of indices. If omitted, the sign of the
+        unconstrained solution.
+    stop_at
+        The number of wrong values at or below which the set is returned. If omitted, 20 when starting from
+        the unconstrained solution and 40 when improving a guess, the best of the values timed on Delaunay
+        imaging systems of about 1300 values.
+    max_rises
+        How many times the number of wrong values may fail to fall.
+    max_solves
+        The maximum number of factorisations, not counting the unconstrained solution.
+    """
+    ZTZ = np.asarray(ZTZ, dtype=float)
+    ZTx = np.asarray(ZTx, dtype=float)
+
+    if stop_at is None:
+        stop_at = 20 if guess is None else 40
+
+    as_indexes = guess is not None and np.asarray(guess).dtype != bool
+
+    if guess is None:
+        solution, factor = _solve_on_set(ZTZ, ZTx, np.ones(len(ZTx), dtype=bool))
+        if solution is None:
+            solution = np.linalg.solve(ZTZ, ZTx)
+        guess = solution > 0
+        if np.all(guess):
+            return InitialPassiveSet(guess, guess, factor)
+    else:
+        indexes_or_mask = np.asarray(guess)
+        guess = np.zeros(len(ZTx), dtype=bool)
+        guess[indexes_or_mask] = True
+
+    passive, factor = guess, None
+    gradient_tolerance = 1.0e-12 * np.max(np.abs(ZTx), initial=0.0)
+    previous_count = len(ZTx) + 1
+    rises = 0
+
+    for _ in range(max_solves):
+        solution, factor = _solve_on_set(ZTZ, ZTx, passive)
+        if solution is None:
+            # Rounding can make a nearly singular set fail to factorise. The guess
+            # is where `fnnls_cholesky` would have started without this function.
+            passive = guess
+            break
+
+        wrong = np.where(
+            passive, solution <= 0, ZTx - ZTZ @ solution > gradient_tolerance
+        )
+        wrong_count = np.count_nonzero(wrong)
+        if wrong_count <= stop_at:
+            break
+
+        rises += wrong_count >= previous_count
+        if rises >= max_rises:
+            passive, factor = passive & (solution > 0), None
+            break
+        previous_count = wrong_count
+        passive, factor = passive ^ wrong, None
+
+    if as_indexes:
+        passive = np.flatnonzero(passive)
+
+    return InitialPassiveSet(passive, guess, factor)
+
+
 def fnnls_cholesky(
     ZTZ,
     ZTx,
     P_initial=np.zeros(0, dtype=int),
     stats: Optional[dict] = None,
     factor: Optional[dict] = None,
+    P_initial_factor=None,
 ):
     """
     Similar to fnnls, but use solving the lstsq problem by updating Cholesky factorisation.
@@ -65,6 +193,10 @@ def fnnls_cholesky(
 
         Like `stats` this is purely observational: nothing in the solve reads `factor`
         and the returned solution is byte-identical whether or not it is passed.
+    P_initial_factor
+        The upper Cholesky factor of `ZTZ` restricted to `P_initial` in index order, if the caller already
+        has it (see `initial_passive_set_from`). `P_initial` must then be a boolean mask or in
+        ascending order. If omitted it is computed here.
     """
     from scipy import linalg as slg
 
@@ -130,7 +262,9 @@ def fnnls_cholesky(
         # `slg.solve` here and the first outer iteration threw the result away
         # to rebuild the whole factor from scratch -- an O(k^3) factorisation
         # of ~1000 columns on every likelihood evaluation.
-        U = slg.cholesky(ZTZ[P_inorder][:, P_inorder])
+        U = P_initial_factor
+        if U is None:
+            U = slg.cholesky(ZTZ[P_inorder][:, P_inorder])
         k_active = U.shape[0]
         U_buffer[:k_active, :k_active] = U
 
