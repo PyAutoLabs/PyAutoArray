@@ -18,7 +18,7 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
-        jitter_relative: bool = False,
+        jitter_relative: bool = True,
         power: float = 1.0,
     ):
         """
@@ -67,8 +67,9 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
             The small value added to the covariance diagonal for numerical stability. ``None`` (default) uses the
             historical value 1e-8.
         jitter_relative
-            If ``True`` the jitter is applied *relative* to each pixel's own variance (``C_ii *= 1 + jitter``)
-            rather than as a fixed absolute ``jitter * I``. See :func:`apply_jitter`.
+            If ``True`` (default) the jitter is applied *relative* to each pixel's own variance
+            (``C_ii *= 1 + jitter``). ``False`` adds a fixed absolute ``jitter * I``, which was the default of
+            earlier versions. See ``MaternAdaptKernel`` and :func:`apply_jitter`.
         power
             The exponent the interpolated coefficient is raised to, so the coefficient enters the regularization
             matrix at the power ``2 * power``. The default ``1.0`` is the ``Constant`` convention; ``2.0`` is the
