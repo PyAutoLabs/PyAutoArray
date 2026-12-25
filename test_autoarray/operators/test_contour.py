@@ -76,3 +76,24 @@ def test__contour_array__pixels_containing_points_use_origin_of_grid():
     )
 
     assert (contour.contour_array == np.invert(np.array(mask))).all()
+
+
+@pytest.mark.parametrize("as_ndarray", [False, True])
+def test__hull(as_ndarray):
+    values = np.array([(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 2.0), (0.5, 0.5)])
+
+    contour = aa.Grid2DContour(
+        grid=values if as_ndarray else aa.Grid2DIrregular(values=values),
+        pixel_scales=(1.0, 1.0),
+        shape_native=(3, 3),
+    )
+
+    hull = contour.hull
+
+    # (0.5, 0.5) is inside the hull, on the line between (0.0, 1.0) and (1.0, 0.0).
+    assert {tuple(point) for point in hull} == {
+        (0.0, 0.0),
+        (0.0, 1.0),
+        (1.0, 0.0),
+        (1.0, 2.0),
+    }
