@@ -113,6 +113,7 @@ def adaptive_pixel_signal_sums_from(
     slim_index_for_sub_slim_index: np.ndarray,
     adapt_data: np.ndarray,
     exclude_zero_weight_mappings: bool,
+    zero_weight_tolerance: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     The summed weighted adapt-data signal and the number of counted mapping entries in every pixelization pixel,
@@ -143,6 +144,8 @@ def adaptive_pixel_signal_sums_from(
         The adapt image whose values are summed.
     exclude_zero_weight_mappings
         Whether entries with a zero weight are skipped (Delaunay interpolators, PyAutoArray#627).
+    zero_weight_tolerance
+        The largest absolute weight treated as zero when `exclude_zero_weight_mappings` is `True`.
 
     Returns
     -------
@@ -162,7 +165,7 @@ def adaptive_pixel_signal_sums_from(
 
             weight = pixel_weights[sub_index, mapping_index]
 
-            if exclude_zero_weight_mappings and weight == 0.0:
+            if exclude_zero_weight_mappings and abs(weight) <= zero_weight_tolerance:
                 continue
 
             pixel_signals[pix] += data_value * weight

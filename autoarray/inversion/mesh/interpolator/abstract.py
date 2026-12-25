@@ -8,6 +8,9 @@ class AbstractInterpolator:
     # zero-weight entries are arbitrary duplicates from the triangle choice (PyAutoArray#627).
     exclude_zero_weight_mappings = False
 
+    # The largest absolute weight treated as zero by `exclude_zero_weight_mappings`.
+    zero_weight_tolerance = 0.0
+
     def __init__(
         self,
         mesh,

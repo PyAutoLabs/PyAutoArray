@@ -60,6 +60,7 @@ from autonerves import cached_property
 from autoarray import numba_util
 
 from autoarray.inversion.mesh.interpolator.abstract import AbstractInterpolator
+from autoarray.util.lazy_jit import lazy_jit
 
 
 def forward_interp(xp, yp, x):
@@ -183,6 +184,40 @@ def _norm_cdf(t, xp):
     return 0.5 * (1.0 + erf(t / _SQRT2))
 
 
+# Scaled coordinates (standard deviation of order one) closer than this are tied in the rank CDF. Rounding separates
+# coordinates which should be equal by up to ~1e-15, and distinct traced coordinates are very rarely this close.
+_RANK_CDF_TIE_TOLERANCE: float = 1.0e-12
+
+
+def _tied_coordinates_shared_from(sorted_coordinates, xp=np):
+    """
+    The sorted (N,) coordinates of one axis, with every point of a tie block moved
+    to one shared coordinate just below the block.
+
+    Points are tied if they are within ``_RANK_CDF_TIE_TOLERANCE`` of each other.
+    The shared coordinate is that tolerance below the lowest of them, so a query
+    which rounding places at either side of the block is above it. Points which
+    are not tied are unchanged bit-for-bit.
+    """
+    first = xp.searchsorted(
+        sorted_coordinates, sorted_coordinates - _RANK_CDF_TIE_TOLERANCE, side="left"
+    )
+    last = (
+        xp.searchsorted(
+            sorted_coordinates,
+            sorted_coordinates + _RANK_CDF_TIE_TOLERANCE,
+            side="right",
+        )
+        - 1
+    )
+
+    return xp.where(
+        last > first,
+        sorted_coordinates[first] - _RANK_CDF_TIE_TOLERANCE,
+        sorted_coordinates,
+    )
+
+
 def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
     """
     Build the per-axis empirical rank-CDF transform pair (the ``Bilinear``
@@ -199,6 +234,15 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
     tie-break and of the input ordering (PyAutoArray#552). The unweighted
     branch keeps its historical rank staircase (ranks are the same whichever
     tied point is picked, so it was never backend-dependent).
+
+    Ties can be split by rounding. A lens which is symmetric about a grid axis
+    ties mirrored pixels, and border relocation then separates a few of them by
+    ~1e-16, not the same ones in every backend. The CDF would step by a whole
+    point's weight across that gap, so coordinates within
+    ``_RANK_CDF_TIE_TOLERANCE`` of each other are first put back on one shared
+    coordinate (PyAutoArray#781). Coordinates which are not tied are unchanged
+    bit-for-bit.
+
     Recovered from the pre-consolidation implementation (PR #402 deleted it
     when the kernel CDF took the plain class names); see the module
     docstring for the gradient trade-off versus the kernel CDF.
@@ -230,6 +274,13 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
         t = xp.take_along_axis(t, sdx, axis=0)
         t = xp.cumsum(t, axis=0)
 
+    highest = sort_points[-1:] + _RANK_CDF_TIE_TOLERANCE
+    sort_points = xp.stack(
+        [_tied_coordinates_shared_from(sort_points[:, d], xp=xp) for d in range(2)],
+        axis=1,
+    )
+
+    if mesh_weight_map is not None:
         # Tied coordinates: every point of a tie block takes the block's final
         # cumulative weight -- the right-continuous empirical CDF -- so the
         # transform is a function of the point multiset only. Without this the
@@ -251,14 +302,44 @@ def create_transforms_rank(traced_points, mesh_weight_map=None, xp=np):
             axis=1,
         )
 
+    # The points of the uppermost tie block are above its shared coordinate, but
+    # not outside the CDF, so the forward table ends at the highest traced point.
+    forward_points = xp.concatenate([sort_points, highest])
+    forward_t = xp.concatenate([t, t[-1:]])
+
     if xp.__name__.startswith("jax"):
-        transform = partial(forward_interp, sort_points, t)
+        transform = partial(forward_interp, forward_points, forward_t)
         inv_transform = partial(reverse_interp, t, sort_points)
         return transform, inv_transform
 
-    transform = partial(forward_interp_np, sort_points, t)
+    transform = partial(forward_interp_np, forward_points, forward_t)
     inv_transform = partial(reverse_interp_np, t, sort_points)
     return transform, inv_transform
+
+
+@lazy_jit(static_argnames=("block_size",))
+def _kernel_cdf_blocked(q, points, w, h, block_size):
+    """
+    The un-normalised kernel CDF of ``create_transforms`` at the (M, 2) coordinates ``q`` on the JAX path, evaluated
+    in blocks of ``block_size`` rows to bound the memory.
+
+    A module-level function whose arrays are all arguments, so that an eager call (``Analysis.fit_for_visualization``)
+    reuses its compiled loop (see ``autoarray.util.lazy_jit.lazy_jit``).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def F_raw_block(q_block):
+        t = (q_block[:, None, :] - points[None, :, :]) / h[None, None, :]
+        return jnp.sum(w[None, :, None] * _norm_cdf(t, jnp), axis=1)
+
+    M = q.shape[0]
+    n_blocks = -(-M // block_size)
+    pad = n_blocks * block_size - M
+    q_padded = jnp.pad(q, ((0, pad), (0, 0)))
+    blocks = q_padded.reshape(n_blocks, block_size, 2)
+    out = jax.lax.map(F_raw_block, blocks)
+    return out.reshape(n_blocks * block_size, 2)[:M]
 
 
 def create_transforms(
@@ -309,28 +390,18 @@ def create_transforms(
     span = hi - lo
     h = bandwidth * span / mesh_pixels
 
-    def F_raw_block(q_block):
-        t = (q_block[:, None, :] - points[None, :, :]) / h[None, None, :]
-        return xp.sum(w[None, :, None] * _norm_cdf(t, xp), axis=1)
-
     if xp.__name__.startswith("jax"):
 
         def F_raw(q):
-            import jax
-
-            M = q.shape[0]
-            n_blocks = -(-M // KERNEL_FORWARD_BLOCK)
-            pad = n_blocks * KERNEL_FORWARD_BLOCK - M
-            q_padded = xp.pad(q, ((0, pad), (0, 0)))
-            blocks = q_padded.reshape(n_blocks, KERNEL_FORWARD_BLOCK, 2)
-            out = jax.lax.map(F_raw_block, blocks)
-            return out.reshape(n_blocks * KERNEL_FORWARD_BLOCK, 2)[:M]
+            return _kernel_cdf_blocked(
+                q=q, points=points, w=w, h=h, block_size=KERNEL_FORWARD_BLOCK
+            )
 
     else:
         # numpy fast path: per-dimension sorted points + weight prefix sums,
         # evaluated by the windowed numba kernel. Same values as the blocked
-        # broadcast above to ~1e-13; that implementation stays as the JAX
-        # branch and the differentiable reference.
+        # broadcast of `_kernel_cdf_blocked` to ~1e-13; that implementation stays
+        # as the JAX branch and the differentiable reference.
         _p_sorted = []
         _w_sorted = []
         _w_prefix = []
@@ -801,8 +872,17 @@ class InterpolatorRectangular(AbstractInterpolator):
         bandwidth: float = KERNEL_CDF_DEFAULT_BANDWIDTH,
         n_knots: int = KERNEL_CDF_DEFAULT_KNOTS,
         transform: str = "kernel",
+        reference: Optional["InterpolatorRectangular"] = None,
         xp=np,
     ):
+        """
+        Parameters
+        ----------
+        reference
+            The interpolator of the dataset whose mesh is used, if this dataset maps onto a mesh shared with others
+            (see `RectangularSharedMesh`). The transform is then computed from the reference's `data_grid`, and only
+            the coordinates which are mapped are this dataset's own. If `None`, the mesh is built from `data_grid`.
+        """
         super().__init__(
             mesh=mesh,
             mesh_grid=mesh_grid,
@@ -814,9 +894,13 @@ class InterpolatorRectangular(AbstractInterpolator):
         self.bandwidth = bandwidth
         self.n_knots = n_knots
         self.transform = transform
+        self.reference = reference
 
     @cached_property
     def mesh_geometry(self):
+        if self.reference is not None:
+            return self.reference.mesh_geometry
+
         from autoarray.inversion.mesh.mesh_geometry.rectangular import (
             MeshGeometryRectangular,
         )
@@ -845,16 +929,24 @@ class InterpolatorRectangular(AbstractInterpolator):
         Distances on the true pixel centres gave a lower Bayesian evidence on a test lens, so the lattice is the
         deliberate choice (PyAutoArray#667).
         """
+        if self.reference is not None:
+            return self.reference.source_plane_mesh_grid
+
         from autoarray.structures.grids.irregular_2d import Grid2DIrregular
 
         return Grid2DIrregular(values=self.mesh_geometry.node_centres)
 
     @cached_property
     def _mappings_sizes_weights(self):
+        mesh_data_grid = (
+            self.data_grid if self.reference is None else self.reference.data_grid
+        )
+
+        # Coordinates outside the range of `mesh_data_grid` are clipped to the edge of the mesh by the transform.
         mappings, weights = (
             adaptive_rectangular_mappings_weights_via_interpolation_from(
                 source_grid_size=self.mesh.shape[0],
-                data_grid=self.data_grid.array,
+                data_grid=mesh_data_grid.array,
                 data_grid_over_sampled=self.data_grid.over_sampled.array,
                 mesh_weight_map=self.mesh_weight_map,
                 bandwidth=self.bandwidth,

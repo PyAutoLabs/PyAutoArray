@@ -178,6 +178,44 @@ class AbstractMesh:
             )
         return source_plane_mesh_grid
 
+    def shared_mesh_grid_from(
+        self,
+        border_relocator: Optional[BorderRelocator],
+        source_plane_data_grid: Grid2D,
+        source_plane_mesh_grid: Optional[Grid2DIrregular],
+        adapt_data: np.ndarray = None,
+        xp=np,
+    ):
+        """
+        The mesh of a reference dataset, in the form other datasets need to map onto exactly the same pixels.
+
+        It is given to `interpolator_from` as the `source_plane_mesh_grid`, with `relocate_mesh_grid=False`.
+
+        For most meshes this is the `source_plane_mesh_grid` relocated against the reference dataset's border. The
+        rectangular meshes, which build their pixels from the data grid, override it.
+
+        Parameters
+        ----------
+        border_relocator
+            The border relocator of the reference dataset.
+        source_plane_data_grid
+            The reference dataset's (y,x) grid in the `source` reference frame.
+        source_plane_mesh_grid
+            The centres of the mesh pixels in the `source` frame, before relocation.
+        adapt_data
+            The adapt image of the reference dataset. Only the rectangular meshes which adapt to an image use it.
+        """
+        self._validate_source_plane_mesh_grid(
+            source_plane_mesh_grid=source_plane_mesh_grid
+        )
+
+        return self.relocated_mesh_grid_from(
+            border_relocator=border_relocator,
+            source_plane_data_grid=source_plane_data_grid,
+            source_plane_mesh_grid=source_plane_mesh_grid,
+            xp=xp,
+        )
+
     def interpolator_from(
         self,
         source_plane_data_grid: Grid2D,

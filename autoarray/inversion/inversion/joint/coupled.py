@@ -826,19 +826,38 @@ class InversionJointGroupCoupled(InversionJointGroup):
         ).log_det_regularization_matrix_term
 
     @property
+    def _numpy_group(self) -> "InversionJointGroupCoupled":
+        """
+        This group with its matrices converted to NumPy, for quantities which are only computed after a fit.
+        """
+        return InversionJointGroupCoupled(
+            curvature_matrix=np.asarray(self.curvature_matrix),
+            data_vector=np.asarray(self.data_vector),
+            regularization_matrix=np.asarray(self._regularization_matrix),
+            linear_obj_list=self.linear_obj_list,
+            coupling_list=[
+                coupling._replace(
+                    coefficient=float(coupling.coefficient),
+                    flux_scales=np.asarray(coupling.flux_scales),
+                )
+                for coupling in self.coupling_list
+            ],
+            settings=self.settings,
+        )
+
+    @property
     def reconstruction_covariance_matrix(self) -> np.ndarray:
         """
         The covariance matrix of the reconstruction, the inverse of `F + H + C`.
 
         As for a single dataset, the rows and columns of pixels the solver holds at zero are NaN. See
-        `AbstractInversion.reconstruction_covariance_matrix`. NumPy only.
+        `AbstractInversion.reconstruction_covariance_matrix`. Also as there, it is a post-fit diagnostic computed with
+        NumPy, to which the matrices of a JAX group are converted.
         """
         ids_to_keep = self.solve_ids_to_keep
 
         if self._xp is not np:
-            raise NotImplementedError(
-                "The covariance matrix of a joint inversion with a cross regularization is only available on NumPy."
-            )
+            return self._numpy_group.reconstruction_covariance_matrix
 
         system = (
             self._system

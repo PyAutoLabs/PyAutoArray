@@ -43,6 +43,7 @@ from .inversion.mappings.mapping import ImageRegion
 from .inversion.mappings.mapping import Mapping
 from .inversion.mesh.image_mesh.abstract import AbstractImageMesh
 from .inversion.mesh.mesh.abstract import AbstractMesh
+from .inversion.mesh.mesh.rectangular_shared import RectangularSharedMesh
 from .inversion.mesh.interpolator.rectangular import InterpolatorRectangular
 from .inversion.mesh.interpolator.delaunay import InterpolatorDelaunay
 from .inversion.mesh.interpolator.sibson import InterpolatorDelaunayNN

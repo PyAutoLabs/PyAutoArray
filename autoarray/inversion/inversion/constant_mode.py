@@ -49,6 +49,8 @@ from typing import NamedTuple, Tuple
 
 import numpy as np
 
+from autoarray.util.lazy_jit import lazy_jit
+
 Blocks = Tuple[Tuple[int, int], ...]
 
 
@@ -491,6 +493,48 @@ The largest number of exact solves `positive_only_refined_from` makes to correct
 """
 
 
+def _fixed_update_from(
+    inputs: Tuple, blocks: Blocks, fixed: np.ndarray, xp=np
+) -> Tuple[np.ndarray, bool]:
+    """
+    One pass of `positive_only_refined_from`: the updated mask of the parameters held at zero and whether it changed.
+    """
+    solution, gradient, tolerance = solution_with_fixed_from(
+        *inputs, blocks=blocks, fixed=fixed, xp=xp
+    )
+
+    negative = ~fixed & (solution < -_tolerance_from(solution, blocks=blocks, xp=xp))
+    release = fixed & (gradient > tolerance) & ~xp.any(negative)
+
+    return (fixed | negative) & ~release, xp.any(negative | release)
+
+
+@lazy_jit(static_argnames=("blocks", "passes_max"))
+def _fixed_from_while_loop(inputs: Tuple, blocks: Blocks, fixed, passes_max: int):
+    """
+    The passes of `positive_only_refined_from` on the JAX path, which return the final mask.
+
+    A module-level function whose arrays are all arguments, so that an eager solve (`Analysis.fit_for_visualization`)
+    reuses its compiled loop (see `autoarray.util.lazy_jit.lazy_jit`).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def body(carry):
+        fixed, _, passes = carry
+        fixed, changed = _fixed_update_from(
+            inputs=inputs, blocks=blocks, fixed=fixed, xp=jnp
+        )
+        return fixed, changed, passes + 1
+
+    fixed, _, _ = jax.lax.while_loop(
+        lambda carry: carry[1] & (carry[2] < passes_max),
+        body,
+        (fixed, jnp.asarray(True), 0),
+    )
+    return fixed
+
+
 def positive_only_refined_from(
     curvature_matrix: np.ndarray,
     regularization_matrix: np.ndarray,
@@ -513,21 +557,11 @@ def positive_only_refined_from(
     """
     inputs = (curvature_matrix, regularization_matrix, data_vector, row_sums)
 
-    def update_from(fixed, inputs):
-        solution, gradient, tolerance = solution_with_fixed_from(
-            *inputs, blocks=blocks, fixed=fixed, xp=xp
-        )
-
-        negative = ~fixed & (
-            solution < -_tolerance_from(solution, blocks=blocks, xp=xp)
-        )
-        release = fixed & (gradient > tolerance) & ~xp.any(negative)
-
-        return (fixed | negative) & ~release, xp.any(negative | release)
-
     if xp is np:
         for _ in range(ACTIVE_SET_PASSES_MAX):
-            fixed_new, changed = update_from(fixed=fixed, inputs=inputs)
+            fixed_new, changed = _fixed_update_from(
+                inputs=inputs, blocks=blocks, fixed=fixed
+            )
 
             if not changed:
                 break
@@ -537,17 +571,11 @@ def positive_only_refined_from(
         import jax
 
         # The set is found without a gradient. The solve below, on the final set, has the exact one.
-        inputs_static = jax.lax.stop_gradient(inputs)
-
-        def body(carry):
-            fixed, _, passes = carry
-            fixed, changed = update_from(fixed=fixed, inputs=inputs_static)
-            return fixed, changed, passes + 1
-
-        fixed, _, _ = jax.lax.while_loop(
-            lambda carry: carry[1] & (carry[2] < ACTIVE_SET_PASSES_MAX),
-            body,
-            (jax.lax.stop_gradient(fixed), xp.asarray(True), 0),
+        fixed = _fixed_from_while_loop(
+            inputs=jax.lax.stop_gradient(inputs),
+            blocks=blocks,
+            fixed=jax.lax.stop_gradient(fixed),
+            passes_max=ACTIVE_SET_PASSES_MAX,
         )
 
     solution, _, _ = solution_with_fixed_from(

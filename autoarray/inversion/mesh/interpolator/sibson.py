@@ -1321,6 +1321,10 @@ class InterpolatorDelaunayNN(InterpolatorDelaunay):
     changes the triangulation.
     """
 
+    # Sibson weights have their rounding errors set to exactly zero already (`SIBSON_ZERO_AREA_TOLERANCE`), and
+    # genuine ones do fall below the barycentric tolerance, as they reach zero smoothly.
+    zero_weight_tolerance = 0.0
+
     @cached_property
     def delaunay(self):
         kwargs = {
