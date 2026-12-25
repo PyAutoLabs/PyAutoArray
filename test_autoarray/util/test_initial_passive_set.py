@@ -78,6 +78,43 @@ def test__guess__good_enough_is_returned_unchanged__mask_or_indices():
         assert np.array_equal(start.guess, solved)
 
 
+def test__guess__good_enough__keeps_its_order_and_its_factor_matches():
+    ZTZ, ZTx = _system(0)
+    solved = np.flatnonzero(fnnls.fnnls_cholesky(ZTZ, ZTx) > 0)
+    guess = np.random.default_rng(0).permutation(solved)
+    ZTZ_before = ZTZ.copy()
+
+    start = fnnls.initial_passive_set_from(ZTZ, ZTx, guess=guess)
+
+    assert np.array_equal(start.passive_set, guess)
+    assert start.factor.T @ start.factor == pytest.approx(
+        ZTZ[np.ix_(guess, guess)], rel=1.0e-10, abs=1.0e-10
+    )
+    assert np.array_equal(ZTZ, ZTZ_before)
+    assert fnnls.fnnls_cholesky(
+        ZTZ, ZTx, P_initial=start.passive_set, P_initial_factor=start.factor
+    ) == pytest.approx(fnnls.fnnls_cholesky(ZTZ, ZTx), rel=1.0e-8, abs=1.0e-9)
+
+
+def test__guess__does_not_factorise__is_returned_in_its_order():
+    ZTZ = np.array([[1.0, 2.0], [2.0, 1.0]])
+    guess = np.array([1, 0])
+
+    start = fnnls.initial_passive_set_from(ZTZ, np.array([1.0, 1.0]), guess=guess)
+
+    assert np.array_equal(start.passive_set, guess)
+    assert start.factor is None
+
+
+def test__whole_matrix_is_not_overwritten():
+    ZTZ, ZTx = 2.0 * np.eye(3), np.ones(3)
+
+    start = fnnls.initial_passive_set_from(ZTZ, ZTx)
+
+    assert np.all(start.passive_set)
+    assert np.array_equal(ZTZ, 2.0 * np.eye(3))
+
+
 def test__guess__empty__still_solves():
     ZTZ, ZTx = _system(0)
 

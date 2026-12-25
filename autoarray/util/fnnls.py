@@ -28,10 +28,10 @@ class InitialPassiveSet(NamedTuple):
     """
     The starting point `initial_passive_set_from` hands to `fnnls_cholesky`.
 
-    `passive_set` is the set to start from, as indices in ascending order if the guess was given as indices
-    and as a boolean mask otherwise. `guess` is the set it was improved from, as a boolean mask, and
-    `factor` the upper Cholesky factor of the matrix restricted to `passive_set` in index order, or `None`
-    if that set has not been factorised.
+    `passive_set` is the set to start from, as indices if the guess was given as indices and as a boolean
+    mask otherwise. `guess` is the set it was improved from, as a boolean mask, and `factor` the upper
+    Cholesky factor of the matrix restricted to `passive_set` in the order `passive_set` lists it (index
+    order for a mask), or `None` if that set has not been factorised.
     """
 
     passive_set: np.ndarray
@@ -41,18 +41,23 @@ class InitialPassiveSet(NamedTuple):
 
 def _solve_on_set(ZTZ, ZTx, passive):
     """
-    The unconstrained solution restricted to the values in `passive` (zero elsewhere) and the upper Cholesky
-    factor it came from, or `(None, None)` if the restricted matrix is not positive definite to working
+    The unconstrained solution restricted to the values in `passive`, a mask or an array of indices (zero
+    elsewhere), and the upper Cholesky factor it came from, whose rows follow the order of `passive`, or `(None, None)` if the restricted matrix is not positive definite to working
     precision.
     """
     from scipy.linalg import lapack
 
-    index = np.flatnonzero(passive)
+    index = np.flatnonzero(passive) if passive.dtype == bool else passive
     if index.size == 0:
         return None, None
 
-    restricted = ZTZ if index.size == len(ZTx) else ZTZ[np.ix_(index, index)]
-    lower, info = lapack.dpotrf(restricted, lower=1, clean=1)
+    whole = passive.dtype == bool and index.size == len(ZTx)
+    # Transposed, the restricted copy is in the order LAPACK works in, so it is factorised in place.
+    # Indexing rows then columns is faster than `np.ix_` at these sizes.
+    restricted = ZTZ if whole else ZTZ[index][:, index]
+    lower, info = lapack.dpotrf(
+        restricted.T, lower=1, clean=1, overwrite_a=0 if whole else 1
+    )
     if info != 0:
         return None, None
     solution = np.zeros(len(ZTx))
@@ -75,7 +80,8 @@ def initial_passive_set_from(
 
     It stops once `stop_at` or fewer values are wrong, because `fnnls_cholesky` corrects those faster than
     another full factorisation, and passes on the factor it has already made. A guess that is good enough is
-    therefore returned unchanged at almost no cost. Moving every value at once is not guaranteed to converge,
+    therefore returned unchanged at almost no cost, in the order it was given: the values `fnnls_cholesky`
+    added last are the cheapest for it to remove, and the likeliest to need removing. Moving every value at once is not guaranteed to converge,
     so it also stops when the number of wrong values has failed to fall `max_rises` times, or after
     `max_solves` solves. The set is only a starting point: `fnnls_cholesky` corrects whatever is still wrong,
     so the solution does not depend on it.
@@ -105,6 +111,7 @@ def initial_passive_set_from(
         stop_at = 20 if guess is None else 40
 
     as_indexes = guess is not None and np.asarray(guess).dtype != bool
+    ordered_guess = np.asarray(guess, dtype=int) if as_indexes else None
 
     if guess is None:
         solution, factor = _solve_on_set(ZTZ, ZTx, np.ones(len(ZTx), dtype=bool))
@@ -123,19 +130,25 @@ def initial_passive_set_from(
     previous_count = len(ZTx) + 1
     rises = 0
 
-    for _ in range(max_solves):
-        solution, factor = _solve_on_set(ZTZ, ZTx, passive)
+    for i in range(max_solves):
+        in_given_order = as_indexes and i == 0
+        solution, factor = _solve_on_set(
+            ZTZ, ZTx, ordered_guess if in_given_order else passive
+        )
         if solution is None:
             # Rounding can make a nearly singular set fail to factorise. The guess
             # is where `fnnls_cholesky` would have started without this function.
-            passive = guess
-            break
+            return InitialPassiveSet(
+                ordered_guess if as_indexes else guess, guess, None
+            )
 
         wrong = np.where(
             passive, solution <= 0, ZTx - ZTZ @ solution > gradient_tolerance
         )
         wrong_count = np.count_nonzero(wrong)
         if wrong_count <= stop_at:
+            if in_given_order:
+                return InitialPassiveSet(ordered_guess, guess, factor)
             break
 
         rises += wrong_count >= previous_count
@@ -194,9 +207,9 @@ def fnnls_cholesky(
         Like `stats` this is purely observational: nothing in the solve reads `factor`
         and the returned solution is byte-identical whether or not it is passed.
     P_initial_factor
-        The upper Cholesky factor of `ZTZ` restricted to `P_initial` in index order, if the caller already
-        has it (see `initial_passive_set_from`). `P_initial` must then be a boolean mask or in
-        ascending order. If omitted it is computed here.
+        The upper Cholesky factor of `ZTZ` restricted to `P_initial`, in the order `P_initial` lists its
+        indices (index order for a mask), if the caller already has it (see `initial_passive_set_from`). If
+        omitted it is computed here.
     """
     from scipy import linalg as slg
 
@@ -330,9 +343,7 @@ def fnnls_cholesky(
             k_active = U.shape[0]
             U_buffer[:k_active, :k_active] = U
         else:
-            k_active = cholinsertlast_inplace(
-                U_buffer, k_active, ZTZ[idmax][P_inorder]
-            )
+            k_active = cholinsertlast_inplace(U_buffer, k_active, ZTZ[idmax][P_inorder])
 
         # solve the lstsq problem via the copy-free buffer cho_solve
 
@@ -406,7 +417,9 @@ def fnnls_cholesky(
     return d
 
 
-def fix_constraint_cholesky(ZTx, s_chol, d, P, P_inorder, U_buffer, k_active, tolerance):
+def fix_constraint_cholesky(
+    ZTx, s_chol, d, P, P_inorder, U_buffer, k_active, tolerance
+):
     """
     Similar to fix_constraint, but solve the lstsq by Cholesky factorisation.
     If this function is called, it means some solutions in the current passive sets needed to be
