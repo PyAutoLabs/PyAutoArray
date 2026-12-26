@@ -159,6 +159,77 @@ def test__log_det_from_passive_cholesky_from__indefinite_schur_block__raises():
 
 
 # ===================================================================
+# The identity for a subset: log_det_subset_from_passive_cholesky_from
+# ===================================================================
+
+
+@pytest.mark.parametrize("n_removed, n_added", [(0, 0), (6, 0), (0, 9), (6, 9), (1, 1)])
+def test__log_det_subset_from_passive_cholesky_from__matches_dense_cholesky(
+    n_removed, n_added
+):
+    """
+    The factor is of a passive set with `n_removed` parameters which the determinant does not include, and lacks
+    `n_added` which it does. Two more parameters are in neither, as edge pixels held at zero without
+    regularization would be. The passive set is shuffled, as the solver's is.
+    """
+    n = 80
+    matrix = _random_spd(n, seed=10 * n_removed + n_added)
+
+    order = np.random.default_rng(3).permutation(n)[2:]
+    removed, added = order[:n_removed], order[n_removed : n_removed + n_added]
+    ids = np.sort(order[n_removed:])
+    passive_set = np.setdiff1d(order, added)
+    passive_set = np.random.default_rng(4).permutation(passive_set)
+
+    assert set(removed) <= set(passive_set)
+
+    log_det = inversion_util.log_det_subset_from_passive_cholesky_from(
+        matrix=matrix,
+        U_buffer=_factor_of_passive_set(matrix, passive_set),
+        k_active=len(passive_set),
+        passive_set=passive_set,
+        ids=ids,
+    )
+
+    assert log_det == pytest.approx(
+        _dense_log_det(matrix[np.ix_(ids, ids)]), rel=1.0e-12
+    )
+
+
+def test__log_det_subset_from_passive_cholesky_from__little_overlap__returns_none():
+    """Half of the parameters are missing from the factor, so the caller factorizes the matrix."""
+    matrix = _random_spd(40, seed=0)
+    passive_set = np.arange(20)
+
+    assert (
+        inversion_util.log_det_subset_from_passive_cholesky_from(
+            matrix=matrix,
+            U_buffer=_factor_of_passive_set(matrix, passive_set),
+            k_active=20,
+            passive_set=passive_set,
+            ids=np.arange(40),
+        )
+        is None
+    )
+
+
+def test__log_det_subset_from_passive_cholesky_from__indefinite_matrix__raises():
+    """The passive block is positive-definite but the whole matrix is not."""
+    matrix = _random_spd(40, seed=0)
+    matrix[-1, -1] = -1.0
+    passive_set = np.arange(39)
+
+    with pytest.raises(np.linalg.LinAlgError):
+        inversion_util.log_det_subset_from_passive_cholesky_from(
+            matrix=matrix,
+            U_buffer=_factor_of_passive_set(matrix, passive_set),
+            k_active=39,
+            passive_set=passive_set,
+            ids=np.arange(3, 40),
+        )
+
+
+# ===================================================================
 # The factor contract: what fnnls_cholesky publishes
 # ===================================================================
 
@@ -397,6 +468,113 @@ def test__log_det_curvature_reg_matrix_term__edge_zeroing_with_no_edge_pixels__f
         _dense_log_det(matrix), rel=1.0e-12
     )
     assert len(calls) == 1
+
+
+def _light_inversion(seed, zeroed_pixels=0, light_index=0, **settings):
+    """An inversion of a source and two linear light profiles, which have no regularization."""
+    dataset = _dataset(seed)
+    images = np.random.default_rng(100 + seed).uniform(0.1, 1.0, size=(9, 2))
+
+    linear_obj_list = [
+        _split_mapper(
+            aa.reg.ConstantSplit(coefficient=1.0), zeroed_pixels=zeroed_pixels
+        )
+    ]
+    linear_obj_list.insert(
+        light_index,
+        aa.m.MockLinearObjFuncList(
+            parameters=2, grid=dataset.grids.lp, mapping_matrix=images
+        ),
+    )
+
+    return aa.Inversion(
+        dataset=dataset,
+        linear_obj_list=linear_obj_list,
+        settings=aa.Settings(use_positive_only_solver=True, **settings),
+    )
+
+
+def _recording_subset(monkeypatch):
+    """What the subset route returned at every call; `None` is a refusal."""
+    original = inversion_util.log_det_subset_from_passive_cholesky_from
+    returned = []
+
+    def _wrapped(**kwargs):
+        returned.append(original(**kwargs))
+        return returned[-1]
+
+    monkeypatch.setattr(
+        inversion_util, "log_det_subset_from_passive_cholesky_from", _wrapped
+    )
+
+    return returned
+
+
+@pytest.mark.parametrize("light_index", [0, 1])
+@pytest.mark.parametrize("zeroed_pixels", [0, 2])
+@pytest.mark.parametrize("seed", [1, 2, 5])
+def test__log_det_curvature_reg_matrix_term__linear_light__factor_is_used_and_matches_dense(
+    monkeypatch, seed, zeroed_pixels, light_index
+):
+    """
+    With linear light profiles the determinant is of the source pixels only, but the solver's factor includes the
+    light profiles, and lacks the edge pixels held at zero (`zeroed_pixels`), so its indexes are not those of the
+    full matrix. The size limit is lifted because the mesh has only 9 pixels.
+    """
+    monkeypatch.setattr(inversion_util, "SUBSET_LOG_DET_MAX_CHANGED_FRACTION", 10.0)
+    returned = _recording_subset(monkeypatch)
+
+    inversion = _light_inversion(
+        seed,
+        zeroed_pixels=zeroed_pixels,
+        light_index=light_index,
+        use_edge_zeroed_pixels=True,
+    )
+
+    matrix = np.asarray(inversion.curvature_reg_matrix_reduced)
+
+    assert matrix.shape == (9, 9)
+
+    term = inversion.log_det_curvature_reg_matrix_term
+
+    assert returned == [term]
+    assert term == pytest.approx(_dense_log_det(matrix), rel=1.0e-11)
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test__log_det_curvature_reg_matrix_term__linear_light__falls_back_to_dense(
+    monkeypatch, raises
+):
+    """The dense factorization is used if the subset route refuses or fails."""
+
+    def _subset(**kwargs):
+        if raises:
+            raise np.linalg.LinAlgError("forced")
+
+    monkeypatch.setattr(
+        inversion_util, "log_det_subset_from_passive_cholesky_from", _subset
+    )
+
+    inversion = _light_inversion(2)
+    matrix = np.asarray(inversion.curvature_reg_matrix_reduced)
+
+    assert inversion.log_det_curvature_reg_matrix_term == pytest.approx(
+        _dense_log_det(matrix), rel=1.0e-12
+    )
+
+
+def test__log_det_curvature_reg_matrix_term__linear_light__other_settings_do_not_use_it(
+    monkeypatch,
+):
+    returned = _recording_subset(monkeypatch)
+
+    inversion = _light_inversion(2, log_det_method="slogdet")
+    matrix = np.asarray(inversion.curvature_reg_matrix_reduced)
+
+    assert inversion.log_det_curvature_reg_matrix_term == pytest.approx(
+        np.linalg.slogdet(matrix)[1], rel=1.0e-12
+    )
+    assert returned == []
 
 
 def test__curvature_reg_matrix__is_cached__same_object_on_repeat_access():

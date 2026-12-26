@@ -1706,7 +1706,11 @@ class AbstractInversion:
         asks for this term alone now pays for the reconstruction solve, where before it paid only for one
         Cholesky.
 
-        The fast path is taken only when every one of these holds; anything else, and any
+        If some linear objects are not regularized (e.g. linear light profiles) the factor includes their
+        parameters, which this term does not. They are then removed from it, and the regularized parameters it lacks
+        added, by :func:`inversion_util.log_det_subset_from_passive_cholesky_from`.
+
+        The fast path for a fully regularized system is taken only when every one of these holds; anything else, and any
         ``np.linalg.LinAlgError`` raised while reading the factor, takes the dense route below unchanged (which
         carries the test-mode guard in :meth:`_log_det_symmetric_from`):
 
@@ -1774,6 +1778,45 @@ class AbstractInversion:
                     # its own value or raises the same error, where the test-mode guard and the
                     # likelihood's `FitException` resampling handle it as they always have. It must
                     # not be answered with a fabricated 0.0 here.
+                    pass
+
+        if (
+            self._xp is np
+            and self.settings.log_det_method == "cholesky"
+            and self.settings.use_positive_only_solver
+            and not self.all_linear_obj_have_regularization
+        ):
+            # As above, but the factor includes parameters without regularization, which are removed from it.
+            _ = self.reconstruction
+
+            factor = self._nnls_factor
+            ids = self._nnls_factor_ids
+            matrix = self.curvature_reg_matrix
+
+            if (
+                factor
+                and factor.get("U_buffer") is not None
+                and factor.get("k_active", 0) > 0
+                and factor.get("matrix_shape")
+                == (matrix.shape if ids is None else (len(ids), len(ids)))
+            ):
+                passive_set = np.asarray(factor["passive_set"])
+
+                try:
+                    log_det = inversion_util.log_det_subset_from_passive_cholesky_from(
+                        matrix=matrix,
+                        U_buffer=factor["U_buffer"],
+                        k_active=factor["k_active"],
+                        passive_set=(
+                            passive_set if ids is None else np.asarray(ids)[passive_set]
+                        ),
+                        ids=self.mapper_indices,
+                    )
+
+                    if log_det is not None:
+                        return log_det
+                except np.linalg.LinAlgError:
+                    # The dense factorization below is the authority on the matrix, as above.
                     pass
 
         # Positive-negative NumPy path: read the log determinant off the Cholesky factor the
