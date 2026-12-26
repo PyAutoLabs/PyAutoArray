@@ -28,6 +28,7 @@ _SCRIPT = textwrap.dedent(
     """
     import multiprocessing as mp
     import sys
+    from concurrent.futures import ProcessPoolExecutor
 
     import numpy as np
     import numba
@@ -101,12 +102,14 @@ _SCRIPT = textwrap.dedent(
             sys.exit(0)
         print("LAYER", threading_layer(), flush=True)
 
-        with mp.get_context("fork").Pool(2) as pool:
-            check(pool.map_async(work, range(4)).get(timeout=TIMEOUT), parent, False)
+        # Unlike `multiprocessing.Pool`, which replaces a worker that dies and then waits for
+        # its result until the timeout, the executor raises as soon as a worker dies.
+        with ProcessPoolExecutor(2, mp_context=mp.get_context("fork")) as pool:
+            check(list(pool.map(work, range(4), timeout=TIMEOUT)), parent, False)
         print("FORK_OK", flush=True)
 
-        with mp.get_context("spawn").Pool(2) as pool:
-            check(pool.map_async(work, range(2)).get(timeout=TIMEOUT), parent, True)
+        with ProcessPoolExecutor(2, mp_context=mp.get_context("spawn")) as pool:
+            check(list(pool.map(work, range(2), timeout=TIMEOUT)), parent, True)
         print("SPAWN_OK", flush=True)
     """
 )
@@ -167,6 +170,7 @@ def test__control__parallel_kernel_in_forked_children_dies_on_omp(tmp_path):
     output = result.stdout + result.stderr
     assert "LAYER omp" in result.stdout, output
     assert result.returncode != 0, output
+    assert "BrokenProcessPool" in output, output
     assert "FORK_OK" not in result.stdout, output
 
 
