@@ -94,6 +94,11 @@ def _expected_barycentric(kwargs, max_neighbors):
         vertices = simplices[seed]
         p = points[vertices]
         total = _cross(p[1] - p[0], p[2] - p[0])
+        if total == 0.0:
+            # The query has no seed simplex (it is outside the mesh), so it has no barycentric row. Its row cannot
+            # fail either, and `None` makes the comparison raise if one ever does.
+            rows.append(None)
+            continue
         weights = np.array(
             [_cross(p[(i + 1) % 3] - query, p[(i + 2) % 3] - query) / total for i in range(3)]
         )
