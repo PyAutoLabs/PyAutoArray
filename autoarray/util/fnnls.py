@@ -4,6 +4,7 @@ from typing import NamedTuple, Optional
 
 from autoarray.util.cholesky_funcs import (
     _cho_solve_buffer,
+    _solve_upper_transposed_block,
     cholinsertlast_inplace,
     choldeleteindexes_inplace,
 )
@@ -179,6 +180,79 @@ def value_tolerance_from(ZTZ) -> np.ndarray:
     return 2.2204e-16 * len(diagonal) / scale
 
 
+def _move_wrong_values_together(
+    ZTZ, ZTx, P_inorder, U_buffer, k_active, value_tolerance, max_rises=3, max_rounds=20
+):
+    """
+    Correct a passive set by moving every value on the wrong side at once, updating its Cholesky factor.
+
+    `fnnls_cholesky` corrects one value per iteration, and each iteration solves the whole system again. Here
+    one such solve corrects all of them: values of the passive set which are not positive leave it, and values
+    outside it with a positive gradient join it as one block of columns. This is `initial_passive_set_from`
+    without a new factorisation in every round, so it is used once few values are wrong.
+
+    It is not guaranteed to converge, so it stops when the number of wrong values has failed to fall `max_rises`
+    times, or after `max_rounds`. The caller checks the result and corrects what is left one value at a time, so
+    the solution does not depend on this function.
+
+    Returns the passive set, the size of its factor (which is in `U_buffer`), the solution on that set and the
+    number of rounds.
+    """
+    from scipy.linalg import lapack
+
+    n = len(ZTx)
+    gradient_tolerance = 1.0e-12 * np.max(np.abs(ZTx), initial=0.0)
+    previous_count = n + 1
+    rises = 0
+
+    for rounds in range(max_rounds + 1):
+        solution = np.zeros(n)
+        solution[P_inorder] = _cho_solve_buffer(U_buffer, k_active, ZTx[P_inorder])
+
+        gradient = ZTx - ZTZ @ solution
+        gradient[P_inorder] = 0.0
+
+        leaving = np.flatnonzero(solution[P_inorder] <= value_tolerance[P_inorder])
+        joining = np.flatnonzero(gradient > gradient_tolerance)
+        wrong_count = leaving.size + joining.size
+
+        rises += wrong_count >= previous_count
+        previous_count = wrong_count
+
+        if (
+            wrong_count == 0
+            or rises >= max_rises
+            or rounds == max_rounds
+            or not np.all(np.isfinite(solution))
+        ):
+            break
+
+        if leaving.size > 0:
+            k_active = choldeleteindexes_inplace(U_buffer, k_active, leaving)
+            P_inorder = np.delete(P_inorder, leaving)
+
+        if joining.size > 0:
+            cross = ZTZ[:, joining][P_inorder]
+            cross = _solve_upper_transposed_block(U_buffer, k_active, cross)
+            corner, info = lapack.dpotrf(
+                ZTZ[np.ix_(joining, joining)] - cross.T @ cross, lower=0, clean=1
+            )
+            if info != 0:
+                # Not positive definite to working precision with all of them: leave them to the caller.
+                solution = np.zeros(n)
+                solution[P_inorder] = _cho_solve_buffer(
+                    U_buffer, k_active, ZTx[P_inorder]
+                )
+                break
+            k_new = k_active + joining.size
+            U_buffer[:k_active, k_active:k_new] = cross
+            U_buffer[k_active:k_new, k_active:k_new] = corner
+            k_active = k_new
+            P_inorder = np.append(P_inorder, joining)
+
+    return P_inorder, k_active, solution, rounds
+
+
 def fnnls_cholesky(
     ZTZ,
     ZTx,
@@ -197,6 +271,7 @@ def fnnls_cholesky(
         production dense-sign start hands over) or as an integer index array.
     stats
         If a dict is passed it is filled on return with the solve's diagnostics:
+        `block_rounds` (the rounds of `_move_wrong_values_together`),
         `outer_iterations`, `inner_iterations`, `passive_set` (the final passive
         indices, in the order they were added), `n_passive` and
         `warm_start_errors` (how many entries the warm start got wrong). Purely
@@ -250,6 +325,7 @@ def fnnls_cholesky(
     no_update = 0
     loop_count = 0
     loop_count2 = 0
+    block_rounds = 0
 
     # `P_initial` arrives either as a boolean mask (the production dense-sign
     # start, and the memo's re-seeded passive set once expanded) or as an
@@ -297,7 +373,16 @@ def fnnls_cholesky(
         k_active = U.shape[0]
         U_buffer[:k_active, :k_active] = U
 
-        s_chol[P_inorder] = _cho_solve_buffer(U_buffer, k_active, ZTx[P_inorder])
+        P_inorder, k_active, s_chol, block_rounds = _move_wrong_values_together(
+            ZTZ=ZTZ,
+            ZTx=ZTx,
+            P_inorder=P_inorder,
+            U_buffer=U_buffer,
+            k_active=k_active,
+            value_tolerance=value_tolerance,
+        )
+        P[:] = False
+        P[P_inorder] = True
 
         # A warm start whose passive set contains entries with a non-positive
         # unconstrained solution must be repaired BEFORE the outer loop: the
@@ -417,6 +502,7 @@ def fnnls_cholesky(
     if stats is not None:
         stats["outer_iterations"] = loop_count
         stats["inner_iterations"] = loop_count2
+        stats["block_rounds"] = block_rounds
         stats["passive_set"] = P_inorder.copy()
         stats["n_passive"] = int(P_inorder.size)
         stats["warm_start_errors"] = int(np.count_nonzero(P_initial_mask != P))
