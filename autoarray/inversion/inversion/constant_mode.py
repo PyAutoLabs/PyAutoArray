@@ -62,9 +62,10 @@ LEVEL_REGULARIZATION_FRACTION_MIN = 1.0e-7
 The largest diagonal entry of `H` in a block, relative to the constraint of the data on its constant mode (`1^T F 1`), below
 which the level of the block is carried by the pixel which the data constrain most instead of the one `H` constrains most.
 
-The most regularized pixel leaves an error in `log det(F + H)` of about `eps` divided by this fraction, so above the
-threshold it is at most about 2e-9. Below it the rounding error of `H`, which is the reason to choose that pixel, is at
-most about 2e-23 of the constraint.
+The most regularized pixel leaves an error in `log det(F + H)` of about `eps` divided by this fraction, so just above the
+threshold it is about 2e-9. It is larger if pixels without data are joined to the others by links much weaker than their
+own: 4e-6 for a chain of 60 such pixels with links 1000 times weaker. Below the threshold the rounding error of `H`,
+which is the reason to choose the most regularized pixel, is at most about 2e-23 of the constraint.
 """
 
 
