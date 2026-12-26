@@ -5,9 +5,14 @@ from scipy.spatial import Delaunay, cKDTree
 from autoarray.inversion.mesh.interpolator.delaunay import (
     _nearest_vertex_seed_from,
     _walk_from_seed,
+    hull_slivers_from,
+    jax_delaunay,
+    pixel_weights_delaunay_from,
     pix_indexes_delaunay_walk_from,
+    scipy_delaunay,
     scipy_delaunay_matern,
     scipy_delaunay_tri_only,
+    walk_tables_from,
 )
 
 
@@ -367,3 +372,120 @@ def test__points_on_edge_of_hull__numpy_mappings_match_walk():
     query = np.concatenate([query, 2.0 * (points - offset) + offset])
 
     _assert_numpy_mappings_match_walk(points, query)
+
+
+def _mapping_matrix(query, points, mappings, xp=np):
+    weights = np.asarray(pixel_weights_delaunay_from(query, points, mappings, xp=xp))
+    mappings = np.asarray(mappings)
+
+    matrix = np.zeros((mappings.shape[0], points.shape[0]))
+    rows, slots = np.where(mappings >= 0)
+    np.add.at(matrix, (rows, mappings[rows, slots]), weights[rows, slots])
+    return matrix
+
+
+def _lattice_with_hull_slivers(pixels=20):
+    """A regular lattice whose sides are not straight to rounding, so qhull adds slivers along them."""
+    offset = np.array([1.0, 0.7])
+    points = _rotated_lattice(pixels=pixels, half_width=0.1, angle=0.3) + offset
+    return points, _rotated_lattice(pixels=39, half_width=0.1, angle=0.3) + offset
+
+
+def test__hull_slivers__points_on_edge_of_hull__same_mapping_matrix_on_both_backends():
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+
+    points, query = _lattice_with_hull_slivers()
+
+    _, _, mappings, split_points, splitted_mappings, _ = scipy_delaunay(
+        points, query, areas_factor=0.5
+    )
+    jax_output = jax_delaunay(jnp.asarray(points), jnp.asarray(query), areas_factor=0.5)
+
+    # Every query is on or inside the edge of the hull.
+    assert (mappings[:, 1] >= 0).all()
+    assert (np.asarray(jax_output[2])[:, 1] >= 0).all()
+
+    for coordinates, numpy_mappings, jax_mappings in (
+        (query, mappings, jax_output[2]),
+        (split_points, splitted_mappings, jax_output[4]),
+    ):
+        matrix = _mapping_matrix(coordinates, points, numpy_mappings)
+        matrix_jax = _mapping_matrix(
+            jnp.asarray(coordinates), jnp.asarray(points), jax_mappings, xp=jnp
+        )
+
+        # The weights of every point sum to one: none are in a triangle of zero area.
+        assert matrix.sum(axis=1) == pytest.approx(1.0, abs=1.0e-8)
+        assert matrix_jax == pytest.approx(matrix, abs=1.0e-8)
+
+
+def test__hull_slivers__sibson_weights_match_on_both_backends():
+    pytest.importorskip("jax")
+    import jax
+    import jax.numpy as jnp
+
+    from autoarray.inversion.mesh.interpolator.sibson import (
+        jax_sibson,
+        sibson_mappings_weights_from,
+    )
+
+    jax.config.update("jax_enable_x64", True)
+
+    points, query = _lattice_with_hull_slivers(pixels=12)
+
+    mappings, _, weights = sibson_mappings_weights_from(points, query)
+    jax_output = jax_sibson(jnp.asarray(points), jnp.asarray(query), query_chunk=512)
+
+    def interpolated(mappings, weights):
+        values = np.where(mappings >= 0, weights, 0.0)
+        return np.einsum("ij,ijk->ik", values, points[np.maximum(mappings, 0)])
+
+    # The interpolation is exact for a linear function, such as the coordinates themselves.
+    assert interpolated(mappings, weights) == pytest.approx(query, abs=1.0e-8)
+    assert interpolated(
+        np.asarray(jax_output[2]), np.asarray(jax_output[4])
+    ) == pytest.approx(query, abs=1.0e-8)
+
+
+def test__hull_slivers__left_out_of_walk_tables():
+    points, _ = _lattice_with_hull_slivers()
+    tri = Delaunay(points)
+
+    slivers = hull_slivers_from(tri.points, tri.simplices, tri.neighbors)
+    simplex_neighbors, vertex_simplex = walk_tables_from(tri)
+
+    # The simplices which are left are the two triangles of each of the 19 x 19 squares.
+    assert slivers.any()
+    assert (~slivers).sum() == 2 * 19 * 19
+
+    assert not slivers[simplex_neighbors[simplex_neighbors >= 0]].any()
+    assert not slivers[vertex_simplex].any()
+    assert (tri.simplices[vertex_simplex] == np.arange(400)[:, None]).any(axis=1).all()
+
+
+def test__hull_slivers__sliver_inside_the_mesh_is_kept():
+    # Triangle 1 has no height, but a walk from triangle 0 to 2 must cross it.
+    points = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0], [0.5, 0.0], [0.5, -1.0]])
+    simplices = np.array([[0, 1, 2], [0, 1, 3], [0, 3, 4]])
+
+    inside = np.array([[-1, -1, 1], [2, 2, 0], [-1, -1, 1]])
+    assert not hull_slivers_from(points, simplices, inside).any()
+
+    on_hull = np.array([[-1, -1, 1], [-1, -1, 0], [-1, -1, -1]])
+    assert (hull_slivers_from(points, simplices, on_hull) == [False, True, False]).all()
+
+
+def test__no_hull_slivers__walk_tables_are_those_of_qhull():
+    tri = Delaunay(_blob_ring_mesh(300, np.random.default_rng(3)))
+    simplex_neighbors, vertex_simplex = walk_tables_from(tri)
+
+    expected = np.zeros(300, dtype=np.int32)
+    for k in range(3):
+        expected[tri.simplices[:, k]] = np.arange(tri.simplices.shape[0])
+
+    assert (simplex_neighbors == tri.neighbors).all()
+    assert (vertex_simplex == expected).all()

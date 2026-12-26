@@ -517,7 +517,8 @@ class Grid2D(Structure):
         Create a Grid2D (see *Grid2D.__new__*) by inputting the extent of the (y,x) grid coordinates as an input
         (x0, x1, y0, y1) tuple.
 
-        The (y,x) `shape_native` in pixels is also input which determines the resolution of the `Grid2D`.
+        The (y,x) `shape_native` in pixels is also input which determines the resolution of the `Grid2D`. The origin of
+        the grid's mask is the centre of the extent.
 
         (The **PyAutoArray** API typically uses a (y,x) notation, however extent variables begin with x currently.
         This will be updated in a future release):
@@ -560,6 +561,7 @@ class Grid2D(Structure):
         return Grid2D.no_mask(
             values=grid_2d,
             pixel_scales=pixel_scales,
+            origin=((y0 + y1) / 2.0, (x0 + x1) / 2.0),
             over_sample_size=over_sample_size,
         )
 

@@ -94,6 +94,85 @@ DELAUNAY_WALK_STEPS = 128
 # does not give the same vertex. Points which are not tied are unaffected.
 DELAUNAY_TIE_TOLERANCE = 1.0e-12
 
+# A triangle on the edge of the hull is a sliver if its height is below this many
+# times the rounding error of the largest mesh coordinate (``hull_slivers_from``).
+# On 60 regular lattices with random rotations and offsets the slivers were below
+# 1 and every other triangle above 1e6.
+DELAUNAY_SLIVER_TOLERANCE = 16.0
+
+
+def hull_slivers_from(points, simplices, neighbors):
+    """Which simplices of a triangulation are slivers on the edge of its hull,
+    as a ``(T,)`` bool array.
+
+    When mesh points lie on a straight line along the hull (a regular grid
+    which is rotated or shifted), rounding puts some of them slightly inside
+    the line. Qhull then adds triangles between them and the line, no higher
+    than the rounding error of the coordinates. Every point in such a triangle
+    is on the edge of the triangle behind it, to rounding.
+
+    A walk cannot use them: the barycentric weights of a point are rounding
+    noise, so it can leave the hull though the point is in a triangle, or stop
+    in a triangle of zero area, where the interpolation weights are all zero.
+
+    A sliver which is not connected to the hull through other slivers is kept,
+    because a walk may have to cross it.
+    """
+    vertices = points[simplices]
+    edge_0 = vertices[:, 1] - vertices[:, 0]
+    edge_1 = vertices[:, 2] - vertices[:, 0]
+    edge_2 = vertices[:, 2] - vertices[:, 1]
+
+    double_area = np.abs(edge_0[:, 0] * edge_1[:, 1] - edge_0[:, 1] * edge_1[:, 0])
+    longest_edge = np.sqrt(
+        np.max([(edge**2).sum(axis=1) for edge in (edge_0, edge_1, edge_2)], axis=0)
+    )
+    rounding = DELAUNAY_SLIVER_TOLERANCE * np.finfo(points.dtype).eps
+    sliver = double_area <= rounding * np.abs(points).max() * longest_edge
+
+    removed = np.zeros(sliver.shape[0], dtype=bool)
+    if not sliver.any():
+        return removed
+
+    while True:
+        on_hull = ((neighbors < 0) | removed[neighbors]).any(axis=1)
+        updated = sliver & on_hull
+        if (updated == removed).all():
+            return removed
+        removed = updated
+
+
+def walk_tables_from(tri):
+    """The ``(simplex_neighbors, vertex_simplex)`` tables which the visibility
+    walk reads, for a ``scipy.spatial.Delaunay``.
+
+    simplex_neighbors : (T, 3) int32 -- qhull's ``tri.neighbors``: entry k of a
+        row is the simplex opposite that row's vertex k, with -1 at the convex
+        hull.
+    vertex_simplex : (N,) int32 -- one simplex incident to each vertex; -1 for
+        the rare vertex qhull excluded as coplanar/duplicate.
+
+    The slivers of :func:`hull_slivers_from` are left out: the edge behind them
+    is the hull, and they are the simplex of a vertex only if it has no other.
+    Without slivers the tables are exactly those of qhull.
+    """
+    simplices = tri.simplices.astype(np.int32)
+    simplex_neighbors = tri.neighbors.astype(np.int32)
+    vertex_simplex = -np.ones(tri.points.shape[0], dtype=np.int32)
+    simplex_ids = np.arange(simplices.shape[0], dtype=np.int32)
+
+    slivers = hull_slivers_from(tri.points, simplices, simplex_neighbors)
+
+    if slivers.any():
+        simplex_neighbors[(simplex_neighbors >= 0) & slivers[simplex_neighbors]] = -1
+        for k in range(3):
+            vertex_simplex[simplices[slivers, k]] = simplex_ids[slivers]
+
+    for k in range(3):
+        vertex_simplex[simplices[~slivers, k]] = simplex_ids[~slivers]
+
+    return simplex_neighbors, vertex_simplex
+
 
 def scipy_delaunay_tri_only(points_np):
     """Minimal host-side Delaunay callback: the qhull triangulation plus the
@@ -108,13 +187,10 @@ def scipy_delaunay_tri_only(points_np):
     -------
     simplices_padded : (2N, 3) int32, -1 padded (same convention as
         ``scipy_delaunay``).
-    simplex_neighbors : (2N, 3) int32, -1 padded — qhull's ``tri.neighbors``:
-        entry k of a row is the simplex opposite that row's vertex k, with
-        -1 at the convex hull.
-    vertex_simplex : (N,) int32 — one simplex incident to each vertex (the
-        walk's start simplex); -1 for the rare vertex qhull excluded as
-        coplanar/duplicate (the walk then starts from simplex 0 instead,
-        which is equally valid — the walk converges from any start).
+    simplex_neighbors : (2N, 3) int32, -1 padded — see :func:`walk_tables_from`.
+    vertex_simplex : (N,) int32 — the walk's start simplex for each vertex, see
+        :func:`walk_tables_from`; where it is -1 the walk starts from simplex 0
+        instead, which is equally valid — the walk converges from any start.
     """
     N = points_np.shape[0]
     simplices_padded = -np.ones((2 * N, 3), dtype=np.int32)
@@ -135,11 +211,7 @@ def scipy_delaunay_tri_only(points_np):
     T = simplices.shape[0]
 
     simplices_padded[:T] = simplices
-    simplex_neighbors[:T] = tri.neighbors.astype(np.int32)
-
-    simplex_ids = np.arange(T, dtype=np.int32)
-    for k in range(3):
-        vertex_simplex[simplices[:, k]] = simplex_ids
+    simplex_neighbors[:T], vertex_simplex = walk_tables_from(tri)
 
     return simplices_padded, simplex_neighbors, vertex_simplex
 
@@ -254,30 +326,36 @@ def simplex_indexes_from(tri, query_points):
     ``find_simplex`` and the walk of the JAX path have different rounding
     tolerances, so for a point on the edge of the hull one can return a simplex
     and the other -1. The points which ``find_simplex`` puts outside the hull
-    but within rounding of a simplex are therefore passed to the walk, starting
-    from that simplex, and the walk decides, as it does on JAX.
+    but within rounding of a simplex, or in a sliver on the edge of the hull
+    (:func:`hull_slivers_from`), are therefore located by the same walk, from
+    the same start, as on JAX.
     """
     simplex_indexes = tri.find_simplex(query_points).astype(np.int32)
 
-    outside = np.where(simplex_indexes < 0)[0]
-    if outside.size == 0:
+    slivers = hull_slivers_from(tri.points, tri.simplices, tri.neighbors)
+    in_sliver = (simplex_indexes >= 0) & slivers[simplex_indexes]
+
+    located = np.where((simplex_indexes < 0) | in_sliver)[0]
+    if located.size == 0:
         return simplex_indexes
 
     # Much wider than the walk's tolerance (1e-12), so it only selects candidates.
-    nearby = tri.find_simplex(query_points[outside], tol=1.0e-9).astype(np.int32)
-    outside, nearby = outside[nearby >= 0], nearby[nearby >= 0]
-    if outside.size == 0:
+    nearby = tri.find_simplex(query_points[located], tol=1.0e-9)
+    located = located[nearby >= 0]
+    if located.size == 0:
         return simplex_indexes
 
+    simplex_neighbors, vertex_simplex = walk_tables_from(tri)
+
     current, inside, _ = _walk_from_seed(
-        query_points=query_points[outside],
-        seed=np.arange(outside.size),
+        query_points=query_points[located],
+        seed=_nearest_vertex_seed_from(query_points[located], tri.points),
         points=tri.points,
         simplices_padded=tri.simplices,
-        simplex_neighbors=tri.neighbors,
-        vertex_simplex=nearby,
+        simplex_neighbors=simplex_neighbors,
+        vertex_simplex=vertex_simplex,
     )
-    simplex_indexes[outside[inside]] = current[inside]
+    simplex_indexes[located] = np.where(inside, current, -1)
     return simplex_indexes
 
 

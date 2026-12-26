@@ -195,10 +195,11 @@ class Zoom2D:
             x1=self.region[3] + buffer,
         )
 
+        # The origin is the zoomed region's centre in scaled units; `self.centre` is in pixels.
         mask = Mask2D.all_false(
             shape_native=extracted_array_2d.shape,
             pixel_scales=self.mask.pixel_scales,
-            origin=self.centre,
+            origin=self.mask.mask_centre,
         )
 
         return mask.geometry.extent
@@ -208,6 +209,9 @@ class Zoom2D:
         Extract the 2D region of a mask corresponding to the rectangle encompassing all unmasked values.
 
         This is used to extract and visualize only the region of an image that is used in an analysis.
+
+        The extracted mask's origin is the centre of the unmasked region, so its coordinates are those of the same
+        pixels in the full mask. The mask's row order and sky frame are kept.
 
         Parameters
         ----------
@@ -227,7 +231,9 @@ class Zoom2D:
         return Mask2D(
             mask=extracted_mask_2d,
             pixel_scales=self.mask.pixel_scales,
-            origin=self.mask.origin,
+            origin=self.mask.mask_centre,
+            rows_native=self.mask.rows_native,
+            sky_frame=self.mask.sky_frame,
         )
 
     def array_2d_from(self, array: Array2D, buffer: int = 1) -> Array2D:

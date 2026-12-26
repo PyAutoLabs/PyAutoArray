@@ -22,10 +22,14 @@ hold exactly. Row and column `l` of `T^T H T` are the row sums of `H`, which eve
 rounded entries of `H`. All other entries of `T^T H T` are those of `H`. The large numbers therefore never meet the
 constant mode, at any coefficient.
 
-Which pixel carries the level matters. The adaptive schemes may smooth one region of the source many orders of magnitude
+Which pixel carries the level matters. If `H` is negligible next to `F`, as it is at tiny coefficients, all that holds a
+pixel's own value may be the data. A pixel without data must not carry the level then: what little constrains it would
+be the small difference of entries as large as `1^T F 1`. The level is carried by the pixel the data constrain most.
+
+Otherwise the strength of `H` decides. The adaptive schemes may smooth one region of the source many orders of magnitude
 more strongly than another, and a strongly smoothed region is itself a nearly free constant mode: if `l` is outside it,
 its level is held by a small difference of large, rounded numbers again. The level is therefore carried by the pixel with
-the largest diagonal entry of `H` (`level_indexes_from`).
+the largest diagonal entry of `H` (`data_level_index_from`).
 
 With several blocks (e.g. two mappers) there is a second nearly free mode. A uniform source gives the same image whichever
 mapper reconstructs it, so the data hardly constrain one block rising while another falls. Were each level a variable of
@@ -52,6 +56,17 @@ import numpy as np
 from autoarray.util.lazy_jit import lazy_jit
 
 Blocks = Tuple[Tuple[int, int], ...]
+
+LEVEL_REGULARIZATION_FRACTION_MIN = 1.0e-7
+"""
+The largest diagonal entry of `H` in a block, relative to the constraint of the data on its constant mode (`1^T F 1`), below
+which the level of the block is carried by the pixel which the data constrain most instead of the one `H` constrains most.
+
+The most regularized pixel leaves an error in `log det(F + H)` of about `eps` divided by this fraction, so just above the
+threshold it is about 2e-9. It is larger if pixels without data are joined to the others by links much weaker than their
+own: 4e-6 for a chain of 60 such pixels with links 1000 times weaker. Below the threshold the rounding error of `H`,
+which is the reason to choose the most regularized pixel, is at most about 2e-23 of the constraint.
+"""
 
 
 class Levels(NamedTuple):
@@ -86,12 +101,58 @@ def level_indexes_from(
     regularization_matrix: np.ndarray, blocks: Blocks, xp=np
 ) -> Tuple[int, ...]:
     """
-    Returns, for every block, the index of the parameter which carries its level: the most strongly regularized one.
+    Returns, for every block, the index of the parameter which carries its level in the terms of `H` alone: the most
+    strongly regularized one. For `F + H` see `data_level_index_from`.
     """
     diagonal = xp.diagonal(regularization_matrix)
 
     return tuple(
         offset + xp.argmax(diagonal[offset : offset + params])
+        for offset, params in blocks
+    )
+
+
+def data_level_index_from(
+    curvature_matrix: np.ndarray, regularization_diagonal: np.ndarray, xp=np
+) -> int:
+    """
+    Returns the index, within a block, of the parameter which carries its level in `F + H`, given the `F` of the block
+    and the diagonal of its `H`.
+
+    It is the most strongly regularized parameter, unless `H` is so small that this parameter may be almost
+    unconstrained (`LEVEL_REGULARIZATION_FRACTION_MIN`). It is then the one with the largest diagonal entry of `F`.
+
+    An `H` which is not finite always selects the entry which is not.
+    """
+    negligible = xp.max(
+        regularization_diagonal
+    ) < LEVEL_REGULARIZATION_FRACTION_MIN * xp.sum(curvature_matrix)
+
+    return xp.argmax(
+        xp.where(negligible, xp.diagonal(curvature_matrix), regularization_diagonal)
+    )
+
+
+def data_level_indexes_from(
+    curvature_matrix: np.ndarray,
+    regularization_matrix: np.ndarray,
+    blocks: Blocks,
+    xp=np,
+) -> Tuple[int, ...]:
+    """
+    Returns, for every block, the index of the parameter which carries its level in `F + H` (`data_level_index_from`).
+    """
+    diagonal = xp.diagonal(regularization_matrix)
+
+    return tuple(
+        offset
+        + data_level_index_from(
+            curvature_matrix=curvature_matrix[
+                offset : offset + params, offset : offset + params
+            ],
+            regularization_diagonal=diagonal[offset : offset + params],
+            xp=xp,
+        )
         for offset, params in blocks
     )
 
@@ -135,15 +196,22 @@ def _block_levels_from(variables: np.ndarray, levels: Levels, xp=np) -> np.ndarr
 
 
 def levels_from(
-    regularization_matrix: np.ndarray, row_sums: np.ndarray, blocks: Blocks, xp=np
+    curvature_matrix: np.ndarray,
+    regularization_matrix: np.ndarray,
+    row_sums: np.ndarray,
+    blocks: Blocks,
+    xp=np,
 ) -> Levels:
     """
-    Returns the `Levels` of `H`: the most strongly regularized parameter of every block, and the block whose level is
-    penalized least (the smallest sum of the row sums of `H`).
+    Returns the `Levels` of `F + H`: the parameter which carries the level of every block (`data_level_index_from`), and
+    the block whose level is penalized least (the smallest sum of the row sums of `H`).
     """
     return Levels(
-        indexes=level_indexes_from(
-            regularization_matrix=regularization_matrix, blocks=blocks, xp=xp
+        indexes=data_level_indexes_from(
+            curvature_matrix=curvature_matrix,
+            regularization_matrix=regularization_matrix,
+            blocks=blocks,
+            xp=xp,
         ),
         reference=xp.argmin(
             xp.stack([xp.sum(row_sums[o : o + params]) for o, params in blocks])
@@ -393,9 +461,9 @@ def solution_with_fixed_from(
     counts as zero.
 
     Fixed parameters keep their rows, replaced by those of the identity, so the shapes are static under `jax.jit`. The
-    level of a block is carried by its most strongly regularized parameter which is not fixed. Links to fixed pixels do
-    penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries of `H` in the
-    fixed columns.
+    level of a block is carried by the parameter `data_level_index_from` chooses of those which are not fixed. Links to
+    fixed pixels do penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries
+    of `H` in the fixed columns.
 
     The gradient of a fixed parameter is positive if the solution would improve by making that parameter positive. Its
     tolerance is relative to the terms which were summed. It must not be relative to the diagonal of `H`: the gradient
@@ -405,13 +473,21 @@ def solution_with_fixed_from(
 
     row_sums_free = (row_sums - xp.matmul(regularization_matrix, 1.0 - free)) * free
 
-    # Positive for every free parameter, so that a fixed one is never chosen while there is a free one.
-    diagonal = xp.diagonal(regularization_matrix)
+    curvature_matrix_free = curvature_matrix * free[:, None] * free[None, :]
+
+    # `H` is positive for every free parameter, and the largest entry of `F` is chosen only if the data constrain the
+    # block, so a fixed parameter is never chosen while there is a free one.
+    diagonal = free * xp.diagonal(regularization_matrix)
 
     block_slices = [slice(offset, offset + params) for offset, params in blocks]
 
     level_index_list = [
-        offset + xp.argmax(free[block] * diagonal[block])
+        offset
+        + data_level_index_from(
+            curvature_matrix=curvature_matrix_free[block, block],
+            regularization_diagonal=diagonal[block],
+            xp=xp,
+        )
         for (offset, _), block in zip(blocks, block_slices)
     ]
 
@@ -427,7 +503,7 @@ def solution_with_fixed_from(
     )
 
     matrix = separated_matrix_from(
-        curvature_matrix=curvature_matrix * free[:, None] * free[None, :],
+        curvature_matrix=curvature_matrix_free,
         regularization_matrix=regularization_matrix * free[:, None] * free[None, :],
         row_sums=row_sums_free,
         blocks=blocks,

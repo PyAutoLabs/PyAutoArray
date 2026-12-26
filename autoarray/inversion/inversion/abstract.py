@@ -870,8 +870,21 @@ class AbstractInversion:
         The parameters which carry the levels of the blocks (`constant_mode.levels_from`).
         """
         return constant_mode.levels_from(
+            curvature_matrix=self.curvature_matrix,
             regularization_matrix=self.regularization_matrix,
             row_sums=self.regularization_row_sums,
+            blocks=self.constant_mode_blocks,
+            xp=self._xp,
+        )
+
+    @cached_property
+    def _regularization_level_indexes(self) -> Tuple[int, ...]:
+        """
+        The parameters which carry the levels of the blocks in the terms of `H` alone, `s^T H s` and `log det H`: the most
+        strongly regularized ones.
+        """
+        return constant_mode.level_indexes_from(
+            regularization_matrix=self.regularization_matrix,
             blocks=self.constant_mode_blocks,
             xp=self._xp,
         )
@@ -971,16 +984,18 @@ class AbstractInversion:
             full_offset += int(linear_obj.params)
 
         blocks = tuple(blocks)
+        curvature_matrix = self.curvature_matrix[ids_to_keep][:, ids_to_keep]
         regularization_matrix = self.regularization_matrix[ids_to_keep][:, ids_to_keep]
 
         row_sums = row_sums[ids_to_keep]
 
         return (
-            self.curvature_matrix[ids_to_keep][:, ids_to_keep],
+            curvature_matrix,
             regularization_matrix,
             row_sums,
             blocks,
             constant_mode.levels_from(
+                curvature_matrix=curvature_matrix,
                 regularization_matrix=regularization_matrix,
                 row_sums=row_sums,
                 blocks=blocks,
@@ -1625,7 +1640,7 @@ class AbstractInversion:
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
-                level_indexes=self._constant_mode_levels.indexes,
+                level_indexes=self._regularization_level_indexes,
                 xp=self._xp,
             )
 
@@ -1902,13 +1917,14 @@ class AbstractInversion:
         # A zeroth-order term constrains the constant mode, so `H` is positive-definite and its ordinary determinant is
         # used. That constraint is small compared to the smoothness term at large coefficients, so it is separated from
         # it for the same reason as in `F + H`. For the blocks with a null mode nothing changes: the row and column of
-        # the pixel which is separated are those the pseudo-determinant below deletes.
+        # the pixel which is separated are those the pseudo-determinant below deletes. It is the most strongly regularized
+        # pixel, which need not be the one which carries the level in `F + H`.
         if len(self.constant_mode_blocks) > 0:
             matrix = constant_mode.regularization_matrix_from(
                 regularization_matrix=self.regularization_matrix,
                 row_sums=self.regularization_row_sums,
                 blocks=self.constant_mode_blocks,
-                level_indexes=self._constant_mode_levels.indexes,
+                level_indexes=self._regularization_level_indexes,
                 xp=self._xp,
             )
 

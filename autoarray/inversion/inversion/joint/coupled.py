@@ -254,7 +254,7 @@ class CoupledSystem:
     @cached_property
     def level_indexes(self) -> Tuple:
         """
-        The variable which carries the level of every block: the most strongly regularized one.
+        The variable which carries the level of every block in `log det (H + C)`: the most strongly regularized one.
         """
         return constant_mode.level_indexes_from(
             regularization_matrix=self.regularization_matrix,
@@ -267,7 +267,12 @@ class CoupledSystem:
         xp = self._xp
 
         return constant_mode.Levels(
-            indexes=self.level_indexes,
+            indexes=constant_mode.data_level_indexes_from(
+                curvature_matrix=self.curvature_matrix,
+                regularization_matrix=self.regularization_matrix,
+                blocks=self.blocks,
+                xp=xp,
+            ),
             reference=xp.argmin(
                 xp.stack(
                     [
