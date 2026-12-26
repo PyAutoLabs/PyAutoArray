@@ -157,6 +157,28 @@ def test__log_det_sparse_spd_from__matches_slogdet_and_dense_cholesky(pixels, ba
     assert log_det == pytest.approx(_dense_log_det(matrix), rel=1.0e-12)
 
 
+def test__log_det_sparse_spd_from__column_major_matrix__is_scanned_by_row(monkeypatch):
+    """
+    `matrix[ids][:, ids]` is column-major. The value is the same, and what is scanned is its row-major transpose.
+    """
+    matrix = _random_sparse_spd(pixels=300, band=2, seed=300)
+    column_major = np.asfortranarray(matrix)
+
+    scanned = []
+    original = np.flatnonzero
+
+    def _flatnonzero(a):
+        scanned.append(a.flags.c_contiguous)
+        return original(a)
+
+    monkeypatch.setattr(np, "flatnonzero", _flatnonzero)
+
+    assert inversion_util.log_det_sparse_spd_from(
+        matrix=column_major
+    ) == inversion_util.log_det_sparse_spd_from(matrix=matrix)
+    assert scanned == [True, True]
+
+
 @pytest.mark.parametrize(
     "regularization, rtol",
     [

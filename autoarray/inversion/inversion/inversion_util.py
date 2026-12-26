@@ -789,6 +789,12 @@ SPARSE_LOG_DET_MAX_NNZ_PER_ROW = 32
 SPARSE_LOG_DET_MIN_PIXELS = 256
 
 
+#: The largest number of parameters :func:`log_det_subset_from_passive_cholesky_from` adds to and removes from a
+#: factor, as a fraction of the parameters whose log determinant it returns. Its cost grows with that number: at 1280
+#: parameters it takes ~7 ms for a fraction of 0.07 and ~19 ms for 0.25, against ~48 ms to factorize the matrix again.
+SUBSET_LOG_DET_MAX_CHANGED_FRACTION = 0.25
+
+
 def log_det_from_passive_cholesky_from(
     matrix: np.ndarray,
     U_buffer: np.ndarray,
@@ -882,6 +888,98 @@ def log_det_from_passive_cholesky_from(
     )
 
 
+def log_det_subset_from_passive_cholesky_from(
+    matrix: np.ndarray,
+    U_buffer: np.ndarray,
+    k_active: int,
+    passive_set: np.ndarray,
+    ids: np.ndarray,
+) -> Optional[float]:
+    """
+    Returns `log det` of `matrix[ids][:, ids]` from the Cholesky factor of another principal submatrix of
+    `matrix`, or `None` if the two differ by too much for that to be clearly faster than factorizing it.
+
+    This is `log_det_from_passive_cholesky_from` for an inversion which also has linear objects without
+    regularization, such as linear light profiles. The solver's factor is then of its passive set `P`, which
+    contains some of those, whereas the evidence needs the determinant of the regularized parameters `S` only.
+    With `A` the parameters of `S` which are not in `P`, and `R` those of `P` which are not in `S`:
+
+        log det M_SS = log det M_PP + log det C + log det G
+
+    - `C` is the Schur complement of `M_PP` in the matrix of `P` and `A` together, which adds `A`.
+    - `G` is the `[R, R]` block of the inverse of that matrix, which removes `R` (Jacobi's identity).
+
+    On the Euclid Delaunay system `P` has ~1234 parameters, `A` ~68 and `R` ~22 of 1280 source pixels.
+
+    Parameters
+    ----------
+    matrix
+        The symmetric positive-definite matrix of every parameter.
+    U_buffer
+        The buffer whose leading `k_active x k_active` upper triangle is the Cholesky factor of
+        `matrix[passive_set][:, passive_set]`.
+    k_active
+        The size of that block.
+    passive_set
+        The indexes in `matrix` of the factor's rows, in the factor's order.
+    ids
+        The indexes in `matrix` of the parameters whose log determinant is returned.
+    """
+    from scipy.linalg import cholesky, solve_triangular
+
+    passive_set = np.asarray(passive_set)
+    ids = np.asarray(ids)
+
+    removed = np.flatnonzero(~np.isin(passive_set, ids))
+    added = np.setdiff1d(ids, passive_set)
+
+    if removed.size + added.size > SUBSET_LOG_DET_MAX_CHANGED_FRACTION * ids.size:
+        return None
+
+    upper = U_buffer[:k_active, :k_active]
+    rhs = np.zeros((k_active, added.size + removed.size), order="F")
+    rhs[:, : added.size] = matrix[np.ix_(passive_set, added)]
+    rhs[removed, added.size + np.arange(removed.size)] = 1.0
+
+    rhs = solve_triangular(
+        upper, rhs, trans=1, lower=False, overwrite_b=True, check_finite=False
+    )
+    products = rhs.T @ rhs
+    a = added.size
+
+    log_det = 2.0 * float(np.sum(np.log(np.diag(upper))))
+    inverse_block = products[a:, a:]
+
+    # `cholesky` raises `np.linalg.LinAlgError` for a matrix which is not positive-definite, as the dense route does.
+    if a > 0:
+        upper_schur = cholesky(
+            matrix[np.ix_(added, added)] - products[:a, :a], check_finite=False
+        )
+        log_det += 2.0 * float(np.sum(np.log(np.diag(upper_schur))))
+
+        cross = solve_triangular(
+            upper_schur, products[:a, a:], trans=1, lower=False, check_finite=False
+        )
+        inverse_block = inverse_block + cross.T @ cross
+
+    if removed.size > 0:
+        log_det += 2.0 * float(
+            np.sum(np.log(np.diag(cholesky(inverse_block, check_finite=False))))
+        )
+
+    return log_det
+
+
+def _row_major_symmetric_from(matrix: np.ndarray) -> np.ndarray:
+    """
+    A symmetric `matrix` as a row-major array, without copying it.
+
+    `matrix[ids][:, ids]` is column-major, and scanning that by row is ~24 ms slower at 1280 pixels. The transpose
+    of a symmetric matrix is the same matrix, and is row-major.
+    """
+    return matrix.T if matrix.flags.f_contiguous else matrix
+
+
 def log_det_sparse_spd_from(matrix: np.ndarray) -> Optional[float]:
     """
     Returns `log det M` of a sparse, symmetric positive-definite `matrix` via a sparse LU
@@ -942,6 +1040,7 @@ def log_det_sparse_spd_from(matrix: np.ndarray) -> Optional[float]:
             "log_det_sparse_spd_from: matrix contains non-finite (NaN or inf) values."
         )
 
+    matrix = _row_major_symmetric_from(matrix)
     pixels = matrix.shape[0]
 
     if pixels < SPARSE_LOG_DET_MIN_PIXELS:
