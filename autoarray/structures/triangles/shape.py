@@ -117,17 +117,23 @@ def _barycentric_contains(
 
     Returns
     -------
-    A boolean array indicating which coordinates lie inside the triangle.
+    A boolean array indicating which coordinates lie inside the triangle, which is
+    False for every coordinate if the triangle has zero area.
     """
     denominator = (b_1 - c_1) * (a_0 - c_0) + (c_0 - b_0) * (a_1 - c_1)
 
-    alpha = (
-        (b_1 - c_1) * (coordinate_0 - c_0) + (c_0 - b_0) * (coordinate_1 - c_1)
-    ) / denominator
-    beta = (
-        (c_1 - a_1) * (coordinate_0 - c_0) + (a_0 - c_0) * (coordinate_1 - c_1)
-    ) / denominator
-    gamma = 1 - alpha - beta
+    # A triangle whose vertices are on one line has zero area, so its denominator is
+    # zero and its coordinates are NaN or infinite. Every comparison below is then
+    # False, which is the right answer (it contains nothing), so NumPy's
+    # warnings are not about a problem here.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        alpha = (
+            (b_1 - c_1) * (coordinate_0 - c_0) + (c_0 - b_0) * (coordinate_1 - c_1)
+        ) / denominator
+        beta = (
+            (c_1 - a_1) * (coordinate_0 - c_0) + (a_0 - c_0) * (coordinate_1 - c_1)
+        ) / denominator
+        gamma = 1 - alpha - beta
 
     return (
         (0 <= alpha)
