@@ -9,7 +9,7 @@ class RectangularBilinearAdaptDensity(RectangularRTUAdaptDensity):
 
     def __init__(
         self,
-        shape: Tuple[int, int] = (3, 3),
+        shape: Tuple[int, int] = (30, 30),
         respect_small_datasets: bool = True,
     ):
         """
@@ -69,8 +69,9 @@ class RectangularBilinearAdaptDensity(RectangularRTUAdaptDensity):
         Raises
         ------
         MeshException
-            If either dimension is less than 3, as a minimum of 3×3 pixels
-            is required to define interior and boundary structure.
+            If either dimension is less than 4. Three pixels of each axis are guard
+            pixels or the end of the data span, so a smaller mesh puts the whole
+            source in one pixel.
         """
         super().__init__(
             shape=shape, respect_small_datasets=respect_small_datasets

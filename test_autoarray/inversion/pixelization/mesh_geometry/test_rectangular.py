@@ -149,9 +149,9 @@ def test__areas_transformed(mask_2d_7x7):
         over_sample_size=1,
     )
 
-    mesh_grid = overlay_grid_from(shape_native=(3, 3), grid=grid, buffer=1e-8)
+    mesh_grid = overlay_grid_from(shape_native=(4, 4), grid=grid, buffer=1e-8)
 
-    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(3, 3))
+    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(4, 4))
 
     interpolator = mesh.interpolator_from(
         source_plane_data_grid=grid,
@@ -161,16 +161,23 @@ def test__areas_transformed(mask_2d_7x7):
     areas = interpolator.mesh_geometry.areas_transformed
     np.testing.assert_allclose(
         interpolator.mesh_geometry.edges_transformed,
-        [[1.5, -1.5], [1.5, -1.5], [0.0, 0.0], [-1.5, 1.5]],
+        [[1.5, -1.5], [1.5, -1.5], [1.5, 0.0], [0.0, 1.5], [-1.5, 1.5]],
         atol=1e-8,
     )
 
     assert np.all(np.isfinite(areas))
     assert np.all(areas >= 0.0)
-    # Node-midpoint edges clamp the guard cells to the data span. The
-    # degenerate 3x3 mesh therefore covers its 3x3 bounding box with four cells.
+    # Node-midpoint edges clamp the guard cells to the data span. The 4x4 mesh,
+    # the smallest there is, therefore covers its 3x3 bounding box with four cells.
     np.testing.assert_allclose(
-        areas.reshape(3, 3), [[0.0, 0.0, 0.0], [0.0, 2.25, 2.25], [0.0, 2.25, 2.25]]
+        areas.reshape(4, 4),
+        [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 2.25, 2.25, 0.0],
+            [0.0, 2.25, 2.25, 0.0],
+        ],
+        atol=1e-8,
     )
     assert areas.sum() == pytest.approx(9.0, rel=1e-8)
 
@@ -194,9 +201,9 @@ def test__edges_transformed(mask_2d_7x7):
         over_sample_size=1,
     )
 
-    mesh_grid = overlay_grid_from(shape_native=(3, 3), grid=grid, buffer=1e-8)
+    mesh_grid = overlay_grid_from(shape_native=(4, 4), grid=grid, buffer=1e-8)
 
-    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(3, 3))
+    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(4, 4))
 
     interpolator = mesh.interpolator_from(
         source_plane_data_grid=grid,
@@ -205,7 +212,7 @@ def test__edges_transformed(mask_2d_7x7):
 
     mapper = aa.Mapper(interpolator=interpolator)
 
-    assert interpolator.mesh_geometry.edges_transformed[3] == pytest.approx(
+    assert interpolator.mesh_geometry.edges_transformed[4] == pytest.approx(
         np.array(
             [-1.5, 1.5],  # left
         ),

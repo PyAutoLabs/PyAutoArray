@@ -58,10 +58,10 @@ def test__pixel_signals_from__rectangular_adapt_density_mesh__matches_util(
 ):
 
     mesh_grid = overlay_grid_from(
-        shape_native=(3, 3), grid=grid_2d_sub_1_7x7.over_sampled, buffer=1e-8
+        shape_native=(4, 4), grid=grid_2d_sub_1_7x7.over_sampled, buffer=1e-8
     )
 
-    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(3, 3))
+    mesh = aa.mesh.RectangularRTUAdaptDensity(shape=(4, 4))
 
     # The adapt image is defined on the data's own mask, as it is for a real fit.
 
@@ -78,7 +78,7 @@ def test__pixel_signals_from__rectangular_adapt_density_mesh__matches_util(
     pixel_signals = mapper.pixel_signals_from(signal_scale=2.0)
 
     pixel_signals_util = aa.util.mapper.adaptive_pixel_signals_from(
-        pixels=9,
+        pixels=16,
         signal_scale=2.0,
         pix_indexes_for_sub_slim_index=mapper.pix_indexes_for_sub_slim_index,
         pix_size_for_sub_slim_index=mapper.pix_sizes_for_sub_slim_index,

@@ -1,3 +1,5 @@
+from typing import Optional, Tuple
+
 from autoarray.inversion.mesh.mesh.rectangular_rtu_adapt_density import (
     RectangularRTUAdaptDensity,
 )
@@ -38,6 +40,33 @@ class RectangularUniform(RectangularRTUAdaptDensity):
     neighbour structure and may be internally excluded (zeroed) during
     inversion to improve numerical stability and reduce edge artefacts.
     """
+
+    # There is no guard ring, so a 3x3 mesh has an interior pixel and a boundary.
+    minimum_pixels_per_axis = 3
+
+    def __init__(
+        self,
+        shape: Tuple[int, int] = (3, 3),
+        bandwidth: Optional[float] = None,
+        n_knots: Optional[int] = None,
+        respect_small_datasets: bool = True,
+    ):
+        """
+        See the class docstring. The `bandwidth` and `n_knots` of the adaptive meshes are accepted but not used.
+
+        Parameters
+        ----------
+        shape
+            The 2D dimensions of the rectangular pixel grid `(total_y_pixels, total_x_pixels)`, at least 3x3.
+        respect_small_datasets
+            If `False`, `shape` is not capped when ``PYAUTO_SMALL_DATASETS=1`` is set.
+        """
+        super().__init__(
+            shape=shape,
+            bandwidth=bandwidth,
+            n_knots=n_knots,
+            respect_small_datasets=respect_small_datasets,
+        )
 
     @property
     def zeroed_pixels(self):
