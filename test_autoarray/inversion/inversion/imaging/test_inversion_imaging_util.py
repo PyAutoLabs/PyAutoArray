@@ -1156,3 +1156,24 @@ def test__sparse_lin_alg_imaging_numba__index_array_outside_int32_raises(values)
             psf=None,
             mask=None,
         )
+
+
+def test__curvature_matrix_with_added_to_diag__numba__adds_only_at_the_input_indexes():
+    pytest.importorskip("numba")
+
+    from autoarray.inversion.inversion.imaging_numba import (
+        inversion_imaging_numba_util,
+    )
+
+    curvature_matrix = (
+        inversion_imaging_numba_util.curvature_matrix_with_added_to_diag_from(
+            curvature_matrix=np.ones((4, 4)),
+            value=0.5,
+            no_regularization_index_list=np.array([0, 2]),
+        )
+    )
+
+    expected = np.ones((4, 4))
+    expected[0, 0] = expected[2, 2] = 1.5
+
+    np.testing.assert_array_equal(curvature_matrix, expected)
