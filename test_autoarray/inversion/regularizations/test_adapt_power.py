@@ -58,7 +58,7 @@ def test__uniform_coefficients__matrix_equals_constant_exactly(
     reduce to ``Constant`` of the same coefficient.
     """
     regularization_matrix = aa.reg.AdaptPower(
-        inner_coefficient=coefficient, outer_coefficient=coefficient
+        inner_coefficient=coefficient, outer_coefficient=coefficient, jitter=1.0e-8
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
     regularization_matrix_constant = aa.reg.Constant(
@@ -80,7 +80,7 @@ def test__legacy_adapt_is_twice_constant__documents_the_scatter_asymmetry(
     floor = 1.0e-8 * np.eye(9)
 
     regularization_matrix_adapt = aa.reg.Adapt(
-        inner_coefficient=3.0, outer_coefficient=3.0
+        inner_coefficient=3.0, outer_coefficient=3.0, jitter=1.0e-8
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
     regularization_matrix_constant = aa.reg.Constant(
@@ -118,8 +118,6 @@ def test__power_2_reproduces_legacy_matrix_up_to_the_scatter_factor(
     ``power=2.0`` restores the legacy ``lambda^4`` coefficient scaling. The factor-2 scatter is fixed
     regardless (that is the point of the new class), so the two matrices differ by exactly 2.
     """
-    floor = 1.0e-8 * np.eye(9)
-
     regularization_matrix_legacy = aa.reg.Adapt(
         inner_coefficient=1.0, outer_coefficient=2.0
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
@@ -128,8 +126,8 @@ def test__power_2_reproduces_legacy_matrix_up_to_the_scatter_factor(
         inner_coefficient=1.0, outer_coefficient=2.0, power=2.0
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
-    assert regularization_matrix_legacy - floor == pytest.approx(
-        2.0 * (regularization_matrix_power - floor), rel=1.0e-12
+    assert regularization_matrix_legacy == pytest.approx(
+        2.0 * regularization_matrix_power, rel=1.0e-12
     )
 
 

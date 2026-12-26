@@ -188,7 +188,10 @@ def test__log_det_sparse_spd_from__column_major_matrix__is_scanned_by_row(monkey
         # modes): it is not. See the tolerance note below.
         (
             aa.reg.AdaptSplit(
-                inner_coefficient=0.1, outer_coefficient=10.0, signal_scale=0.1
+                inner_coefficient=0.1,
+                outer_coefficient=10.0,
+                signal_scale=0.1,
+                jitter=1.0e-8,
             ),
             1.0e-7,
         ),

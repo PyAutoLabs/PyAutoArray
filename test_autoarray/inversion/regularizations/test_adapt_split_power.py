@@ -17,7 +17,7 @@ def test__uniform_coefficients__matrix_equals_constant_split_exactly(
     delaunay_mapper_9_3x3, coefficient
 ):
     regularization_matrix = aa.reg.AdaptSplitPower(
-        inner_coefficient=coefficient, outer_coefficient=coefficient
+        inner_coefficient=coefficient, outer_coefficient=coefficient, jitter=1.0e-8
     ).regularization_matrix_from(linear_obj=delaunay_mapper_9_3x3)
 
     regularization_matrix_constant_split = aa.reg.ConstantSplit(
@@ -85,6 +85,7 @@ def test__zeroth__split_leg_equals_constant_split_plus_the_unchanged_zeroth_leg(
         signal_scale=1.0,
         zeroth_coefficient=3.0,
         zeroth_signal_scale=2.0,
+        jitter=1.0e-8,
     ).regularization_matrix_from(linear_obj=delaunay_mapper_9_3x3)
 
     regularization_matrix_expected = aa.reg.ConstantSplit(

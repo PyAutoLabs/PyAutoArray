@@ -388,6 +388,7 @@ def plot_array(
             extent,
             use_log10=use_log10,
             n=contours if (contours is not None and contours > 0) else None,
+            origin_imshow=origin_imshow,
         )
 
     if (

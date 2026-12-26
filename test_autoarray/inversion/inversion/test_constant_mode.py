@@ -148,7 +148,9 @@ def _exact_log_det_and_solution(matrix, vector):
 
 
 def _separated_matrix(curvature_matrix, regularization_matrix, row_sums, blocks):
-    levels = constant_mode.levels_from(regularization_matrix, row_sums, blocks)
+    levels = constant_mode.levels_from(
+        curvature_matrix, regularization_matrix, row_sums, blocks
+    )
 
     return constant_mode.separated_matrix_from(
         curvature_matrix, regularization_matrix, row_sums, blocks, levels
@@ -377,6 +379,73 @@ def test__threshold__terms_are_continuous_across_it(monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("strength", [1.0e-9, 1.0e-6, 1.0e-3, 1.0e2])
+def test__weak_regularization__pixels_without_data__match_exact_arithmetic(
+    strength, backend
+):
+    """
+    The most regularized pixel has no data, and `H` is negligible next to `F`. If that pixel carries the level, the
+    constraint on it is lost to the rounding error of `1^T F 1`, and the factorization is wrong or fails.
+    """
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    rng = np.random.default_rng(4)
+    n, n_data = 9, 6
+
+    mapping = np.zeros((20, n))
+    mapping[:, :n_data] = rng.uniform(0.1, 1.0, (20, n_data)) * 1.0e4
+    curvature_matrix = mapping.T @ mapping
+    data_vector = mapping.T @ rng.uniform(0.0, 1.0e4, 20)
+
+    exact_h = [[Fraction(1.0e-8) * int(i == j) for j in range(n)] for i in range(n)]
+    for i in range(n):
+        for j in range(i):
+            # The links between the pixels without data are the strongest.
+            weight = Fraction(strength) * int(rng.integers(1, 5)) * (3 if j > 5 else 1)
+            exact_h[i][j] -= weight
+            exact_h[j][i] -= weight
+            exact_h[i][i] += weight
+            exact_h[j][j] += weight
+
+    log_det, exact = _exact_log_det_and_solution(
+        [
+            [Fraction(curvature_matrix[i, j]) + exact_h[i][j] for j in range(n)]
+            for i in range(n)
+        ],
+        [Fraction(x) for x in data_vector],
+    )
+
+    blocks = ((0, n),)
+    regularization_matrix = np.array([[float(x) for x in row] for row in exact_h])
+    arrays = [
+        xp.asarray(curvature_matrix),
+        xp.asarray(regularization_matrix),
+        xp.full(n, 1.0e-8),
+    ]
+    levels = constant_mode.levels_from(*arrays, blocks, xp=xp)
+    matrix = constant_mode.separated_matrix_from(*arrays, blocks, levels, xp=xp)
+
+    assert np.argmax(np.diag(regularization_matrix)) >= n_data
+    assert 2.0 * np.sum(
+        np.log(np.diag(np.linalg.cholesky(np.asarray(matrix))))
+    ) == pytest.approx(log_det, abs=1.0e-6)
+
+    solution, _, _ = constant_mode.solution_with_fixed_from(
+        curvature_matrix=arrays[0],
+        regularization_matrix=arrays[1],
+        data_vector=xp.asarray(data_vector),
+        row_sums=arrays[2],
+        blocks=blocks,
+        fixed=xp.zeros(n, dtype=bool),
+        xp=xp,
+    )
+
+    assert np.asarray(solution) == pytest.approx(
+        np.array([float(x) for x in exact]), rel=1.0e-6
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
 @pytest.mark.parametrize("zeroed_pixels", [0, 4])
 @pytest.mark.parametrize("with_func_list", [False, True])
 def test__positive_only__large_coefficient__satisfies_the_optimality_conditions(
@@ -558,7 +627,9 @@ def test__two_blocks_with_the_same_uniform_image__match_exact_arithmetic(
     )
 
     if not pinned:
-        levels = constant_mode.levels_from(arrays[1], arrays[2], blocks, xp=xp)
+        levels = constant_mode.levels_from(
+            arrays[0], arrays[1], arrays[2], blocks, xp=xp
+        )
         matrix = constant_mode.separated_matrix_from(*arrays, blocks, levels, xp=xp)
         factor = np.linalg.cholesky(np.asarray(matrix))
 

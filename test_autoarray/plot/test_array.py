@@ -140,3 +140,57 @@ def test__plot_inversion_reconstruction__uniform_mesh_grid_lands_on_pixel(
         assert _pixel_value_under(ax, float(draw_x), float(draw_y)) == 1.0
     finally:
         plt.close(fig)
+
+
+@pytest.mark.parametrize("zoom_extent_scale", [1.0, 2.0])
+@pytest.mark.parametrize("imshow_origin", ["upper", "lower"], indirect=True)
+def test__plot_inversion_reconstruction__zoom_shows_the_brightest_pixel(
+    imshow_origin, zoom_extent_scale, rectangular_mapper_7x7_3x3
+):
+    mapper = rectangular_mapper_7x7_3x3
+
+    # One bright source pixel away from y = 0 (row 0, column 1 of the 3x3 mesh).
+    pixel_values = np.zeros(9)
+    pixel_values[1] = 1.0
+
+    fig, ax = plt.subplots()
+    try:
+        aplt.plot_inversion_reconstruction(
+            pixel_values=pixel_values,
+            mapper=mapper,
+            zoom_to_brightest=True,
+            zoom_extent_scale=zoom_extent_scale,
+            ax=ax,
+        )
+
+        assert ax.images[0].origin == imshow_origin
+
+        # The view is centred on the bright pixel where it is drawn, and is the right way up.
+        (x_min, x_max), (y_min, y_max) = ax.get_xlim(), ax.get_ylim()
+        assert y_min < y_max
+
+        assert _pixel_value_under(ax, 0.5 * (x_min + x_max), 0.5 * (y_min + y_max)) == 1.0
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("origin_imshow", ["upper", "lower"])
+@pytest.mark.parametrize("imshow_origin", ["upper", "lower"], indirect=True)
+def test__plot_array__contours_follow_the_origin_passed_in(imshow_origin, origin_imshow):
+    array = _bright_block_array()
+
+    fig, ax = plt.subplots()
+    try:
+        aplt.plot_array(array=array, contours=3, origin_imshow=origin_imshow, ax=ax)
+
+        assert ax.images[0].origin == origin_imshow
+
+        contours = [c for c in ax.collections if hasattr(c, "levels")]
+        assert len(contours) == 1
+
+        vertices = np.concatenate([p.vertices for p in contours[0].get_paths()])
+        centre_x, centre_y = 0.5 * (vertices.min(axis=0) + vertices.max(axis=0))
+
+        assert _pixel_value_under(ax, centre_x, centre_y) == 1.0
+    finally:
+        plt.close(fig)

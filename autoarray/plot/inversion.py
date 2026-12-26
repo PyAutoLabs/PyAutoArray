@@ -219,8 +219,6 @@ def plot_inversion_reconstruction(
     )
 
     if extent is None:
-        zoom_to_regions = False
-
         extent = mapper.extent_from(
             values=pixel_values,
             zoom_to_brightest=zoom_to_brightest,
@@ -309,11 +307,10 @@ def plot_inversion_reconstruction(
             ]
         grid = _for_origin(numpy_grid(grid))
 
-        if zoom_to_regions:
-            # Zoom to the regions where they are drawn, after the display reflection.
-            extent = _regions_extent_from(
-                regions=regions, zoom_extent_scale=zoom_extent_scale
-            )
+        # Reflect the view too, so it shows the pixels or regions it zooms to where they are drawn.
+        x_min, x_max, y_min, y_max = extent
+        (y_max, _), (y_min, _) = _for_origin([[y_min, x_min], [y_max, x_max]])
+        extent = (x_min, x_max, float(y_min), float(y_max))
 
     if lines is not None:
         for i, line in enumerate(lines):

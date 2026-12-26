@@ -26,10 +26,12 @@ from autoarray.inversion.mesh.interpolator.delaunay import (
     pix_indexes_delaunay_walk_from,
     pix_indexes_for_sub_slim_index_delaunay_from,
     simplex_indexes_from,
+    walk_tables_from,
 )
 from autoarray.inversion.regularization.regularization_util import (
     split_points_from,
 )
+from autoarray.util.lazy_jit import lazy_jit
 
 # Fixed-shape production caps. The workspace mass-model audit (101 traced
 # Hilbert meshes, including split points) observed maxima of 25 cavity
@@ -297,11 +299,10 @@ def _cavity_triangle_indexes_jax(
     circumradii_squared,
     circumcircle_valid,
     max_cavity_triangles,
+    unroll_candidates,
 ):
     import jax
     import jax.numpy as jnp
-
-    unroll = _sibson_unroll_candidates()
 
     safe_seed = jnp.maximum(seed_simplex, 0)
     cavity = -jnp.ones((max_cavity_triangles,), dtype=jnp.int32)
@@ -336,12 +337,12 @@ def _cavity_triangle_indexes_jax(
             overflow = overflow | (accepted & ~has_space)
             return cavity, count, overflow
 
-        # Unrolled or rolled by ``_sibson_unroll_candidates()``; the two are
+        # Unrolled or rolled by ``unroll_candidates``; the two are
         # bit-identical by construction (same calls, edges 0, 1, 2, same
         # order), and the choice is a backend performance question only --
         # see the comment on ``SIBSON_UNROLL_CANDIDATES``.
         carry = (cavity, count, overflow)
-        if unroll:
+        if unroll_candidates:
             for edge in range(3):
                 carry = add_candidate(edge, carry)
             return carry
@@ -368,6 +369,7 @@ def _sibson_single_from_tables(
     max_cavity_triangles,
     max_neighbors,
     xp,
+    unroll_candidates=False,
 ):
     if xp is np:
         cavity, cavity_size, overflow = _cavity_triangle_indexes_numpy(
@@ -388,6 +390,7 @@ def _sibson_single_from_tables(
             circumradii_squared=circumradii_squared,
             circumcircle_valid=circumcircle_valid,
             max_cavity_triangles=max_cavity_triangles,
+            unroll_candidates=unroll_candidates,
         )
 
     # Sibson weights from the Bowyer-Watson cavity BOUNDARY (PyAutoArray#610).
@@ -862,6 +865,50 @@ def _sibson_mappings_weights_numpy_reference(
     return tuple(np.stack(values) for values in zip(*rows))
 
 
+@lazy_jit(static_argnames=("max_cavity_triangles", "max_neighbors", "unroll_candidates"))
+def _sibson_chunks_jax(
+    chunk_inputs,
+    points,
+    simplices_padded,
+    simplex_neighbors,
+    circumcircles,
+    max_cavity_triangles,
+    max_neighbors,
+    unroll_candidates,
+):
+    """The loops of :func:`sibson_mappings_weights_from_tables` on the JAX path.
+
+    Under :func:`~autoarray.util.lazy_jit.lazy_jit` so that eager calls
+    (``Analysis.fit_for_visualization``) compile the loops once, not every call.
+    ``unroll_candidates`` is an argument, not read from the module inside the
+    loop, because the compiled program would not see it change.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    circumcentres, circumradii_squared, circumcircle_valid = circumcircles
+
+    def single(query, seed_simplex, outside_fallback_index):
+        return _sibson_single_from_tables(
+            query=query,
+            seed_simplex=seed_simplex,
+            outside_fallback_index=outside_fallback_index,
+            points=points,
+            simplices_padded=simplices_padded,
+            simplex_neighbors=simplex_neighbors,
+            circumcentres=circumcentres,
+            circumradii_squared=circumradii_squared,
+            circumcircle_valid=circumcircle_valid,
+            max_cavity_triangles=max_cavity_triangles,
+            max_neighbors=max_neighbors,
+            xp=jnp,
+            unroll_candidates=unroll_candidates,
+        )
+
+    batched_single = jax.vmap(single)
+    return jax.lax.map(lambda args: batched_single(*args), chunk_inputs)
+
+
 def sibson_mappings_weights_from_tables(
     query_points,
     points,
@@ -921,23 +968,6 @@ def sibson_mappings_weights_from_tables(
     """
     if circumcircles is None:
         circumcircles = delaunay_circumcircles_from(points, simplices_padded, xp=xp)
-    circumcentres, circumradii_squared, circumcircle_valid = circumcircles
-
-    def single(query, seed_simplex, outside_fallback_index):
-        return _sibson_single_from_tables(
-            query=query,
-            seed_simplex=seed_simplex,
-            outside_fallback_index=outside_fallback_index,
-            points=points,
-            simplices_padded=simplices_padded,
-            simplex_neighbors=simplex_neighbors,
-            circumcentres=circumcentres,
-            circumradii_squared=circumradii_squared,
-            circumcircle_valid=circumcircle_valid,
-            max_cavity_triangles=max_cavity_triangles,
-            max_neighbors=max_neighbors,
-            xp=xp,
-        )
 
     if xp is np:
         numpy_kwargs = dict(
@@ -954,8 +984,6 @@ def sibson_mappings_weights_from_tables(
         if _sibson_use_numba() and _sibson_numba_eligible(query_points, points):
             return _sibson_mappings_weights_numba(**numpy_kwargs)
         return _sibson_mappings_weights_numpy_reference(**numpy_kwargs)
-
-    import jax
 
     query_count = query_points.shape[0]
     pad = (-query_count) % query_chunk
@@ -974,8 +1002,16 @@ def sibson_mappings_weights_from_tables(
         padded_simplex_indexes.reshape(-1, query_chunk),
         padded_fallback_indexes.reshape(-1, query_chunk),
     )
-    batched_single = jax.vmap(single)
-    outputs = jax.lax.map(lambda args: batched_single(*args), chunk_inputs)
+    outputs = _sibson_chunks_jax(
+        chunk_inputs=chunk_inputs,
+        points=points,
+        simplices_padded=simplices_padded,
+        simplex_neighbors=simplex_neighbors,
+        circumcircles=circumcircles,
+        max_cavity_triangles=max_cavity_triangles,
+        max_neighbors=max_neighbors,
+        unroll_candidates=_sibson_unroll_candidates(),
+    )
     return tuple(
         output.reshape((-1,) + output.shape[2:])[:query_count] for output in outputs
     )
@@ -1040,7 +1076,7 @@ def sibson_mappings_weights_from(
     simplices_padded = -np.ones((2 * points.shape[0], 3), dtype=np.int32)
     neighbors_padded = -np.ones_like(simplices_padded)
     simplices_padded[:simplex_count] = triangle.simplices.astype(np.int32)
-    neighbors_padded[:simplex_count] = triangle.neighbors.astype(np.int32)
+    neighbors_padded[:simplex_count] = walk_tables_from(triangle)[0]
 
     simplex_indexes = simplex_indexes_from(triangle, query_points_np)
     delaunay_mappings = pix_indexes_for_sub_slim_index_delaunay_from(
@@ -1081,7 +1117,7 @@ def scipy_delaunay_nn(
     simplices_padded = -np.ones((2 * points.shape[0], 3), dtype=np.int32)
     neighbors_padded = -np.ones_like(simplices_padded)
     simplices_padded[:simplex_count] = triangle.simplices.astype(np.int32)
-    neighbors_padded[:simplex_count] = triangle.neighbors.astype(np.int32)
+    neighbors_padded[:simplex_count] = walk_tables_from(triangle)[0]
 
     def mappings_weights_for(query_points):
         simplex_indexes = simplex_indexes_from(triangle, query_points)

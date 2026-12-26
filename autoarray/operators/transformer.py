@@ -483,7 +483,6 @@ class TransformerNUFFT(_PrimaryBeamMixin):
         K = int(self._x.shape[0])
 
         if xp.__name__.startswith("jax"):
-            import jax
             import jax.numpy as jnp
 
             _require_nufftax()
@@ -496,24 +495,16 @@ class TransformerNUFFT(_PrimaryBeamMixin):
             if self.chunk_size is None or self.chunk_size >= K:
                 return _nufftax.nufft2d2(x_all, y_all, img, self.eps, -1) * shift_all
 
-            cs = int(self.chunk_size)
-            n_chunks = (K + cs - 1) // cs
-            K_pad = n_chunks * cs
-            x_pad = jnp.pad(x_all, (0, K_pad - K))
-            y_pad = jnp.pad(y_all, (0, K_pad - K))
-            shift_pad = jnp.pad(shift_all, (0, K_pad - K))
-            eps = self.eps
+            from autoarray.operators.nufft_chunks_jax import forward_chunks_from
 
-            def body(carry, i):
-                k0 = i * cs
-                x_s = jax.lax.dynamic_slice(x_pad, (k0,), (cs,))
-                y_s = jax.lax.dynamic_slice(y_pad, (k0,), (cs,))
-                shift_s = jax.lax.dynamic_slice(shift_pad, (k0,), (cs,))
-                vis = _nufftax.nufft2d2(x_s, y_s, img, eps, -1) * shift_s
-                return carry, vis
-
-            _, vis_chunks = jax.lax.scan(body, None, jnp.arange(n_chunks))
-            return vis_chunks.reshape(K_pad)[:K]
+            return forward_chunks_from(
+                x=x_all,
+                y=y_all,
+                shift=shift_all,
+                image=img,
+                chunk_size=int(self.chunk_size),
+                eps=self.eps,
+            )
 
         img = image_native_2d[::-1, :].astype(np.complex128)
 
@@ -589,7 +580,6 @@ class TransformerNUFFT(_PrimaryBeamMixin):
         K = int(self._x.shape[0])
 
         if xp.__name__.startswith("jax"):
-            import jax
             import jax.numpy as jnp
 
             _require_nufftax()
@@ -604,27 +594,16 @@ class TransformerNUFFT(_PrimaryBeamMixin):
                 image = jnp.real(f)[::-1, :]
                 return Array2D(values=image, mask=self.real_space_mask)
 
-            cs = int(self.chunk_size)
-            n_chunks = (K + cs - 1) // cs
-            K_pad = n_chunks * cs
-            x_pad = jnp.pad(x_all, (0, K_pad - K))
-            y_pad = jnp.pad(y_all, (0, K_pad - K))
-            c_pad = jnp.pad(c_all, (0, K_pad - K))
-            eps = self.eps
-            idx = jnp.arange(cs)
+            from autoarray.operators.nufft_chunks_jax import adjoint_chunks_from
 
-            def body(f_accum, i):
-                k0 = i * cs
-                x_s = jax.lax.dynamic_slice(x_pad, (k0,), (cs,))
-                y_s = jax.lax.dynamic_slice(y_pad, (k0,), (cs,))
-                c_s = jax.lax.dynamic_slice(c_pad, (k0,), (cs,))
-                valid = (idx + k0) < K
-                c_s = jnp.where(valid, c_s, jnp.complex128(0))
-                f_chunk = _nufftax.nufft2d1(x_s, y_s, c_s, n_modes, eps, +1)
-                return f_accum + f_chunk, None
-
-            f_init = jnp.zeros((n_y, n_x), dtype=jnp.complex128)
-            f_total, _ = jax.lax.scan(body, f_init, jnp.arange(n_chunks))
+            f_total = adjoint_chunks_from(
+                x=x_all,
+                y=y_all,
+                c=c_all,
+                n_modes=n_modes,
+                chunk_size=int(self.chunk_size),
+                eps=self.eps,
+            )
             image = jnp.real(f_total)[::-1, :]
             return Array2D(values=image, mask=self.real_space_mask)
 

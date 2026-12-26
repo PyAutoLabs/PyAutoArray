@@ -30,6 +30,8 @@ from typing import NamedTuple, Optional, Tuple
 
 import numpy as np
 
+from autoarray.util.lazy_jit import lazy_jit
+
 Blocks = Tuple[Tuple[int, int], ...]
 
 # The largest jitter, relative to the variances, with which a factor of `C` is used to find the parameters which are zero.
@@ -124,10 +126,14 @@ def _transform_from(system: System, matrix_list, xp=np) -> np.ndarray:
     return transform
 
 
-def _cholesky_jax_from(covariance, jitter: float):
+@lazy_jit(static_argnames=("jitter", "jitter_max"))
+def _cholesky_jax_from(covariance, jitter: float, jitter_max: float):
     """
     The Cholesky factor of `covariance`, whose jitter is raised until there is one, as in `cholesky_factors_from`. It is NaN
-    if there is none for a jitter below `JITTER_MAX`. No gradient passes through it.
+    if there is none for a jitter below `jitter_max`. No gradient passes through it.
+
+    A module-level function whose arrays are all arguments, so that an eager call (`Analysis.fit_for_visualization`)
+    reuses its compiled loop (see `autoarray.util.lazy_jit.lazy_jit`).
     """
     import jax
     import jax.numpy as jnp
@@ -139,7 +145,7 @@ def _cholesky_jax_from(covariance, jitter: float):
         return jnp.linalg.cholesky(covariance + jnp.diag(value * variances))
 
     return jax.lax.while_loop(
-        lambda state: ~jnp.all(jnp.isfinite(state[1])) & (10.0 * state[0] < JITTER_MAX),
+        lambda state: ~jnp.all(jnp.isfinite(state[1])) & (10.0 * state[0] < jitter_max),
         lambda state: (10.0 * state[0], factor_from(10.0 * state[0])),
         (jnp.asarray(jitter), factor_from(jitter)),
     )[1]
@@ -157,7 +163,11 @@ def cholesky_factors_from(system: System, xp=np) -> Tuple[np.ndarray, ...]:
         jitter = 10.0 * covariance.shape[0] * np.finfo(np.float64).eps
 
         if xp is not np:
-            factor_list.append(_cholesky_jax_from(covariance=covariance, jitter=jitter))
+            factor_list.append(
+                _cholesky_jax_from(
+                    covariance=covariance, jitter=jitter, jitter_max=JITTER_MAX
+                )
+            )
             continue
 
         variances = np.diagonal(covariance)
@@ -423,6 +433,59 @@ def violation_from(
     )
 
 
+@lazy_jit(static_argnames=("blocks", "violation_steps"))
+def _corrected_fixed_jax_from(
+    system: System, blocks: Blocks, data_vector, fixed, free, violation_steps: int
+):
+    """
+    The loop of `positive_only_from` on the JAX path which corrects the mask of the parameters that are zero. It returns the
+    mask with the smallest violation, and that violation. The `blocks` of `system` are given separately, as they are static.
+
+    A module-level function whose arrays are all arguments, so that an eager call (`Analysis.fit_for_visualization`)
+    reuses its compiled loop (see `autoarray.util.lazy_jit.lazy_jit`).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    # The set of parameters which are zero is not differentiable. The solution for the final set is, and is computed by
+    # `positive_only_from`.
+    constants = jax.lax.stop_gradient((system, data_vector))
+    constant_system = constants[0]._replace(blocks=blocks)
+
+    def violation_and_index_from(mask):
+        solution = solution_from(constant_system, constants[1], mask, xp=jnp)
+        violations, tolerance = violation_from(
+            constant_system, constants[1], *solution, mask, free, xp=jnp
+        )
+        index = jnp.argmin(violations)
+
+        return violations[index], index, tolerance
+
+    def corrected_from(state):
+        step, mask, _, index, best, best_violation = state
+        mask = mask.at[index].set(~mask[index])
+        violation, index, _ = violation_and_index_from(mask)
+        better = violation > best_violation
+
+        return (
+            step + 1,
+            mask,
+            violation,
+            index,
+            jnp.where(better, mask, best),
+            jnp.where(better, violation, best_violation),
+        )
+
+    violation, index, tolerance = violation_and_index_from(fixed)
+
+    *_, fixed, violation = jax.lax.while_loop(
+        lambda state: (state[0] < violation_steps) & (state[2] < -tolerance),
+        corrected_from,
+        (0, fixed, violation, index, fixed, violation),
+    )
+    return fixed, violation
+
+
 def positive_only_from(
     system: System,
     data_vector: np.ndarray,
@@ -482,42 +545,13 @@ def positive_only_from(
 
         return best
 
-    import jax
-
-    # The set of parameters which are zero is not differentiable. The solution for the final set is, and is computed below.
-    constants = jax.lax.stop_gradient((system._replace(blocks=()), data_vector))
-    constant_system = constants[0]._replace(blocks=system.blocks)
-
-    def violation_and_index_from(mask):
-        solution = solution_from(constant_system, constants[1], mask, xp=xp)
-        violations, tolerance = violation_from(
-            constant_system, constants[1], *solution, mask, free, xp=xp
-        )
-        index = xp.argmin(violations)
-
-        return violations[index], index, tolerance
-
-    def corrected_from(state):
-        step, mask, _, index, best, best_violation = state
-        mask = mask.at[index].set(~mask[index])
-        violation, index, _ = violation_and_index_from(mask)
-        better = violation > best_violation
-
-        return (
-            step + 1,
-            mask,
-            violation,
-            index,
-            xp.where(better, mask, best),
-            xp.where(better, violation, best_violation),
-        )
-
-    violation, index, tolerance = violation_and_index_from(fixed)
-
-    *_, fixed, violation = jax.lax.while_loop(
-        lambda state: (state[0] < VIOLATION_STEPS) & (state[2] < -tolerance),
-        corrected_from,
-        (0, fixed, violation, index, fixed, violation),
+    fixed, violation = _corrected_fixed_jax_from(
+        system=system._replace(blocks=()),
+        blocks=system.blocks,
+        data_vector=data_vector,
+        fixed=fixed,
+        free=free,
+        violation_steps=VIOLATION_STEPS,
     )
 
     # The comparison is `False` for NaN.

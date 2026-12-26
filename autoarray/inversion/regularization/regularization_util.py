@@ -355,6 +355,7 @@ def _pixel_splitted_regularization_matrix_reference(
     splitted_mappings: np.ndarray,
     splitted_sizes: np.ndarray,
     splitted_weights: np.ndarray,
+    jitter: float = 1.0e-8,
 ) -> np.ndarray:
     """
     Pure-Python reference for the split-pixel regularization matrix, retained verbatim as the
@@ -372,7 +373,7 @@ def _pixel_splitted_regularization_matrix_reference(
     regularization_weight = regularization_weights**2.0
 
     for i in range(parameters):
-        regularization_matrix[i, i] += 2e-8
+        regularization_matrix[i, i] += 2.0 * jitter
 
         for j in range(4):
             k = i * 4 + j
@@ -398,11 +399,11 @@ def _pixel_splitted_regularization_matrix_reference(
 
 @numba_util.jit()
 def _pixel_splitted_regularization_matrix_kernel(
-    regularization_weight, splitted_mappings, splitted_sizes, splitted_weights
+    regularization_weight, splitted_mappings, splitted_sizes, splitted_weights, jitter
 ):
     """
     Scatters every split-point stencil's outer product into the dense `(P, P)` regularization
-    matrix: the `2e-8` diagonal jitter first, then both triangles of each row's
+    matrix: twice the diagonal `jitter` first, then both triangles of each row's
     `weight[l] * weight[l + m] * regularization_weight[i]` product, then the diagonal halving.
 
     `regularization_weight` arrives already squared. The accumulation order matches
@@ -413,7 +414,7 @@ def _pixel_splitted_regularization_matrix_kernel(
     regularization_matrix = np.zeros((parameters, parameters))
 
     for i in range(parameters):
-        regularization_matrix[i, i] += 2e-8
+        regularization_matrix[i, i] += 2.0 * jitter
 
         for j in range(4):
             k = i * 4 + j
@@ -446,6 +447,7 @@ def pixel_splitted_regularization_matrix_np_from(
     splitted_mappings: np.ndarray,
     splitted_sizes: np.ndarray,
     splitted_weights: np.ndarray,
+    jitter: float = 1.0e-8,
 ) -> np.ndarray:
     """
     Returns the split-pixel regularization matrix on the numpy path, via a numba kernel which is
@@ -456,6 +458,7 @@ def pixel_splitted_regularization_matrix_np_from(
         splitted_mappings,
         splitted_sizes,
         splitted_weights,
+        jitter,
     )
 
 
@@ -467,6 +470,7 @@ def pixel_splitted_regularization_matrix_from(
     xp=np,
     compact_width: int = SPLIT_REG_COMPACT_WIDTH,
     wide_row_budget: int = SPLIT_REG_WIDE_ROW_BUDGET,
+    jitter: float = 1.0e-8,
 ):
     """
     Returns the regularization matrix for the adaptive split-pixel regularization scheme.
@@ -521,6 +525,8 @@ def pixel_splitted_regularization_matrix_from(
     wide_row_budget
         The number of widest rows given a full-width supplementary scatter on the JAX path (see
         :data:`SPLIT_REG_WIDE_ROW_BUDGET`). Ignored on the numpy path.
+    jitter
+        A value added to every diagonal entry of the matrix.
 
     Returns
     -------
@@ -533,6 +539,7 @@ def pixel_splitted_regularization_matrix_from(
             splitted_mappings=splitted_mappings,
             splitted_sizes=splitted_sizes,
             splitted_weights=splitted_weights,
+            jitter=jitter,
         )
 
     import jax
@@ -545,8 +552,8 @@ def pixel_splitted_regularization_matrix_from(
     # Square, positive regularization weights
     reg_w = regularization_weights**2.0  # (P,)
 
-    # Add diagonal jitter (2e-8)
-    reg_mat = jnp.eye(P) * 2e-8  # (P, P)
+    # Add twice the diagonal jitter
+    reg_mat = jnp.eye(P) * (2.0 * jitter)  # (P, P)
 
     # ----- Build all 4P contributions at once -----
 
@@ -612,7 +619,7 @@ def pixel_splitted_regularization_matrix_from(
         overflow = None
 
     # Divide diagonal by 2
-    reg_mat = reg_mat.at[jnp.diag_indices(reg_mat.shape[0])].add(-1e-8)
+    reg_mat = reg_mat.at[jnp.diag_indices(reg_mat.shape[0])].add(-jitter)
 
     if overflow is not None:
         # Poison the matrix on overflow, matching the Sibson cap convention (NaN weights -> NaN

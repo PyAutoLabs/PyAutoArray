@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import autoarray as aa
 
@@ -211,3 +212,48 @@ def test__array_2d_from():
     arr_zoomed = zoom.array_2d_from(array=arr, buffer=0)
 
     assert arr_zoomed.mask.origin == (0.0, 1.0)
+
+
+@pytest.mark.parametrize("origin", [(0.0, 0.0), (0.5, 0.3)])
+@pytest.mark.parametrize("centre", [(0.0, 0.0), (2.0, -1.0)])
+def test__zoomed_regions_are_centred_on_the_unmasked_pixels(centre, origin):
+    mask = aa.Mask2D.circular(
+        shape_native=(100, 100),
+        pixel_scales=0.1,
+        radius=2.0,
+        centre=centre,
+        origin=origin,
+    )
+    zoom = aa.Zoom2D(mask=mask)
+
+    y, x = mask.mask_centre
+
+    # Buffers of 0 and 1 pixels around the 40 x 40 pixels of the circle.
+    assert zoom.extent_from(buffer=0) == pytest.approx((x - 2.0, x + 2.0, y - 2.0, y + 2.0))
+    assert zoom.extent_from(buffer=1) == pytest.approx((x - 2.1, x + 2.1, y - 2.1, y + 2.1))
+
+    mask_zoom = zoom.mask_2d_from(buffer=1)
+
+    assert mask_zoom.shape_native == (42, 42)
+    assert mask_zoom.geometry.extent == pytest.approx(zoom.extent_from(buffer=1))
+
+    # Every unmasked pixel keeps the coordinates it has in the full mask.
+    assert aa.Grid2D.from_mask(mask=mask_zoom).array == pytest.approx(
+        aa.Grid2D.from_mask(mask=mask).array
+    )
+
+    array = aa.Array2D(values=np.ones((100, 100)), mask=mask)
+
+    assert zoom.array_2d_from(array=array, buffer=1).mask.origin == mask_zoom.origin
+
+
+def test__mask_2d_from__keeps_sky_frame_and_row_order():
+    mask = aa.Mask2D.circular(shape_native=(10, 10), pixel_scales=1.0, radius=3.0)
+
+    assert aa.Zoom2D(mask=mask).mask_2d_from().sky_frame == "unknown"
+
+    mask.rows_native = False
+    assert aa.Zoom2D(mask=mask).mask_2d_from().rows_native is False
+
+    mask.sky_frame = "north_up"
+    assert aa.Zoom2D(mask=mask).mask_2d_from().sky_frame == "north_up"

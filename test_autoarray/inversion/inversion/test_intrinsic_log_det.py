@@ -1,8 +1,8 @@
 """
 PyAutoArray#682: the evidence's ``log det H`` term for intrinsic regularization schemes.
 
-The smoothness schemes build an ``H`` whose constant vector is an exact null mode, held up only by the 1e-8
-diagonal jitter. The evidence therefore normalises them with the pseudo-determinant (the product of the
+The smoothness schemes build an ``H`` whose constant vector is an exact null mode, held up at
+most by a 1e-8 diagonal jitter. The evidence therefore normalises them with the pseudo-determinant (the product of the
 non-zero eigenvalues), and ``AbstractRegularization.has_constant_null_mode`` says which schemes those are.
 """
 
@@ -56,7 +56,7 @@ def _matrix_from(regularization, mapper):
 @pytest.mark.parametrize("regularization, mesh", _cases(SCHEMES))
 def test__has_constant_null_mode__matches_measured_spectrum(regularization, mesh):
     """
-    The flag must describe the matrix: an intrinsic scheme's smallest eigenvalue is the jitter with the
+    The flag must describe the matrix: an intrinsic scheme's smallest eigenvalue is the jitter (if any) with the
     constant vector as its eigenvector and an O(1) gap above it; every other scheme is positive-definite
     without the jitter.
     """
@@ -101,7 +101,7 @@ def test__log_det_regularization_matrix_term__intrinsic__is_pseudo_determinant(
 ):
     """
     The term equals an independent eigenvalue pseudo-determinant (log of the non-zero eigenvalues), not the
-    full determinant, which differs from it by the log of the ~1e-8 jitter.
+    full determinant, which differs from it by the log of the 1e-8 jitter if there is one.
     """
     mapper = _mapper_with(regularization, mesh)
     matrix = np.asarray(mapper.regularization_matrix)
@@ -111,6 +111,11 @@ def test__log_det_regularization_matrix_term__intrinsic__is_pseudo_determinant(
     log_det = _inversion_from([mapper]).log_det_regularization_matrix_term
 
     assert log_det == pytest.approx(np.sum(np.log(eigenvalues[1:])), abs=1.0e-7)
+
+    # An `Adapt` scheme has no jitter by default, so its constant mode is exactly null.
+    if isinstance(regularization, aa.reg.Adapt):
+        assert abs(eigenvalues[0]) < 1.0e-14 * eigenvalues[-1]
+        return
 
     # The full determinant differs by the log of the constant-mode eigenvalue: the 1e-8 jitter plus round-off
     # of order eps * ||H||. That round-off is what the pseudo-determinant removes; at `Adapt` outer=10 it is

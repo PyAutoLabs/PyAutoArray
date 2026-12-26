@@ -886,6 +886,7 @@ def _apply_contours(
     extent,
     use_log10: bool = False,
     n: Optional[int] = None,
+    origin_imshow: Optional[str] = None,
 ) -> None:
     """Draw contour lines over a 2D image panel.
 
@@ -911,6 +912,9 @@ def _apply_contours(
     n
         Explicit number of contour levels (overrides config).  When ``None``
         the config value is used.
+    origin_imshow
+        The ``origin`` the panel's raster is drawn with (``"upper"`` or
+        ``"lower"``).  When ``None`` the config value is used.
     """
     try:
         from autonerves import conf
@@ -954,7 +958,9 @@ def _apply_contours(
         # with origin="lower" row 0 maps to ymin (Y increases across rows).
         ny, nx = array.shape[:2]
         if extent is not None:
-            origin = _conf_imshow_origin()
+            origin = (
+                _conf_imshow_origin() if origin_imshow is None else origin_imshow
+            )
             xs = np.linspace(extent[0], extent[1], nx)
             if origin == "upper":
                 ys = np.linspace(extent[3], extent[2], ny)  # ymax → ymin
