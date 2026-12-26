@@ -335,9 +335,9 @@ def _replay(monkeypatch, systems, memo=True):
     original = fnnls_mod.fnnls_cholesky
     captured = []
 
-    def _wrapped(ZTZ, ZTx, P_initial=np.zeros(0, dtype=int), stats=None, factor=None):
+    def _wrapped(ZTZ, ZTx, P_initial=np.zeros(0, dtype=int), stats=None, factor=None, **kwargs):
         captured.append(stats)
-        return original(ZTZ, ZTx, P_initial, stats=stats, factor=factor)
+        return original(ZTZ, ZTx, P_initial, stats=stats, factor=factor, **kwargs)
 
     monkeypatch.setattr(fnnls_mod, "fnnls_cholesky", _wrapped)
 

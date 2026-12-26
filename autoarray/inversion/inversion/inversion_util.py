@@ -543,7 +543,7 @@ def reconstruction_positive_only_from(
     # measured 3-7 % slower than fnnls and lost to its warm-start memo (PyAutoArray#566), so fnnls stays.
     try:
 
-        from autoarray.util.fnnls import fnnls_cholesky
+        from autoarray.util.fnnls import fnnls_cholesky, initial_passive_set_from
         from autoarray.inversion.inversion import nnls_memo
 
         use_memo = (
@@ -579,15 +579,28 @@ def reconstruction_positive_only_from(
         stats["warm_start_fallback"] = False
         stats["warm_start_backoff"] = backoff
 
+        def solve_from(guess):
+            start = initial_passive_set_from(
+                curvature_reg_matrix, data_vector, guess=guess
+            )
+            solution = fnnls_cholesky(
+                curvature_reg_matrix,
+                (data_vector).T,
+                P_initial=start.passive_set,
+                P_initial_factor=start.factor,
+                stats=stats,
+                factor=factor,
+            )
+            # The memo judges how wrong the guess was, not the improved set the
+            # solve started from.
+            solved = np.zeros(n, dtype=bool)
+            solved[stats["passive_set"]] = True
+            stats["warm_start_errors"] = int(np.count_nonzero(start.guess != solved))
+            return solution
+
         if entry is not None:
             try:
-                reconstruction = fnnls_cholesky(
-                    curvature_reg_matrix,
-                    (data_vector).T,
-                    P_initial=entry.passive_set,
-                    stats=stats,
-                    factor=factor,
-                )
+                reconstruction = solve_from(guess=entry.passive_set)
                 stats["seed_source"] = "memo"
             except (RuntimeError, np.linalg.LinAlgError, ValueError):
                 # A seed from a previous evaluation is a guess about a
@@ -600,13 +613,7 @@ def reconstruction_positive_only_from(
             reconstruction = None
 
         if reconstruction is None:
-            reconstruction = fnnls_cholesky(
-                curvature_reg_matrix,
-                (data_vector).T,
-                P_initial=np.linalg.solve(curvature_reg_matrix, data_vector) > 0,
-                stats=stats,
-                factor=factor,
-            )
+            reconstruction = solve_from(guess=None)
             stats["seed_source"] = "dense"
 
         if use_memo:
