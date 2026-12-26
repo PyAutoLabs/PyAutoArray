@@ -535,7 +535,10 @@ def test__convolve_over_sample_size__blurring_mask_padding__delta_kernel_identit
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
         state = convolver.state_from(mask=mask)
-        assert any("Mask padded" in str(x.message) for x in w)
+        messages = [str(x.message) for x in w if "Mask padded" in str(x.message)]
+
+    assert messages
+    assert not any("np.int64" in message for message in messages)
 
     assert state.image_mask.shape_native == (11, 11)
 
