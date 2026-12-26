@@ -81,7 +81,7 @@ class AbstractRegularization:
 
     This holds for the smoothness schemes whose every row of ``B`` sums to zero (``Constant``, ``ConstantSplit``,
     ``Adapt``, ``AdaptPower``, ``AdaptSplit``, ``AdaptSplitPower``); their ``H`` is singular except for the small
-    diagonal jitter added for numerical stability. It does not hold for schemes with a zeroth-order term or a
+    diagonal jitter which the ``Constant`` schemes add. It does not hold for schemes with a zeroth-order term or a
     kernel covariance, whose ``H`` is positive-definite in its own right.
 
     When ``True`` the Bayesian evidence normalises the prior with the **pseudo-determinant** of ``H`` (the product of
@@ -231,13 +231,13 @@ class AbstractRegularization:
         analytic expression for them.
 
         The terms of `H` which penalize differences between pixels sum to zero along every row, so the sums contain only
-        what acts on a pixel's own value: the `1e-8` diagonal jitter and any zeroth-order term. Summing the entries of
+        what acts on a pixel's own value: the diagonal jitter and any zeroth-order term. Summing the entries of
         a computed `H` instead would give the rounding error of its largest entries, which is what an inversion must
         avoid at large coefficients (see `autoarray.inversion.inversion.constant_mode`).
 
-        A scheme whose `has_constant_null_mode` is `True` has only the jitter. Schemes which add a zeroth-order term
-        override this method and `has_exact_row_sums`, and for the kernel schemes, whose `H` is the inverse of a
-        covariance matrix, it is `None`.
+        A scheme whose `has_constant_null_mode` is `True` has only the jitter, which is `1e-8` unless the scheme overrides
+        this method. Schemes which add a zeroth-order term override it and `has_exact_row_sums`, and for the kernel schemes,
+        whose `H` is the inverse of a covariance matrix, it is `None`.
 
         Parameters
         ----------

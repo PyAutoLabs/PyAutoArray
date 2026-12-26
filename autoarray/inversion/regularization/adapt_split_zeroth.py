@@ -1,6 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from typing import TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -24,6 +24,7 @@ class AdaptSplitZeroth(Adapt):
         inner_coefficient: float = 1.0,
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
+        jitter: Optional[float] = None,
     ):
         """
         Regularization which uses zeroth order regularization, the derivatives at a cross of four points around each
@@ -98,6 +99,11 @@ class AdaptSplitZeroth(Adapt):
         signal_scale
             A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
             low signal regions.
+        jitter
+            A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
+            unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
+            versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
+            evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
 
         validate_coefficient(coefficient=zeroth_coefficient, name="zeroth_coefficient")
@@ -108,26 +114,51 @@ class AdaptSplitZeroth(Adapt):
             inner_coefficient=inner_coefficient,
             outer_coefficient=outer_coefficient,
             signal_scale=signal_scale,
+            jitter=jitter,
         )
 
     @property
     def has_exact_row_sums(self) -> bool:
         return True
 
-    def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+    def _zeroth_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
-        Returns the exact sum of every row of the regularization matrix: the `1e-8` jitter plus the zeroth-order term,
-        because the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        Returns the regularization weights of the zeroth-order term, whose squares are its diagonal entries.
         """
         brightness_zeroth = BrightnessZeroth(
-            coefficient=self.zeroth_coefficient, signal_scale=self.zeroth_signal_scale
+            coefficient=self.zeroth_coefficient,
+            signal_scale=self.zeroth_signal_scale,
         )
 
-        weights = brightness_zeroth.regularization_weights_from(
+        return brightness_zeroth.regularization_weights_from(
             linear_obj=linear_obj, xp=xp
         )
 
-        return 1e-8 + weights**2.0
+    def jitter_from(self, linear_obj: LinearObj, xp=np) -> float:
+        """
+        Returns the value added to every diagonal entry of the regularization matrix (see `Adapt.jitter_from`).
+
+        The evidence of this scheme uses the full determinant of the matrix, whose constant mode only the zeroth-order
+        term holds up. The `1.0e-8` jitter is therefore also kept if every weight of that term is zero, for example
+        because `zeroth_coefficient=0.0`.
+        """
+        jitter = super().jitter_from(linear_obj=linear_obj, xp=xp)
+
+        if getattr(self, "jitter", 1.0e-8) is not None:
+            return jitter
+
+        weights = self._zeroth_weights_from(linear_obj=linear_obj, xp=xp)
+
+        return self._jitter_if((jitter > 0.0) | ~xp.any(weights != 0.0), xp=xp)
+
+    def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the exact sum of every row of the regularization matrix: the jitter plus the zeroth-order term,
+        because the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        """
+        weights = self._zeroth_weights_from(linear_obj=linear_obj, xp=xp)
+
+        return self.jitter_from(linear_obj=linear_obj, xp=xp) + weights**2.0
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -166,6 +197,7 @@ class AdaptSplitZeroth(Adapt):
                 splitted_sizes=splitted_sizes,
                 splitted_weights=splitted_weights,
                 xp=xp,
+                jitter=self.jitter_from(linear_obj=linear_obj, xp=xp),
             )
         )
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from typing import TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -18,6 +18,7 @@ class AdaptSplitPower(AdaptSplit):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         power: float = 1.0,
+        jitter: Optional[float] = None,
     ):
         """
         Regularization which uses the derivatives at a cross of four points around each pixel centre and values
@@ -70,11 +71,17 @@ class AdaptSplitPower(AdaptSplit):
             ``ConstantSplit`` convention; ``2.0`` is the legacy ``AdaptSplit`` convention. This is a convention
             switch, not a model parameter -- the shipped prior config fixes it as a ``Constant`` prior so a
             search never samples it.
+        jitter
+            A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
+            unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
+            versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
+            evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
         super().__init__(
             inner_coefficient=inner_coefficient,
             outer_coefficient=outer_coefficient,
             signal_scale=signal_scale,
+            jitter=jitter,
         )
 
         self.power = power

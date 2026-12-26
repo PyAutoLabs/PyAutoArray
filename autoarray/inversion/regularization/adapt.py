@@ -1,6 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from typing import TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -63,6 +63,7 @@ def weighted_regularization_matrix_from(
     regularization_weights: np.ndarray,
     neighbors: np.ndarray,
     xp=np,
+    jitter: float = 1.0e-8,
 ) -> np.ndarray:
     """
     Returns the regularization matrix of the adaptive regularization scheme (e.g. ``Adapt``).
@@ -85,6 +86,8 @@ def weighted_regularization_matrix_from(
     neighbors_sizes
         An array of length (total_pixels) which gives the number of neighbors of every pixel in the
         Delaunay grid.
+    jitter
+        A value added to every diagonal entry of the matrix.
 
     Returns
     -------
@@ -111,12 +114,12 @@ def weighted_regularization_matrix_from(
     mat = xp.zeros((S + 1, S + 1), dtype=regularization_weights.dtype)
 
     # 5) Scatter into the diagonal:
-    #    - the tiny 1e-8 floor on each i < S
+    #    - the jitter on each i < S
     #    - sum_j reg_w[j] into diag[i]
     #    - sum contributions reg_w[j] into diag[j]
     #    (diagonal at OUT=S picks up zeros only)
     diag_updates_i = xp.concatenate(
-        [xp.full((S,), 1e-8), xp.zeros((1,))], axis=0  # out‐of‐bounds slot stays zero
+        [xp.full((S,), jitter), xp.zeros((1,))], axis=0  # out‐of‐bounds slot stays zero
     )
 
     if xp.__name__.startswith("jax"):
@@ -144,6 +147,7 @@ def weighted_regularization_matrix_single_scatter_from(
     regularization_weights: np.ndarray,
     neighbors: np.ndarray,
     xp=np,
+    jitter: float = 1.0e-8,
 ) -> np.ndarray:
     """
     Returns the regularization matrix of the adaptive regularization scheme, scattering every mesh edge
@@ -163,7 +167,7 @@ def weighted_regularization_matrix_single_scatter_from(
     The edge weight is the mean of the two endpoints' squared regularization weights,
     ``0.5 * (w_i ** 2 + w_j ** 2)``. This is symmetric in ``(i, j)`` (so the matrix is symmetric even
     for wildly varying adaptive weights), reduces to ``w ** 2`` when the weights are uniform, and makes
-    the result a weighted graph Laplacian plus a ``1e-8`` diagonal floor -- so its rows sum to the floor
+    the result a weighted graph Laplacian plus a diagonal of ``jitter`` -- so its rows sum to the jitter
     and it is positive semi-definite by construction.
 
     The legacy builder is left untouched: halving it in place would silently change the effective
@@ -177,6 +181,8 @@ def weighted_regularization_matrix_single_scatter_from(
     neighbors
         An array of length (total_pixels) which provides the index of all neighbors of every pixel in
         the mesh grid (entries of -1 correspond to no neighbor).
+    jitter
+        A value added to every diagonal entry of the matrix.
 
     Returns
     -------
@@ -208,7 +214,7 @@ def weighted_regularization_matrix_single_scatter_from(
     mat = xp.zeros((S + 1, S + 1), dtype=regularization_weights.dtype)
 
     diag_updates_i = xp.concatenate(
-        [xp.full((S,), 1e-8), xp.zeros((1,))], axis=0  # out-of-bounds slot stays zero
+        [xp.full((S,), jitter), xp.zeros((1,))], axis=0  # out-of-bounds slot stays zero
     )
 
     # 6) Scatter each ordered pair exactly once: onto the diagonal of i and the (i, j) off-diagonal
@@ -234,6 +240,7 @@ class Adapt(AbstractRegularization):
         inner_coefficient: float = 1.0,
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
+        jitter: Optional[float] = None,
     ):
         """
         Regularization which uses the neighbors of the mesh (e.g. shared Delaunay vertexes) and values adaptred to the
@@ -310,6 +317,11 @@ class Adapt(AbstractRegularization):
         signal_scale
             A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
             low signal regions.
+        jitter
+            A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
+            unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
+            versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
+            evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
 
         super().__init__()
@@ -319,6 +331,49 @@ class Adapt(AbstractRegularization):
         validate_coefficient(coefficient=outer_coefficient, name="outer_coefficient")
         self.outer_coefficient = outer_coefficient
         self.signal_scale = signal_scale
+        self.jitter = jitter
+
+    def jitter_from(self, linear_obj: LinearObj, xp=np) -> float:
+        """
+        Returns the value added to every diagonal entry of the regularization matrix `H`: `jitter`, or zero if it is `None`.
+
+        The smoothness terms scale with the squared regularization weights, so at small coefficients they are smaller than
+        the `1.0e-8` which earlier versions always added. That value then acted as a second regularization, which set
+        `log det H` and made the evidence too high, by hundreds at a coefficient of `1.0e-4`. An inversion does not need it:
+        it separates the constant mode, which is the only null mode of these terms (see `has_constant_null_mode`).
+
+        That is not so if a coefficient is exactly zero, because pixels may then have no regularization at all. The
+        `1.0e-8` is kept for this case, without which `H` could not be factorized.
+
+        An object which was pickled by an earlier version has no `jitter`, and keeps the `1.0e-8` it was fitted with.
+        """
+        jitter = getattr(self, "jitter", 1.0e-8)
+
+        if jitter is not None:
+            return jitter
+
+        return self._jitter_if(
+            (self.inner_coefficient == 0.0) | (self.outer_coefficient == 0.0), xp=xp
+        )
+
+    @staticmethod
+    def _jitter_if(is_singular, xp=np) -> float:
+        """
+        The `1.0e-8` jitter if the regularization matrix would otherwise be singular, else zero.
+        """
+        if xp is np:
+            return 1.0e-8 if is_singular else 0.0
+
+        return xp.where(is_singular, 1.0e-8, 0.0)
+
+    def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
+        """
+        Returns the exact sum of every row of the regularization matrix, which is the jitter because the smoothness terms
+        sum to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        """
+        return self.jitter_from(linear_obj=linear_obj, xp=xp) * xp.ones(
+            int(linear_obj.params)
+        )
 
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -370,4 +425,5 @@ class Adapt(AbstractRegularization):
             regularization_weights=regularization_weights,
             neighbors=linear_obj.mesh_geometry.neighbors,
             xp=xp,
+            jitter=self.jitter_from(linear_obj=linear_obj, xp=xp),
         )

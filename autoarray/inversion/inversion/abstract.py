@@ -1939,8 +1939,8 @@ class AbstractInversion:
         # Pseudo-determinant of each intrinsic block (PyAutoArray#682). For a symmetric block `H_b` whose null
         # vector is the constant `1 / sqrt(P_b)`, `pdet(H_b) = P_b * det(H_b with one row and column deleted)`:
         # deleting ("grounding") one pixel removes the constant mode exactly, so the term no longer contains the
-        # `log` of the ~1e-8 diagonal jitter that otherwise holds that mode up, nor the rounding noise of order
-        # `eps * ||H|| / 1e-8` that came with it. The pixel is the most strongly regularized one, for the reason given
+        # `log` of any diagonal jitter, which would otherwise hold that mode up, nor the rounding noise of order
+        # `eps * ||H|| / jitter` that came with it. The pixel is the most strongly regularized one, for the reason given
         # in `constant_mode`. Its index is traced under `jax.jit`, so instead of being deleted its row and column are
         # replaced by those of the identity, which has the same determinant and keeps `H`'s sparsity.
         grounded_indexes = constant_mode.level_indexes_from(
