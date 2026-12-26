@@ -1177,3 +1177,200 @@ def test__curvature_matrix_with_added_to_diag__numba__adds_only_at_the_input_ind
     expected[0, 0] = expected[2, 2] = 1.5
 
     np.testing.assert_array_equal(curvature_matrix, expected)
+
+
+def _curvature_tiles_problem(kernel, shape=(19, 23), pix_pixels=40, seed=3):
+    """A ragged mask larger than one tile in both directions, with a few unmapped image pixels."""
+    rng = np.random.default_rng(seed)
+
+    noise_map = np.where(rng.random(shape) < 0.8, 0.5 + rng.random(shape), 0.0)
+    native_index_for_slim_index = np.argwhere(noise_map > 0.0)
+    data_pixels = len(native_index_for_slim_index)
+
+    pix_lengths = rng.integers(0, 4, size=data_pixels)
+    data_to_pix_unique = np.full((data_pixels, 5), -1)
+    data_weights = np.zeros((data_pixels, 5))
+    for i, length in enumerate(pix_lengths):
+        data_to_pix_unique[i, :length] = rng.choice(pix_pixels, length, replace=False)
+        data_weights[i, :length] = rng.random(length)
+
+    operator, indexes, lengths = (
+        aa.util.inversion_imaging_numba.psf_precision_operator_sparse_from(
+            noise_map_native=noise_map,
+            kernel_native=kernel,
+            native_index_for_slim_index=native_index_for_slim_index,
+        )
+    )
+
+    tiles = aa.util.inversion_imaging_numba.CurvatureTiles(
+        noise_map_native=noise_map,
+        kernel_native=kernel,
+        native_index_for_slim_index=native_index_for_slim_index,
+    )
+
+    mappings = dict(
+        data_to_pix_unique=data_to_pix_unique,
+        data_weights=data_weights,
+        pix_lengths=pix_lengths,
+        pix_pixels=pix_pixels,
+    )
+    pairs = dict(
+        psf_precision_operator=operator,
+        psf_precision_indexes=indexes.astype("int"),
+        psf_precision_lengths=lengths.astype("int"),
+    )
+
+    return tiles, mappings, pairs
+
+
+@pytest.mark.parametrize(
+    "kernel_shape", [(3, 3), (5, 3), (3, 7), (11, 11), (21, 21)], ids=str
+)
+@pytest.mark.parametrize("tile_shape", [(8, 16), (3, 5), (1, 1)], ids=str)
+def test__curvature_tiles__matches_the_pairwise_kernel(kernel_shape, tile_shape):
+    """
+    The kernels have no symmetry, so a transposed or reversed PSF fails, and the two largest reach
+    over several tiles and off the edge of the image.
+    """
+    kernel = np.random.default_rng(9).random(kernel_shape)
+
+    tiles, mappings, pairs = _curvature_tiles_problem(kernel=kernel)
+
+    if tile_shape != tiles.tile_shape:
+        tiles = type(tiles)(
+            noise_map_native=_native_noise_map_of(tiles),
+            kernel_native=kernel,
+            native_index_for_slim_index=np.argwhere(tiles.slim_index_native >= 0),
+            tile_shape=tile_shape,
+        )
+
+    curvature_matrix, off_diag = tiles.curvature_matrix_from(**mappings)
+
+    expected = aa.util.inversion_imaging_numba.curvature_matrix_via_sparse_operator_from(
+        **pairs, **mappings
+    )
+
+    assert curvature_matrix == pytest.approx(expected, rel=1.0e-12, abs=1.0e-12)
+    assert np.array_equal(curvature_matrix, curvature_matrix.T)
+    assert off_diag is None
+
+
+def test__curvature_tiles__block_with_linear_functions_matches_the_blurred_mapping_matrix():
+    """
+    The reference blurs every column of the mapping matrix with an explicit sum over the PSF.
+    """
+    kernel = np.random.default_rng(9).random((5, 7))
+
+    tiles, mappings, pairs = _curvature_tiles_problem(kernel=kernel)
+
+    noise_map = _native_noise_map_of(tiles)
+    native = np.argwhere(tiles.slim_index_native >= 0)
+    noise = noise_map[native[:, 0], native[:, 1]]
+
+    offsets = native[:, None, :] - native[None, :, :] + np.array([2, 3])
+    inside = np.all((offsets >= 0) & (offsets < np.array(kernel.shape)), axis=2)
+    psf_matrix = np.zeros((len(native), len(native)))
+    psf_matrix[inside] = kernel[offsets[inside][:, 0], offsets[inside][:, 1]]
+
+    blurred_mapping_matrix = psf_matrix @ _mapping_matrix_from(**mappings)
+    operated_mapping_matrix = np.random.default_rng(1).normal(size=(len(native), 6))
+
+    curvature_matrix, off_diag = tiles.curvature_matrix_from(
+        **mappings,
+        operated_mapping_matrix_list=[
+            operated_mapping_matrix[:, :2],
+            operated_mapping_matrix[:, 2:],
+        ],
+    )
+
+    assert off_diag == pytest.approx(
+        blurred_mapping_matrix.T @ (operated_mapping_matrix / noise[:, None] ** 2),
+        rel=1.0e-10,
+        abs=1.0e-10,
+    )
+    assert curvature_matrix == pytest.approx(
+        tiles.curvature_matrix_from(**mappings)[0], rel=1.0e-12, abs=1.0e-12
+    )
+
+
+def _native_noise_map_of(tiles):
+    """The noise map a `CurvatureTiles` was built from, on its own padded native grid."""
+    tile_y, tile_x = tiles.tile_shape
+    inverse_noise = np.zeros(tiles.slim_index_native.shape)
+    for (y, x), values in zip(tiles.corners, tiles.inverse_noise):
+        inverse_noise[y : y + tile_y, x : x + tile_x] = values.reshape(tile_y, tile_x)
+    return np.divide(
+        1.0, inverse_noise, out=np.zeros_like(inverse_noise), where=inverse_noise > 0.0
+    )
+
+
+def test__curvature_tiles__is_faster__counts_work_and_rejects_negative_psfs():
+    kernel = np.random.default_rng(9).random((3, 3))
+
+    tiles, mappings, pairs = _curvature_tiles_problem(kernel=kernel)
+
+    arguments = dict(
+        data_to_pix_unique=mappings["data_to_pix_unique"],
+        pix_lengths=mappings["pix_lengths"],
+        pix_pixels=mappings["pix_pixels"],
+    )
+
+    # The choice is made on the number of stored pairs, so an operator that stores none leaves the
+    # pairwise kernel almost nothing to do and one that stores very many leaves it too much.
+    assert not tiles.is_faster(**arguments, psf_precision_pairs=0)
+    assert tiles.is_faster(**arguments, psf_precision_pairs=10**9)
+
+    kernel[0, 0] = -0.01
+    tiles, _, _ = _curvature_tiles_problem(kernel=kernel)
+
+    assert not tiles.is_faster(**arguments, psf_precision_pairs=10**9)
+
+
+def test__sparse_lin_alg_imaging_numba__curvature_matrix_is_the_same_by_either_route(
+    monkeypatch,
+):
+    numba_util = aa.util.inversion_imaging_numba
+
+    mask = aa.Mask2D.circular(
+        shape_native=(31, 31), pixel_scales=1.0, radius=9.0, centre=(1.0, -2.0)
+    )
+    rng = np.random.default_rng(5)
+    dataset = aa.Imaging(
+        data=aa.Array2D(values=rng.random((31, 31)), mask=mask),
+        noise_map=aa.Array2D(values=1.0 + rng.random((31, 31)), mask=mask),
+        psf=aa.Convolver(
+            kernel=aa.Array2D.no_mask(values=rng.random((5, 5)), pixel_scales=1.0)
+        ),
+    ).apply_sparse_operator_cpu()
+
+    pixels = mask.pixels_in_mask
+    mappings = dict(
+        data_to_pix_unique=rng.integers(0, 30, size=(pixels, 1)),
+        data_weights=np.ones((pixels, 1)),
+        pix_lengths=np.ones(pixels, dtype="int"),
+        pix_pixels=30,
+    )
+
+    calls = []
+    tiled = numba_util.CurvatureTiles.curvature_matrix_from
+    monkeypatch.setattr(
+        numba_util.CurvatureTiles,
+        "curvature_matrix_from",
+        lambda self, **kwargs: calls.append(1) or tiled(self, **kwargs),
+    )
+
+    monkeypatch.setattr(numba_util, "CURVATURE_TILES_MAX_WORK_SHARE", 0.0)
+    via_pairs, block = dataset.sparse_operator.curvature_matrix_mapper_diag_from(
+        **mappings, operated_mapping_matrix_list=[np.ones((pixels, 2))]
+    )
+    assert calls == []
+    assert block is None
+
+    monkeypatch.setattr(numba_util, "CURVATURE_TILES_MAX_WORK_SHARE", np.inf)
+    via_tiles, block = dataset.sparse_operator.curvature_matrix_mapper_diag_from(
+        **mappings, operated_mapping_matrix_list=[np.ones((pixels, 2))]
+    )
+    assert calls == [1]
+    assert block.shape == (30, 2)
+
+    assert via_tiles == pytest.approx(via_pairs, rel=1.0e-12, abs=1.0e-12)

@@ -3,7 +3,7 @@ import os
 import pickle
 
 import numpy as np
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from autonerves import cached_property
 
@@ -372,11 +372,22 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         This method computes the diagonal entries of all mapper objects in the `curvature_matrix`. It is separate from
         other calculations to enable preloading of this calculation.
         """
+        return self._curvature_matrix_mapper_diag_from()[0]
+
+    def _curvature_matrix_mapper_diag_from(
+        self, operated_mapping_matrix_list: Optional[List[np.ndarray]] = None
+    ) -> Tuple[Optional[np.ndarray], List[Optional[np.ndarray]]]:
+        """
+        Returns `_curvature_matrix_mapper_diag` and, for each mapper, its block with the linear functions of
+        `operated_mapping_matrix_list` or None if it was not computed (see
+        `SparseLinAlgImagingNumba.curvature_matrix_mapper_diag_from`).
+        """
 
         if not self.has(cls=Mapper):
-            return None
+            return None, []
 
         curvature_matrix = np.zeros((self.total_params, self.total_params))
+        mapper_func_block_list = []
 
         mapper_list = self.cls_list_from(cls=Mapper)
         mapper_param_range_list = self.param_range_list_from(cls=Mapper)
@@ -385,25 +396,22 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
             mapper_i = mapper_list[i]
             mapper_param_range_i = mapper_param_range_list[i]
 
-            diag = inversion_imaging_numba_util.curvature_matrix_via_sparse_operator_from(
-                psf_precision_operator=self.sparse_operator.psf_precision_operator_sparse,
-                psf_precision_indexes=self.sparse_operator.indexes,
-                psf_precision_lengths=self.sparse_operator.lengths,
+            diag, block = self.sparse_operator.curvature_matrix_mapper_diag_from(
                 data_to_pix_unique=mapper_i.unique_mappings.data_to_pix_unique,
                 data_weights=mapper_i.unique_mappings.data_weights,
                 pix_lengths=mapper_i.unique_mappings.pix_lengths,
                 pix_pixels=mapper_i.params,
+                operated_mapping_matrix_list=operated_mapping_matrix_list,
             )
+
+            mapper_func_block_list.append(block)
 
             curvature_matrix[
                 mapper_param_range_i[0] : mapper_param_range_i[1],
                 mapper_param_range_i[0] : mapper_param_range_i[1],
             ] = diag
 
-            if self.total(cls=Mapper) == 1:
-                return curvature_matrix
-
-        return curvature_matrix
+        return curvature_matrix, mapper_func_block_list
 
     def _curvature_matrix_off_diag_from(
         self, mapper_0: Mapper, mapper_1: Mapper
@@ -469,10 +477,24 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         by computing each one (and their off-diagonal matrices) and combining them via the `block_diag` method.
         """
 
-        curvature_matrix = self._curvature_matrix_mapper_diag
+        return self._curvature_matrix_multi_mapper_from()[0]
+
+    def _curvature_matrix_multi_mapper_from(
+        self, operated_mapping_matrix_list: Optional[List[np.ndarray]] = None
+    ) -> Tuple[Optional[np.ndarray], List[Optional[np.ndarray]]]:
+        """
+        Returns `_curvature_matrix_multi_mapper` and the blocks with linear functions that came with it (see
+        `_curvature_matrix_mapper_diag_from`).
+        """
+
+        curvature_matrix, mapper_func_block_list = (
+            self._curvature_matrix_mapper_diag_from(
+                operated_mapping_matrix_list=operated_mapping_matrix_list
+            )
+        )
 
         if self.total(cls=Mapper) == 1:
-            return curvature_matrix
+            return curvature_matrix, mapper_func_block_list
 
         mapper_list = self.cls_list_from(cls=Mapper)
         mapper_param_range_list = self.param_range_list_from(cls=Mapper)
@@ -499,7 +521,7 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
                     mapper_param_range_i[0] : mapper_param_range_i[1],
                 ] = off_diag.T
 
-        return curvature_matrix
+        return curvature_matrix, mapper_func_block_list
 
     @property
     def _curvature_matrix_func_list_and_mapper(self) -> np.ndarray:
@@ -521,12 +543,25 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
 
         The helpers write into the `curvature_matrix` they are passed and return it, so composing them
         in this order is exactly the single-pass assembly they replaced.
+
+        The exception is a mapper whose own block is computed in tiles, which gives its blocks with the
+        linear functions too. They are passed to the second helper, which then only writes them.
         """
 
-        curvature_matrix = self._curvature_matrix_multi_mapper
+        operated_mapping_matrix_list = [
+            self.linear_func_operated_mapping_matrix_dict[linear_func]
+            for linear_func in self.cls_list_from(cls=AbstractLinearObjFuncList)
+        ]
+
+        curvature_matrix, mapper_func_block_list = (
+            self._curvature_matrix_multi_mapper_from(
+                operated_mapping_matrix_list=operated_mapping_matrix_list
+            )
+        )
 
         curvature_matrix = self._curvature_matrix_mapper_func_blocks_from(
-            curvature_matrix=curvature_matrix
+            curvature_matrix=curvature_matrix,
+            mapper_func_block_list=mapper_func_block_list,
         )
 
         curvature_matrix = self._curvature_matrix_func_func_blocks_from(
@@ -567,7 +602,9 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         )
 
     def _curvature_matrix_mapper_func_blocks_from(
-        self, curvature_matrix: np.ndarray
+        self,
+        curvature_matrix: np.ndarray,
+        mapper_func_block_list: Optional[List[Optional[np.ndarray]]] = None,
     ) -> np.ndarray:
         """
         Writes the mapper x linear-func off-diagonal blocks of the `curvature_matrix` into the input
@@ -589,6 +626,8 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         ----------
         curvature_matrix
             The (total_params, total_params) curvature matrix the blocks are written into.
+        mapper_func_block_list
+            For each mapper, its already computed block with all linear functions in order, or None.
         """
 
         mapper_list = self.cls_list_from(cls=Mapper)
@@ -596,6 +635,9 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
 
         if len(mapper_list) == 0:
             return curvature_matrix
+
+        if mapper_func_block_list is None:
+            mapper_func_block_list = [None] * len(mapper_list)
 
         linear_func_list = self.cls_list_from(cls=AbstractLinearObjFuncList)
         linear_func_param_range_list = self.param_range_list_from(
@@ -605,32 +647,42 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
         # Neither the noise-weighted curvature weights of a linear func nor their PSF
         # correlation depend on the mapper, so both are formed once per linear func rather
         # than once per (mapper, linear func) pair.
-        blurred_curvature_weights_list = [
-            self._blurred_curvature_weights_from(
-                curvature_weights=np.array(
-                    self.linear_func_operated_mapping_matrix_dict[linear_func]
-                    / self.noise_map[:, None] ** 2
+        blurred_curvature_weights_list = (
+            []
+            if all(block is not None for block in mapper_func_block_list)
+            else [
+                self._blurred_curvature_weights_from(
+                    curvature_weights=np.array(
+                        self.linear_func_operated_mapping_matrix_dict[linear_func]
+                        / self.noise_map[:, None] ** 2
+                    )
                 )
-            )
-            for linear_func in linear_func_list
-        ]
+                for linear_func in linear_func_list
+            ]
+        )
 
         for i in range(len(mapper_list)):
             mapper = mapper_list[i]
             mapper_param_range = mapper_param_range_list[i]
+            func_offset = 0
 
             for func_index, linear_func in enumerate(linear_func_list):
                 linear_func_param_range = linear_func_param_range_list[func_index]
 
-                off_diag = inversion_imaging_numba_util.curvature_matrix_off_diags_via_mapper_and_blurred_curvature_weights_from(
-                    data_to_pix_unique=mapper.unique_mappings.data_to_pix_unique,
-                    data_weights=mapper.unique_mappings.data_weights,
-                    pix_lengths=mapper.unique_mappings.pix_lengths,
-                    pix_pixels=mapper.params,
-                    blurred_curvature_weights=blurred_curvature_weights_list[
-                        func_index
-                    ],
-                )
+                if mapper_func_block_list[i] is not None:
+                    func_end = func_offset + linear_func.params
+                    off_diag = mapper_func_block_list[i][:, func_offset:func_end]
+                    func_offset = func_end
+                else:
+                    off_diag = inversion_imaging_numba_util.curvature_matrix_off_diags_via_mapper_and_blurred_curvature_weights_from(
+                        data_to_pix_unique=mapper.unique_mappings.data_to_pix_unique,
+                        data_weights=mapper.unique_mappings.data_weights,
+                        pix_lengths=mapper.unique_mappings.pix_lengths,
+                        pix_pixels=mapper.params,
+                        blurred_curvature_weights=blurred_curvature_weights_list[
+                            func_index
+                        ],
+                    )
 
                 curvature_matrix[
                     mapper_param_range[0] : mapper_param_range[1],

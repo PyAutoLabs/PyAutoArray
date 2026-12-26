@@ -8,6 +8,8 @@ inversion correlates the curvature weights with the PSF via an FFT convolution w
 reversed kernel and scatters the result in numba.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -75,6 +77,9 @@ class StubMixin:
     @property
     def _curvature_matrix_multi_mapper(self):
         return np.zeros((self._total_params, self._total_params))
+
+    def _curvature_matrix_multi_mapper_from(self, operated_mapping_matrix_list=None):
+        return self._curvature_matrix_multi_mapper, []
 
 
 class StubInversionSparse(StubMixin, InversionImagingSparse):
@@ -301,7 +306,11 @@ def test__curvature_matrix_mapper_func_blocks__matches_dense_kernel_and_places_t
 # the retained reference loop, with the mapper's param range placed correctly.
 
 
-class StubSparseOperator:
+class StubSparseOperator(inversion_imaging_numba_util.SparseLinAlgImagingNumba):
+    """An operator with stored pairs but no dataset to cut into tiles, so it uses the pairs."""
+
+    curvature_tiles = SimpleNamespace(is_faster=lambda **kwargs: False)
+
     def __init__(self, psf_precision_operator_sparse, indexes, lengths):
         self.psf_precision_operator_sparse = psf_precision_operator_sparse
         self.indexes = indexes
