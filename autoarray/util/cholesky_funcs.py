@@ -175,6 +175,26 @@ def _solve_upper_transposed_buffer(Ubuf, k, b):
     return b
 
 
+def _solve_upper_transposed_block(Ubuf, k, B):
+    """
+    Solve ``U^T Y = B`` for the active k x k upper factor ``Ubuf[:k, :k]`` and a matrix ``B`` of k rows.
+
+    BLAS solves for all columns together, which is much faster than one at a time. It is given the whole buffer
+    rather than the k x k view, which SciPy would copy: ``U^T`` is lower triangular, so the first k rows of the
+    solution do not depend on what the rest of the buffer holds, only on its diagonal not being zero.
+    """
+    from scipy.linalg import blas
+
+    n = Ubuf.shape[0]
+    rest = np.arange(k, n)
+    Ubuf[rest, rest] = 1.0
+    padded = np.zeros((n, B.shape[1]), order="F")
+    padded[:k] = B
+    solution = blas.dtrsm(1.0, Ubuf.T, padded, lower=1, overwrite_b=1)
+    Ubuf[rest, rest] = 0.0
+    return solution[:k]
+
+
 @numba_util.jit()
 def _cho_solve_buffer(Ubuf, k, b):
     """

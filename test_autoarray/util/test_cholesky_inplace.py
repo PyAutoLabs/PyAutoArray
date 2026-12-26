@@ -213,6 +213,7 @@ def test__fnnls_cholesky__stats_are_self_consistent(seed):
     d = fnnls_cholesky(ZTZ, ZTx, stats=stats)
 
     assert set(stats) == {
+        "block_rounds",
         "outer_iterations",
         "inner_iterations",
         "passive_set",
@@ -225,6 +226,88 @@ def test__fnnls_cholesky__stats_are_self_consistent(seed):
     # A cold start's "warm start" is the empty passive set, so every finally
     # passive entry counts as an error.
     assert stats["warm_start_errors"] == stats["n_passive"]
+
+
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("wrong", [1, 6, 15])
+def test__fnnls_cholesky__wrong_start__values_move_together_to_the_same_solution(
+    seed, wrong
+):
+    """
+    A start with several wrong values on both sides is corrected in rounds, each moving all of them, and the
+    published factor is that of the final set.
+    """
+    ZTZ, ZTx = _mixed_sign_normal_equations(seed)
+    d_cold = fnnls_cholesky(ZTZ, ZTx)
+
+    start = d_cold > 0
+    flip = np.random.default_rng(seed).choice(len(ZTx), size=wrong, replace=False)
+    start[flip] = ~start[flip]
+
+    stats, factor = {}, {}
+    d = fnnls_cholesky(ZTZ, ZTx, P_initial=start, stats=stats, factor=factor)
+
+    assert stats["block_rounds"] > 0
+    assert d == pytest.approx(d_cold, rel=1e-10, abs=1e-12)
+
+    k, passive_set = factor["k_active"], factor["passive_set"]
+    upper = np.triu(factor["U_buffer"][:k, :k])
+
+    assert np.array_equal(np.sort(passive_set), np.flatnonzero(d > 0))
+    assert upper.T @ upper == pytest.approx(
+        ZTZ[np.ix_(passive_set, passive_set)], abs=1e-9
+    )
+
+
+@pytest.mark.parametrize("fails", ["not_positive_definite", "no_rounds"])
+def test__fnnls_cholesky__values_cannot_move_together__one_at_a_time_solves_it(
+    monkeypatch, fails
+):
+    from autoarray.util import fnnls
+
+    ZTZ, ZTx = _mixed_sign_normal_equations(0)
+    d_cold = fnnls_cholesky(ZTZ, ZTx)
+    start = d_cold > 0
+    start[np.flatnonzero(start)[:5]] = False
+
+    if fails == "no_rounds":
+        together = fnnls._move_wrong_values_together
+        monkeypatch.setattr(
+            fnnls,
+            "_move_wrong_values_together",
+            lambda **kwargs: together(**kwargs, max_rounds=0),
+        )
+    else:
+        # A block far too large leaves a corner which is not positive definite.
+        monkeypatch.setattr(
+            fnnls,
+            "_solve_upper_transposed_block",
+            lambda U_buffer, k_active, block: 1.0e6 * np.ones_like(block),
+        )
+
+    stats = {}
+    d = fnnls_cholesky(ZTZ, ZTx, P_initial=start, stats=stats)
+
+    assert stats["outer_iterations"] > 0
+    assert d == pytest.approx(d_cold, rel=1e-10, abs=1e-12)
+
+
+@pytest.mark.parametrize("k", [1, 7, 12])
+def test__solve_upper_transposed_block__matches_scipy_and_keeps_the_buffer(k):
+    from scipy.linalg import solve_triangular
+
+    from autoarray.util.cholesky_funcs import _solve_upper_transposed_block
+
+    rng = np.random.default_rng(k)
+    buffer = np.zeros((12, 12))
+    buffer[:k, :k] = np.triu(rng.normal(size=(k, k))) + 5.0 * np.eye(k)
+    before = buffer.copy()
+    block = rng.normal(size=(k, 3))
+
+    assert _solve_upper_transposed_block(buffer, k, block) == pytest.approx(
+        solve_triangular(buffer[:k, :k], block, trans=1), rel=1e-12
+    )
+    assert np.array_equal(buffer, before)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
