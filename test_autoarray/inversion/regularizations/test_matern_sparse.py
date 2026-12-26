@@ -215,13 +215,13 @@ def test__regularization_weights__coefficient_times_ones():
 
 def test__adaptive_rectangular_mesh__supported():
     mapper = _rectangular_mapper_from(
-        shape=(4, 3), mesh_cls=aa.mesh.RectangularRTUAdaptDensity
+        shape=(5, 4), mesh_cls=aa.mesh.RectangularRTUAdaptDensity
     )
 
     reg = aa.reg.MaternSparse(coefficient=1.0, scale=2.0)
 
     L = _laplacian_operator_by_hand_from(mapper=mapper, scale=2.0)
-    c = _c_by_hand_from(L=L, shape=(4, 3))
+    c = _c_by_hand_from(L=L, shape=(5, 4))
 
     assert reg.regularization_matrix_from(mapper) == pytest.approx(
         c * L @ L, rel=1.0e-12, abs=1.0e-14

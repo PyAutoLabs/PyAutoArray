@@ -9,7 +9,7 @@ class RectangularBilinearAdaptImage(RectangularRTUAdaptImage):
 
     def __init__(
         self,
-        shape: Tuple[int, int] = (3, 3),
+        shape: Tuple[int, int] = (30, 30),
         weight_power: float = 1.0,
         weight_floor: float = 0.0,
         respect_small_datasets: bool = True,

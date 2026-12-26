@@ -144,6 +144,14 @@ def test__overlay_grid_from__pixel_centres__3x3_grid__pixel_centres():
     )
 
 
+ADAPTIVE_MESH_NAMES = (
+    "RectangularRTUAdaptDensity",
+    "RectangularRTUAdaptImage",
+    "RectangularBilinearAdaptDensity",
+    "RectangularBilinearAdaptImage",
+)
+
+
 # ---------------------------------------------------------------------------
 # Construction
 # ---------------------------------------------------------------------------
@@ -166,10 +174,10 @@ def test__construction__shape_and_kernel_kwargs__default():
 
 def test__construction__kernel_kwargs__overridden():
     density = aa.mesh.RectangularRTUAdaptDensity(
-        shape=(3, 3), bandwidth=0.5, n_knots=128
+        shape=(4, 4), bandwidth=0.5, n_knots=128
     )
     image = aa.mesh.RectangularRTUAdaptImage(
-        shape=(3, 3), weight_power=2.0, weight_floor=0.1, bandwidth=2.0, n_knots=32
+        shape=(4, 4), weight_power=2.0, weight_floor=0.1, bandwidth=2.0, n_knots=32
     )
 
     assert density.bandwidth == 0.5
@@ -180,13 +188,49 @@ def test__construction__kernel_kwargs__overridden():
     assert image.weight_floor == 0.1
 
 
-def test__construction__minimum_shape_raises():
-    with pytest.raises(aa.exc.MeshException):
-        aa.mesh.RectangularRTUAdaptDensity(shape=(2, 3))
-    with pytest.raises(aa.exc.MeshException):
-        aa.mesh.RectangularRTUAdaptImage(shape=(3, 2))
-    with pytest.raises(aa.exc.MeshException):
-        aa.mesh.RectangularUniform(shape=(2, 2))
+@pytest.mark.parametrize("shape", [(2, 3), (3, 3), (3, 10), (10, 3)])
+@pytest.mark.parametrize("mesh_name", ADAPTIVE_MESH_NAMES)
+def test__construction__adaptive__fewer_than_4_pixels_on_an_axis_raises(
+    mesh_name, shape
+):
+    with pytest.raises(aa.exc.MeshException, match=f"{mesh_name} must have at least 4x4"):
+        getattr(aa.mesh, mesh_name)(shape=shape)
+
+
+def test__construction__uniform__minimum_shape():
+    assert aa.mesh.RectangularUniform(shape=(3, 3)).shape == (3, 3)
+
+    with pytest.raises(aa.exc.MeshException, match="at least 3x3"):
+        aa.mesh.RectangularUniform(shape=(2, 3))
+
+
+@pytest.mark.parametrize("shape", [None, (4, 4)])
+@pytest.mark.parametrize("mesh_name", ADAPTIVE_MESH_NAMES)
+def test__default_and_smallest_adaptive_mesh__spread_the_source_over_many_pixels(
+    mesh_name, shape
+):
+    """
+    With 3 pixels on an axis, once the default, the whole source was in one pixel and the centres of others were NaN.
+    """
+    mesh_cls = getattr(aa.mesh, mesh_name)
+    mesh = mesh_cls() if shape is None else mesh_cls(shape=shape)
+
+    grid = aa.Grid2D.uniform(shape_native=(12, 12), pixel_scales=0.25, over_sample_size=1)
+
+    interpolator = mesh.interpolator_from(
+        source_plane_data_grid=grid,
+        source_plane_mesh_grid=None,
+        adapt_data=aa.Array2D(values=np.ones(144), mask=grid.mask),
+    )
+    mapper = aa.Mapper(interpolator=interpolator)
+
+    live = mapper.mapping_matrix.sum(axis=0) > 1.0e-8
+    guard = np.zeros(mesh.pixels, dtype=bool)
+    guard[mesh.zeroed_pixels] = True
+
+    assert np.isfinite(np.asarray(interpolator.mesh_geometry.mesh_grid.array)).all()
+    assert live.sum() >= 4
+    assert not live[guard].any()
 
 
 # ---------------------------------------------------------------------------
@@ -196,9 +240,9 @@ def test__construction__minimum_shape_raises():
 
 def test__interpolator_cls_and_kwargs():
     density = aa.mesh.RectangularRTUAdaptDensity(
-        shape=(3, 3), bandwidth=0.5, n_knots=128
+        shape=(4, 4), bandwidth=0.5, n_knots=128
     )
-    image = aa.mesh.RectangularRTUAdaptImage(shape=(3, 3))
+    image = aa.mesh.RectangularRTUAdaptImage(shape=(4, 4))
     uniform = aa.mesh.RectangularUniform(shape=(3, 3))
 
     assert density.interpolator_cls is InterpolatorRectangular
@@ -220,13 +264,13 @@ def test__interpolator_cls_and_kwargs():
 
 
 def test__mesh_weight_map_from__density__returns_none():
-    density = aa.mesh.RectangularRTUAdaptDensity(shape=(3, 3))
+    density = aa.mesh.RectangularRTUAdaptDensity(shape=(4, 4))
     assert density.mesh_weight_map_from(adapt_data=None) is None
 
 
 def test__mesh_weight_map_from__image__returns_weighted_normalized():
     image = aa.mesh.RectangularRTUAdaptImage(
-        shape=(3, 3), weight_power=2.0, weight_floor=0.0
+        shape=(4, 4), weight_power=2.0, weight_floor=0.0
     )
 
     class _Stub:
@@ -267,16 +311,9 @@ def test__bilinear__construction_and_interpolator_dispatch():
 
 def test__bilinear__no_kernel_hyperparameters_in_signature():
     with pytest.raises(TypeError):
-        aa.mesh.RectangularBilinearAdaptDensity(shape=(3, 3), bandwidth=0.5)
+        aa.mesh.RectangularBilinearAdaptDensity(shape=(4, 4), bandwidth=0.5)
     with pytest.raises(TypeError):
-        aa.mesh.RectangularBilinearAdaptImage(shape=(3, 3), n_knots=128)
-
-
-def test__bilinear__minimum_shape_raises():
-    with pytest.raises(aa.exc.MeshException):
-        aa.mesh.RectangularBilinearAdaptDensity(shape=(2, 3))
-    with pytest.raises(aa.exc.MeshException):
-        aa.mesh.RectangularBilinearAdaptImage(shape=(3, 2))
+        aa.mesh.RectangularBilinearAdaptImage(shape=(4, 4), n_knots=128)
 
 
 def test__bilinear__mesh_weight_map_matches_rtu():
@@ -287,17 +324,17 @@ def test__bilinear__mesh_weight_map_matches_rtu():
     adapt = _Stub(np.array([1.0, 2.0, 4.0, 0.0, 8.0]))
 
     bilinear = aa.mesh.RectangularBilinearAdaptImage(
-        shape=(3, 3), weight_power=2.0, weight_floor=0.0
+        shape=(4, 4), weight_power=2.0, weight_floor=0.0
     )
     rtu = aa.mesh.RectangularRTUAdaptImage(
-        shape=(3, 3), weight_power=2.0, weight_floor=0.0
+        shape=(4, 4), weight_power=2.0, weight_floor=0.0
     )
 
     assert bilinear.mesh_weight_map_from(adapt_data=adapt) == pytest.approx(
         rtu.mesh_weight_map_from(adapt_data=adapt), rel=1e-12
     )
 
-    density = aa.mesh.RectangularBilinearAdaptDensity(shape=(3, 3))
+    density = aa.mesh.RectangularBilinearAdaptDensity(shape=(4, 4))
     assert density.mesh_weight_map_from(adapt_data=None) is None
 
 

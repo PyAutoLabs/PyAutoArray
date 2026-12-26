@@ -68,9 +68,13 @@ class RectangularRTUAdaptDensity(AbstractMesh):
     # split-cross mappings. Inherited by `RectangularUniform` and `RectangularRTUAdaptImage`.
     supports_split_regularization = False
 
+    # The adaptive transform spreads the data over `n - 3` pixels of an axis with `n` pixels, so
+    # with 3 pixels everything is in one pixel and the pixel centres are not finite.
+    minimum_pixels_per_axis = 4
+
     def __init__(
         self,
-        shape: Tuple[int, int] = (3, 3),
+        shape: Tuple[int, int] = (30, 30),
         bandwidth: Optional[float] = None,
         n_knots: Optional[int] = None,
         respect_small_datasets: bool = True,
@@ -144,8 +148,9 @@ class RectangularRTUAdaptDensity(AbstractMesh):
         Raises
         ------
         MeshException
-            If either dimension is less than 3, as a minimum of 3×3 pixels
-            is required to define interior and boundary structure.
+            If either dimension is less than 4. Three pixels of each axis are guard
+            pixels or the end of the data span, so a smaller mesh puts the whole
+            source in one pixel.
         """
         from autoarray.inversion.mesh.interpolator.rectangular import (
             KERNEL_CDF_DEFAULT_BANDWIDTH,
@@ -156,9 +161,12 @@ class RectangularRTUAdaptDensity(AbstractMesh):
             shape, respect_small_datasets=respect_small_datasets
         )
 
-        if shape[0] <= 2 or shape[1] <= 2:
+        minimum = self.minimum_pixels_per_axis
+
+        if min(shape[0], shape[1]) < minimum:
             raise exc.MeshException(
-                "The rectangular pixelization must be at least dimensions 3x3"
+                f"The mesh {type(self).__name__} must have at least {minimum}x{minimum} "
+                f"pixels, but its shape is ({shape[0]}, {shape[1]})."
             )
 
         self.shape = (int(shape[0]), int(shape[1]))
