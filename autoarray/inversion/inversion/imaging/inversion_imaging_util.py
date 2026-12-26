@@ -3,6 +3,8 @@ from functools import partial
 import numpy as np
 from typing import Optional, List, Tuple
 
+from autoarray.inversion.inversion.sparse_curvature_util import curvature_blocks_from
+
 
 def psf_weighted_data_neighbour_indexes_from(
     native_index_for_slim_index: np.ndarray,
@@ -416,6 +418,41 @@ def mapped_reconstructed_operated_data_via_sparse_operator_from(
     return image_slim
 
 
+def _imaging_operator_applied_from(
+    Fbatch_flat, operator_arrays: Tuple, operator_static: Tuple
+):
+    """
+    The body of `ImagingSparseOperator.apply_operator`, as a function of the arrays and shapes of the operator so that
+    `curvature_blocks_from` can compile it once.
+    """
+    import jax.numpy as jnp
+
+    Khat_r, Khat_flip_r, inverse_variances = operator_arrays
+    y_shape, x_shape, Ky, Kx, (Fy, Fx) = operator_static
+    M = y_shape * x_shape
+
+    B = Fbatch_flat.shape[1]
+    Fimg = Fbatch_flat.T.reshape((B, y_shape, x_shape))
+
+    # forward blur
+    Fpad = jnp.pad(Fimg, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
+    Fhat = jnp.fft.rfft2(Fpad, s=(Fy, Fx))
+    blurred_pad = jnp.fft.irfft2(Fhat * Khat_r[None, :, :], s=(Fy, Fx))
+
+    cy, cx = Ky // 2, Kx // 2
+    blurred = blurred_pad[:, cy : cy + y_shape, cx : cx + x_shape]
+
+    weighted = blurred * inverse_variances
+
+    # backprojection
+    Wpad = jnp.pad(weighted, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
+    What = jnp.fft.rfft2(Wpad, s=(Fy, Fx))
+    back_pad = jnp.fft.irfft2(What * Khat_flip_r[None, :, :], s=(Fy, Fx))
+    back = back_pad[:, cy : cy + y_shape, cx : cx + x_shape]
+
+    return back.reshape((B, M)).T  # (M, B)
+
+
 @dataclass(frozen=True)
 class ImagingSparseOperator:
 
@@ -548,6 +585,20 @@ class ImagingSparseOperator:
             Khat_flip_r=Khat_flip_r,
         )
 
+    @property
+    def _operator_arrays(self) -> Tuple:
+        """The arrays read by `_imaging_operator_applied_from`."""
+        return (
+            self.Khat_r,
+            self.Khat_flip_r,
+            self.inverse_variances_native[None, :, :],
+        )
+
+    @property
+    def _operator_static(self) -> Tuple:
+        """The shapes read by `_imaging_operator_applied_from`."""
+        return self.y_shape, self.x_shape, self.Ky, self.Kx, self.fft_shape
+
     def apply_operator(self, Fbatch_flat):
         """
         Apply the imaging precision operator W = Hᵀ N⁻¹ H to a batch of vectors.
@@ -587,33 +638,9 @@ class ImagingSparseOperator:
         - This method expects rectangular-grid indexing (flat). If you have slim masked
           indexing you must scatter/gather appropriately outside this function.
         """
-        import jax.numpy as jnp
-
-        y_shape, x_shape = self.y_shape, self.x_shape
-        Ky, Kx = self.Ky, self.Kx
-        Fy, Fx = self.fft_shape
-        M = y_shape * x_shape
-
-        B = Fbatch_flat.shape[1]
-        Fimg = Fbatch_flat.T.reshape((B, y_shape, x_shape))
-
-        # forward blur
-        Fpad = jnp.pad(Fimg, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
-        Fhat = jnp.fft.rfft2(Fpad, s=(Fy, Fx))
-        blurred_pad = jnp.fft.irfft2(Fhat * self.Khat_r[None, :, :], s=(Fy, Fx))
-
-        cy, cx = Ky // 2, Kx // 2
-        blurred = blurred_pad[:, cy : cy + y_shape, cx : cx + x_shape]
-
-        weighted = blurred * self.inverse_variances_native[None, :, :]
-
-        # backprojection
-        Wpad = jnp.pad(weighted, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
-        What = jnp.fft.rfft2(Wpad, s=(Fy, Fx))
-        back_pad = jnp.fft.irfft2(What * self.Khat_flip_r[None, :, :], s=(Fy, Fx))
-        back = back_pad[:, cy : cy + y_shape, cx : cx + x_shape]
-
-        return back.reshape((B, M)).T  # (M, B)
+        return _imaging_operator_applied_from(
+            Fbatch_flat, self._operator_arrays, self._operator_static
+        )
 
     def curvature_matrix_diag_from(self, rows, cols, vals, *, S: int):
         """
@@ -659,44 +686,23 @@ class ImagingSparseOperator:
           even when S is not a multiple of batch_size.
         """
         import jax.numpy as jnp
-        from jax import lax
-        from jax.ops import segment_sum
 
         rows = jnp.asarray(rows, dtype=jnp.int32)
         cols = jnp.asarray(cols, dtype=jnp.int32)
         vals = jnp.asarray(vals, dtype=jnp.float64)
 
-        y_shape, x_shape = self.y_shape, self.x_shape
-        M = y_shape * x_shape
-        B = self.batch_size
-
-        n_blocks = (S + B - 1) // B
-        S_pad = n_blocks * B
-
-        C0 = jnp.zeros((S, S_pad), dtype=jnp.float64)
-
-        def body(block_i, C):
-            start = block_i * B
-
-            in_block = (cols >= start) & (cols < (start + B))
-            bc = jnp.where(in_block, cols - start, 0).astype(jnp.int32)
-            v = jnp.where(in_block, vals, 0.0)
-
-            F = jnp.zeros((M, B), dtype=jnp.float64)
-            F = F.at[rows, bc].add(v)
-
-            G = self.apply_operator(F)  # (M, B)
-
-            contrib = vals[:, None] * G[rows, :]
-            Cblock = segment_sum(contrib, cols, num_segments=S)  # (S, B)
-
-            width = jnp.minimum(B, jnp.maximum(0, S - start))
-            Cblock = Cblock * (self.col_offsets < width)[None, :]
-
-            return lax.dynamic_update_slice(C, Cblock, (0, start))
-
-        C_pad = lax.fori_loop(0, n_blocks, body, C0)
-        C = C_pad[:, :S]
+        C = curvature_blocks_from(
+            apply_operator=_imaging_operator_applied_from,
+            operator_arrays=self._operator_arrays,
+            operator_static=self._operator_static,
+            triplets0=(rows, cols, vals),
+            triplets1=None,
+            col_offsets=self.col_offsets,
+            M=self.y_shape * self.x_shape,
+            batch_size=self.batch_size,
+            S0=S,
+            S1=S,
+        )
         return 0.5 * (C + C.T)
 
     def curvature_matrix_off_diag_from(
@@ -743,8 +749,6 @@ class ImagingSparseOperator:
         - Padding to `S1_pad = ceil(S1/B)*B` ensures `dynamic_update_slice` is always legal.
         """
         import jax.numpy as jnp
-        from jax import lax
-        from jax.ops import segment_sum
 
         rows0 = jnp.asarray(rows0, dtype=jnp.int32)
         cols0 = jnp.asarray(cols0, dtype=jnp.int32)
@@ -754,37 +758,18 @@ class ImagingSparseOperator:
         cols1 = jnp.asarray(cols1, dtype=jnp.int32)
         vals1 = jnp.asarray(vals1, dtype=jnp.float64)
 
-        y_shape, x_shape = self.y_shape, self.x_shape
-        M = y_shape * x_shape
-        B = self.batch_size
-
-        n_blocks = (S1 + B - 1) // B
-        S1_pad = n_blocks * B
-
-        F01_0 = jnp.zeros((S0, S1_pad), dtype=jnp.float64)
-
-        def body(block_i, F01):
-            start = block_i * B
-
-            in_block = (cols1 >= start) & (cols1 < (start + B))
-            bc = jnp.where(in_block, cols1 - start, 0).astype(jnp.int32)
-            v = jnp.where(in_block, vals1, 0.0)
-
-            F = jnp.zeros((M, B), dtype=jnp.float64)
-            F = F.at[rows1, bc].add(v)
-
-            G = self.apply_operator(F)  # (M, B)
-
-            contrib = vals0[:, None] * G[rows0, :]
-            block = segment_sum(contrib, cols0, num_segments=S0)
-
-            width = jnp.minimum(B, jnp.maximum(0, S1 - start))
-            block = block * (self.col_offsets < width)[None, :]
-
-            return lax.dynamic_update_slice(F01, block, (0, start))
-
-        F01_pad = lax.fori_loop(0, n_blocks, body, F01_0)
-        return F01_pad[:, :S1]
+        return curvature_blocks_from(
+            apply_operator=_imaging_operator_applied_from,
+            operator_arrays=self._operator_arrays,
+            operator_static=self._operator_static,
+            triplets0=(rows0, cols0, vals0),
+            triplets1=(rows1, cols1, vals1),
+            col_offsets=self.col_offsets,
+            M=self.y_shape * self.x_shape,
+            batch_size=self.batch_size,
+            S0=S0,
+            S1=S1,
+        )
 
     def curvature_matrix_off_diag_func_list_from(
         self,

@@ -31,6 +31,8 @@
 # - The `tf`-on-JAX shims are translated to plain `jax.numpy` / `jax.lax`, and
 #   tfp's `custom_gradient` decorator is replaced by `jax.custom_jvp` with the
 #   same JVP rule (gradient in `z`; no gradient in `v`, as in tfp).
+# - `_bessel_kve_shared` is decorated with `lazy_jit`, so an eager call reuses
+#   its compiled loops.
 """
 Exponentially scaled modified Bessel function of the second kind, ``Kve``, in JAX.
 
@@ -59,6 +61,8 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+from autoarray.util.lazy_jit import lazy_jit
 
 __all__ = ["bessel_kve", "kv"]
 
@@ -412,8 +416,14 @@ def _temme_expansion_kve(v, x):
     return jnp.where(x < 0.0, np.nan, kve)
 
 
+@lazy_jit()
 def _bessel_kve_shared(v, z):
-    """Compute ``Kve(v, z)`` (no custom derivative)."""
+    """
+    Compute ``Kve(v, z)`` (no custom derivative).
+
+    Under ``lazy_jit`` so that eager calls (``Analysis.fit_for_visualization``)
+    compile its three loops once, not every call.
+    """
     # K_{-v} == K_{v}.
     v = jnp.abs(v)
     z_abs = jnp.abs(z)

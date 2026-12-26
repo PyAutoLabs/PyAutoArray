@@ -11,6 +11,7 @@ from typing import Callable, Iterable, Optional, Tuple
 
 from autoarray import exc
 
+from autoarray.inversion.inversion.sparse_curvature_util import curvature_blocks_from
 from autoarray.operators import nufft_cpu
 from autoarray.operators import transformer_util
 from autoarray.operators.transformer import _load_nufftax, nufftax_exception
@@ -1272,6 +1273,29 @@ def nufft_weighted_noise_via_sparse_operator_from(
     return nufft_weighted_noise
 
 
+def _interferometer_operator_applied_from(
+    Fbatch_flat, operator_arrays: Tuple, operator_static: Tuple
+):
+    """
+    The JAX body of `InterferometerSparseOperator.apply_operator`, as a function of the arrays and shapes of the operator
+    so that `curvature_blocks_from` can compile it once.
+    """
+    import jax.numpy as jnp
+
+    (Khat,) = operator_arrays
+    y_shape, x_shape = operator_static
+    M = y_shape * x_shape
+
+    B = Fbatch_flat.shape[1]
+    F_img = Fbatch_flat.T.reshape((B, y_shape, x_shape))
+    F_pad = jnp.pad(F_img, ((0, 0), (0, y_shape), (0, x_shape)))
+    Fhat = jnp.fft.rfft2(F_pad)
+    Ghat = Fhat * Khat[None, :, :]
+    G_pad = jnp.fft.irfft2(Ghat, s=(2 * y_shape, 2 * x_shape))
+    G = G_pad[:, :y_shape, :x_shape]
+    return G.reshape((B, M)).T
+
+
 @dataclass(frozen=True)
 class InterferometerSparseOperator:
     """
@@ -1598,6 +1622,16 @@ class InterferometerSparseOperator:
         """
         return xp.__name__.startswith("jax")
 
+    @property
+    def _operator_arrays(self) -> Tuple:
+        """The arrays read by `_interferometer_operator_applied_from`."""
+        return (self.Khat,)
+
+    @property
+    def _operator_static(self) -> Tuple:
+        """The shapes read by `_interferometer_operator_applied_from`."""
+        return self.y_shape, self.x_shape
+
     def apply_operator(self, Fbatch_flat, xp=np):
         """
         Apply the interferometer W~ operator to a batch of vectors.
@@ -1639,18 +1673,9 @@ class InterferometerSparseOperator:
         M = y_shape * x_shape
 
         if self._is_jax(xp):
-            import jax.numpy as jnp
-
-            Khat = self.Khat
-
-            B = Fbatch_flat.shape[1]
-            F_img = Fbatch_flat.T.reshape((B, y_shape, x_shape))
-            F_pad = jnp.pad(F_img, ((0, 0), (0, y_shape), (0, x_shape)))
-            Fhat = jnp.fft.rfft2(F_pad)
-            Ghat = Fhat * Khat[None, :, :]
-            G_pad = jnp.fft.irfft2(Ghat, s=(2 * y_shape, 2 * x_shape))
-            G = G_pad[:, :y_shape, :x_shape]
-            return G.reshape((B, M)).T
+            return _interferometer_operator_applied_from(
+                Fbatch_flat, self._operator_arrays, self._operator_static
+            )
 
         import scipy.fft
 
@@ -1715,43 +1740,23 @@ class InterferometerSparseOperator:
             )
 
         import jax.numpy as jnp
-        from jax import lax
-        from jax.ops import segment_sum
 
         rows = jnp.asarray(rows, dtype=jnp.int32)
         cols = jnp.asarray(cols, dtype=jnp.int32)
         vals = jnp.asarray(vals, dtype=jnp.float64)
 
-        M = self.M
-        B = self.batch_size
-
-        n_blocks = (S + B - 1) // B
-        S_pad = n_blocks * B
-
-        C0 = jnp.zeros((S, S_pad), dtype=jnp.float64)
-
-        def body(block_i, C):
-            start = block_i * B
-
-            in_block = (cols >= start) & (cols < (start + B))
-            bc = jnp.where(in_block, cols - start, 0).astype(jnp.int32)
-            v = jnp.where(in_block, vals, 0.0)
-
-            F = jnp.zeros((M, B), dtype=jnp.float64)
-            F = F.at[rows, bc].add(v)
-
-            G = self.apply_operator(F, xp=jnp)  # (M, B)
-
-            contrib = vals[:, None] * G[rows, :]
-            Cblock = segment_sum(contrib, cols, num_segments=S)  # (S, B)
-
-            width = jnp.minimum(B, jnp.maximum(0, S - start))
-            Cblock = Cblock * (self.col_offsets < width)[None, :]
-
-            return lax.dynamic_update_slice(C, Cblock, (0, start))
-
-        C_pad = lax.fori_loop(0, n_blocks, body, C0)
-        C = C_pad[:, :S]
+        C = curvature_blocks_from(
+            apply_operator=_interferometer_operator_applied_from,
+            operator_arrays=self._operator_arrays,
+            operator_static=self._operator_static,
+            triplets0=(rows, cols, vals),
+            triplets1=None,
+            col_offsets=self.col_offsets,
+            M=self.M,
+            batch_size=self.batch_size,
+            S0=S,
+            S1=S,
+        )
         return 0.5 * (C + C.T)
 
     def _sparse_matrix_from(self, rows, cols, vals, *, S: int):
@@ -1892,8 +1897,6 @@ class InterferometerSparseOperator:
             )
 
         import jax.numpy as jnp
-        from jax import lax
-        from jax.ops import segment_sum
 
         rows0 = jnp.asarray(rows0, dtype=jnp.int32)
         cols0 = jnp.asarray(cols0, dtype=jnp.int32)
@@ -1903,36 +1906,18 @@ class InterferometerSparseOperator:
         cols1 = jnp.asarray(cols1, dtype=jnp.int32)
         vals1 = jnp.asarray(vals1, dtype=jnp.float64)
 
-        M = self.M
-        B = self.batch_size
-
-        n_blocks = (S1 + B - 1) // B
-        S1_pad = n_blocks * B
-
-        F01_0 = jnp.zeros((S0, S1_pad), dtype=jnp.float64)
-
-        def body(block_i, F01):
-            start = block_i * B
-
-            in_block = (cols1 >= start) & (cols1 < (start + B))
-            bc = jnp.where(in_block, cols1 - start, 0).astype(jnp.int32)
-            v = jnp.where(in_block, vals1, 0.0)
-
-            F = jnp.zeros((M, B), dtype=jnp.float64)
-            F = F.at[rows1, bc].add(v)
-
-            G = self.apply_operator(F, xp=jnp)  # (M, B)
-
-            contrib = vals0[:, None] * G[rows0, :]
-            block = segment_sum(contrib, cols0, num_segments=S0)
-
-            width = jnp.minimum(B, jnp.maximum(0, S1 - start))
-            block = block * (self.col_offsets < width)[None, :]
-
-            return lax.dynamic_update_slice(F01, block, (0, start))
-
-        F01_pad = lax.fori_loop(0, n_blocks, body, F01_0)
-        return F01_pad[:, :S1]
+        return curvature_blocks_from(
+            apply_operator=_interferometer_operator_applied_from,
+            operator_arrays=self._operator_arrays,
+            operator_static=self._operator_static,
+            triplets0=(rows0, cols0, vals0),
+            triplets1=(rows1, cols1, vals1),
+            col_offsets=self.col_offsets,
+            M=self.M,
+            batch_size=self.batch_size,
+            S0=S0,
+            S1=S1,
+        )
 
     def _curvature_matrix_off_diag_from_np(
         self, rows0, cols0, vals0, rows1, cols1, vals1, *, S0: int, S1: int
