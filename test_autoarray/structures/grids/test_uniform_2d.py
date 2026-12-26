@@ -159,7 +159,20 @@ def test__from_extent():
         )
     ).all()
     assert grid_2d.pixel_scales == (1.0, 1.0)
-    assert grid_2d.origin == (0.0, 0.0)
+    assert grid_2d.origin == (2.5, 0.0)
+
+
+def test__from_extent__origin_and_over_sampled_grid_are_at_the_extent():
+    grid_2d = aa.Grid2D.from_extent(
+        extent=(-3.0, 1.0, 1.0, 5.0), shape_native=(5, 5), over_sample_size=2
+    )
+
+    assert grid_2d.origin == (3.0, -1.0)
+
+    # Light profiles are evaluated on the over-sampled grid, which is computed from the mask and its origin.
+    assert grid_2d.over_sampled.array.reshape((25, 4, 2)).mean(axis=1) == pytest.approx(
+        grid_2d.array
+    )
 
 
 def test__uniform__2x2_pixel_scale_2__native_coordinates_correct():
