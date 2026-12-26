@@ -94,6 +94,20 @@ _SCRIPT = textwrap.dedent(
                 np.testing.assert_array_equal(expected, actual)
 
 
+    def run(method, tasks):
+        # Unlike `multiprocessing.Pool`, which replaces a worker that dies and then waits for
+        # its result until the timeout, the executor raises as soon as a worker dies.
+        with ProcessPoolExecutor(2, mp_context=mp.get_context(method)) as pool:
+            try:
+                return list(pool.map(work, range(tasks), timeout=TIMEOUT))
+            except BaseException:
+                # The executor waits for its workers when it closes, and a worker which
+                # hangs would never let it.
+                for worker in mp.active_children():
+                    worker.kill()
+                raise
+
+
     if __name__ == "__main__":
         try:
             parent = sibson._sibson_mappings_weights_numba(**KWARGS)
@@ -102,14 +116,10 @@ _SCRIPT = textwrap.dedent(
             sys.exit(0)
         print("LAYER", threading_layer(), flush=True)
 
-        # Unlike `multiprocessing.Pool`, which replaces a worker that dies and then waits for
-        # its result until the timeout, the executor raises as soon as a worker dies.
-        with ProcessPoolExecutor(2, mp_context=mp.get_context("fork")) as pool:
-            check(list(pool.map(work, range(4), timeout=TIMEOUT)), parent, False)
+        check(run("fork", 4), parent, False)
         print("FORK_OK", flush=True)
 
-        with ProcessPoolExecutor(2, mp_context=mp.get_context("spawn")) as pool:
-            check(list(pool.map(work, range(2), timeout=TIMEOUT)), parent, True)
+        check(run("spawn", 2), parent, True)
         print("SPAWN_OK", flush=True)
     """
 )
