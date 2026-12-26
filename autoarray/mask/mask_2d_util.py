@@ -638,15 +638,18 @@ def blurring_mask_2d_from(
     required_shape = required_shape_for_kernel(mask_2d, kernel_shape_native)
 
     if required_shape != mask_2d.shape:
+        # The required shape holds numpy integers, which would print as `np.int64(7)`.
+        padded_shape = tuple(int(size) for size in required_shape)
+
         if not allow_padding:
             raise exc.MaskException(
                 "The input mask is too small for the kernel shape. "
-                f"Current shape: {mask_2d.shape}, required shape: {required_shape}. "
+                f"Current shape: {mask_2d.shape}, required shape: {padded_shape}. "
                 "Set allow_padding=True to pad automatically."
             )
 
         warnings.warn(
-            f"Mask padded from {mask_2d.shape} to {required_shape} "
+            f"Mask padded from {mask_2d.shape} to {padded_shape} "
             f"(parity preserved) to support kernel footprint {kernel_shape_native}.",
             UserWarning,
         )

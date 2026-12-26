@@ -15,8 +15,10 @@ The module is NumPy / scipy only and imports no JAX.
 
 from __future__ import annotations
 import numpy as np
-import scipy.sparse
-import scipy.sparse.linalg
+
+# `import scipy` alone is cheap: scipy loads its subpackages (`scipy.sparse`,
+# `scipy.fft`) when they are first used, which keeps them out of `import autoarray`.
+import scipy
 from typing import Optional, Tuple, TYPE_CHECKING
 
 if TYPE_CHECKING:

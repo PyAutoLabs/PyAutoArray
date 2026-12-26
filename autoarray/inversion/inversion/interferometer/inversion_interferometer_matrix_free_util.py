@@ -99,10 +99,13 @@ directly:
   factorisation route (e.g. a host callback, a banded Cholesky, or a cheaper preconditioner).
 """
 
+from __future__ import annotations
+
 import numpy as np
-import scipy.fft
-import scipy.sparse
-import scipy.sparse.linalg
+
+# `import scipy` alone is cheap: scipy loads its subpackages (`scipy.sparse`,
+# `scipy.fft`) when they are first used, which keeps them out of `import autoarray`.
+import scipy
 
 
 def sparse_mapping_matrix_from(inversion, mapper) -> scipy.sparse.csr_matrix:

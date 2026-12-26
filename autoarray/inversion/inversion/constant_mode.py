@@ -74,6 +74,14 @@ def _set(array: np.ndarray, index, values, xp=np) -> np.ndarray:
     return array.at[index].set(values)
 
 
+def _zero_or_nan_from(values: np.ndarray, xp=np) -> np.ndarray:
+    """
+    Returns zero for every finite value and NaN for every other, so that adding the result to a matrix keeps an entry
+    which is not finite visible. `0.0 * values` gives the same numbers, but NumPy warns when it makes a NaN from `inf`.
+    """
+    return xp.where(xp.isfinite(values), 0.0, xp.nan)
+
+
 def level_indexes_from(
     regularization_matrix: np.ndarray, blocks: Blocks, xp=np
 ) -> Tuple[int, ...]:
@@ -183,7 +191,7 @@ def separated_matrix_from(
 
     # Zero, unless an entry which is overwritten is not finite. `argmax` selects such an entry, and hiding it would give a
     # finite evidence for a matrix which is not.
-    not_finite = 0.0 * xp.diagonal(regularization_matrix)[indexes]
+    not_finite = _zero_or_nan_from(xp.diagonal(regularization_matrix)[indexes], xp=xp)
     corner = corner + xp.diag(not_finite)
 
     columns = columns_f + columns_h
@@ -213,7 +221,7 @@ def regularization_matrix_from(
         block = slice(offset, offset + params)
         # Zero, unless the entry which is overwritten is not finite. `argmax` selects such an entry, and hiding it would
         # give a finite evidence for a matrix which is not.
-        not_finite = 0.0 * regularization_matrix[level, level]
+        not_finite = _zero_or_nan_from(regularization_matrix[level, level], xp=xp)
 
         matrix = _set(matrix, (block, level), row_sums[block], xp=xp)
         matrix = _set(matrix, (level, block), row_sums[block], xp=xp)
@@ -233,7 +241,7 @@ def grounded_matrix_from(matrix: np.ndarray, indexes, xp=np) -> np.ndarray:
 
     for index in indexes:
         # `1.0`, unless the entry which is overwritten is not finite.
-        diagonal = 1.0 + 0.0 * matrix[index, index]
+        diagonal = 1.0 + _zero_or_nan_from(matrix[index, index], xp=xp)
 
         matrix = _set(matrix, (index, slice(None)), 0.0, xp=xp)
         matrix = _set(matrix, (slice(None), index), 0.0, xp=xp)

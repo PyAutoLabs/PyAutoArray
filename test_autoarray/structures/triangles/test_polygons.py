@@ -1,6 +1,8 @@
+import warnings
+
 import pytest
 
-from autoarray.structures.triangles.shape import Polygon, Triangle, Square
+from autoarray.structures.triangles.shape import Point, Polygon, Triangle, Square
 import numpy as np
 
 
@@ -79,3 +81,20 @@ def test_square(centroid, is_inside, shape):
             [3 * [centroid]],
         )
     ) == np.array([is_inside])
+
+
+def test__zero_area_triangle_contains_nothing():
+    # The point is on every one of these lines, and the last is a single vertex.
+    triangles = np.array(
+        [
+            [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)],
+            [(1.0, -1.0), (1.0, 0.0), (1.0, 3.0)],
+            [(1.0, 0.0), (1.0, 0.0), (1.0, 0.0)],
+        ]
+    )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        mask = Point(1.0, 0.0).mask(triangles)
+
+    assert not mask.any()

@@ -1,16 +1,22 @@
 def _set_backend():
+    # matplotlib is imported only when there is a backend to set. With the default
+    # backend `import autoarray.plot` does not load it at all: the plot functions
+    # import it when they are first called.
     try:
-        import matplotlib
         from autonerves import conf
 
         backend = conf.get_matplotlib_backend()
         if backend != "default":
+            import matplotlib
+
             matplotlib.use(backend)
         try:
             hpc_mode = conf.instance["general"]["hpc"]["hpc_mode"]
         except KeyError:
             hpc_mode = False
         if hpc_mode:
+            import matplotlib
+
             matplotlib.use("Agg")
     except Exception:
         pass
