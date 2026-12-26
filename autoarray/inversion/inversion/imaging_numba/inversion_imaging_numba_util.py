@@ -4,6 +4,8 @@ from autoarray import numba_util
 
 import numpy as np
 
+from autonerves import cached_property
+
 
 @numba_util.jit()
 def psf_weighted_data_from(
@@ -855,6 +857,442 @@ def curvature_matrix_via_sparse_operator_two_stage_from(
     return curvature_matrix
 
 
+# The shape (rows, columns) in image pixels of the tiles `CurvatureTiles` cuts the masked
+# image into. Smaller tiles see fewer source pixels each, larger ones give BLAS more to do per
+# call. 8 x 8, 8 x 16 and 16 x 16 are within ~15% of each other on HST and JWST data.
+CURVATURE_TILE_SHAPE = (8, 16)
+
+# `CurvatureTiles` is used when the squared source pixels its tiles see come to at most this
+# share of the operations of `curvature_matrix_via_sparse_operator_from`. On one AVX-512 thread
+# it was faster at every share up to 0.19 (HST, JWST) and 1.7x slower at 0.34 (Euclid, whose
+# coarse pixels make each tile see over half of the source).
+CURVATURE_TILES_MAX_WORK_SHARE = 0.2
+
+
+@numba_util.jit()
+def curvature_tile_sources_from(
+    corner_y,
+    corner_x,
+    tile_shape,
+    kernel_shape,
+    slim_index_native,
+    data_to_pix_unique,
+    pix_lengths,
+    source_to_local,
+    local_to_source,
+):
+    """
+    Lists the source pixels whose PSF-blurred images overlap one tile, in increasing order.
+
+    `local_to_source[:total]` is filled with them, and `source_to_local` with each one's position
+    in that list. Every other entry of `source_to_local` must be -1 on entry and is left alone,
+    so the caller resets only the entries that were set.
+
+    Returns
+    -------
+    int
+        The number of source pixels (`total`).
+    """
+    y_min = max(0, corner_y + kernel_shape[0] // 2 - kernel_shape[0] + 1)
+    y_max = min(
+        slim_index_native.shape[0], corner_y + tile_shape[0] + kernel_shape[0] // 2
+    )
+    x_min = max(0, corner_x + kernel_shape[1] // 2 - kernel_shape[1] + 1)
+    x_max = min(
+        slim_index_native.shape[1], corner_x + tile_shape[1] + kernel_shape[1] // 2
+    )
+
+    for y in range(y_min, y_max):
+        for x in range(x_min, x_max):
+            data = slim_index_native[y, x]
+            if data >= 0:
+                for pix_index in range(pix_lengths[data]):
+                    source_to_local[data_to_pix_unique[data, pix_index]] = 0
+
+    total = 0
+    for pix in range(source_to_local.shape[0]):
+        if source_to_local[pix] == 0:
+            source_to_local[pix] = total
+            local_to_source[total] = pix
+            total += 1
+
+    return total
+
+
+@numba_util.jit()
+def curvature_tile_blurred_mapping_matrix_from(
+    corner_y,
+    corner_x,
+    tile_shape,
+    kernel_shape,
+    kernel_padded,
+    slim_index_native,
+    inverse_noise,
+    data_to_pix_unique,
+    data_weights,
+    pix_lengths,
+    source_to_local,
+    total,
+    blurred_mapping_matrix,
+):
+    """
+    Fills `blurred_mapping_matrix[:total]` with one tile's part of the PSF-blurred mapping matrix
+    divided by the noise, one row per source pixel of `curvature_tile_sources_from`.
+
+    Each image pixel's PSF footprint on the tile is formed once and then added to the row of every
+    source pixel it maps to. `inverse_noise` is zero for the tile's masked pixels.
+    """
+    tile_y, tile_x = tile_shape
+    tile_pixels = tile_y * tile_x
+
+    y_min = max(0, corner_y + kernel_shape[0] // 2 - kernel_shape[0] + 1)
+    y_max = min(slim_index_native.shape[0], corner_y + tile_y + kernel_shape[0] // 2)
+    x_min = max(0, corner_x + kernel_shape[1] // 2 - kernel_shape[1] + 1)
+    x_max = min(slim_index_native.shape[1], corner_x + tile_x + kernel_shape[1] // 2)
+
+    footprint = np.zeros(tile_pixels)
+    blurred_mapping_matrix[:total] = 0.0
+
+    for y in range(y_min, y_max):
+        kernel_y = corner_y - y + kernel_shape[0] // 2 + tile_y - 1
+        for x in range(x_min, x_max):
+            data = slim_index_native[y, x]
+            if data < 0:
+                continue
+
+            kernel_x = corner_x - x + kernel_shape[1] // 2 + tile_x - 1
+
+            for row in range(tile_y):
+                for column in range(tile_x):
+                    footprint[row * tile_x + column] = (
+                        kernel_padded[kernel_y + row, kernel_x + column]
+                        * inverse_noise[row * tile_x + column]
+                    )
+
+            for pix_index in range(pix_lengths[data]):
+                local = source_to_local[data_to_pix_unique[data, pix_index]]
+                weight = data_weights[data, pix_index]
+                for i in range(tile_pixels):
+                    blurred_mapping_matrix[local, i] += weight * footprint[i]
+
+
+@numba_util.jit()
+def curvature_tile_linear_functions_from(
+    slim_index, inverse_noise, operated_mapping_matrix, total, blurred_mapping_matrix
+):
+    """
+    Fills the rows of `blurred_mapping_matrix` after the first `total` with one tile's part of the
+    linear functions' operated mapping matrix divided by the noise, one row per function.
+    """
+    for i in range(slim_index.shape[0]):
+        data = slim_index[i]
+        for function in range(operated_mapping_matrix.shape[1]):
+            blurred_mapping_matrix[total + function, i] = (
+                operated_mapping_matrix[data, function] * inverse_noise[i]
+                if data >= 0
+                else 0.0
+            )
+
+
+@numba_util.jit()
+def curvature_tile_added_from(
+    curvature_matrix, off_diag, tile_curvature, local_to_source, total
+):
+    """
+    Adds the upper triangle of one tile's curvature matrix to that of `curvature_matrix`, and its
+    columns after the first `total`, those of the linear functions, to `off_diag`.
+    """
+    for i in range(total):
+        curvature_row = curvature_matrix[local_to_source[i]]
+        for j in range(i, total):
+            curvature_row[local_to_source[j]] += tile_curvature[i, j]
+
+        off_diag_row = off_diag[local_to_source[i]]
+        for function in range(off_diag.shape[1]):
+            off_diag_row[function] += tile_curvature[i, total + function]
+
+
+@numba_util.jit()
+def curvature_tiles_work_from(
+    corners,
+    tile_shape,
+    kernel_shape,
+    slim_index_native,
+    data_to_pix_unique,
+    pix_lengths,
+    pix_pixels,
+):
+    """
+    The sum over tiles of the squared number of source pixels each one sees, which sets the cost of
+    `CurvatureTiles.curvature_matrix_from`. Counting it costs about 1% of what it predicts.
+    """
+    source_to_local = np.full(pix_pixels, -1, np.int64)
+    local_to_source = np.zeros(pix_pixels, np.int64)
+
+    work = 0
+    for tile in range(corners.shape[0]):
+        total = curvature_tile_sources_from(
+            corners[tile, 0],
+            corners[tile, 1],
+            tile_shape,
+            kernel_shape,
+            slim_index_native,
+            data_to_pix_unique,
+            pix_lengths,
+            source_to_local,
+            local_to_source,
+        )
+        work += total * total
+        for i in range(total):
+            source_to_local[local_to_source[i]] = -1
+
+    return work
+
+
+@numba_util.jit()
+def symmetric_from_upper_triangle(matrix):
+    """Copies the upper triangle of a square matrix to its lower one, in place."""
+    size = matrix.shape[0]
+    block = 64
+    for i_0 in range(0, size, block):
+        for j_0 in range(i_0, size, block):
+            for i in range(i_0, min(i_0 + block, size)):
+                for j in range(max(j_0, i + 1), min(j_0 + block, size)):
+                    matrix[j, i] = matrix[i, j]
+
+
+class CurvatureTiles:
+    def __init__(
+        self,
+        noise_map_native: np.ndarray,
+        kernel_native: np.ndarray,
+        native_index_for_slim_index: np.ndarray,
+        tile_shape=CURVATURE_TILE_SHAPE,
+    ):
+        """
+        Computes the mapper x mapper block of the curvature matrix `F` tile by tile with BLAS.
+
+        With `B` the PSF-blurred mapping matrix divided by the noise, `F = B^T B`. `B` is far too
+        large and too empty to form whole, but the pixels of a small tile of the image see only the
+        few hundred source pixels within the PSF's reach. This class forms `B` for one tile at a time
+        as a small dense matrix, squares it with one BLAS `dsyrk` call, and adds the result to `F`.
+
+        It gives the same matrix as `curvature_matrix_via_sparse_operator_from` to floating-point
+        reassociation (about 1e-15), and unlike it never reads the stored PSF precision operator. It
+        is faster when a tile sees a small part of the source, which `is_faster` decides.
+
+        Everything stored here depends on the dataset only, and is about as large as the noise map.
+
+        Parameters
+        ----------
+        noise_map_native
+            The two dimensional masked noise-map, whose masked values are not read.
+        kernel_native
+            The two dimensional PSF kernel.
+        native_index_for_slim_index
+            An array of shape [image_pixels, 2] that maps slim image pixels to native ones.
+        tile_shape
+            The (rows, columns) of a tile, in image pixels.
+        """
+        tile_y, tile_x = tile_shape
+        native = np.asarray(native_index_for_slim_index).astype("int64")
+        native_y, native_x = (native - native.min(axis=0)).T
+
+        tiles_y = native_y.max() // tile_y + 1
+        tiles_x = native_x.max() // tile_x + 1
+
+        slim_index_native = np.full((tiles_y * tile_y, tiles_x * tile_x), -1, np.int64)
+        slim_index_native[native_y, native_x] = np.arange(len(native))
+
+        inverse_noise = np.zeros(slim_index_native.shape)
+        inverse_noise[native_y, native_x] = (
+            1.0 / np.asarray(noise_map_native)[native[:, 0], native[:, 1]]
+        )
+
+        def tiled(array):
+            return (
+                array.reshape(tiles_y, tile_y, tiles_x, tile_x)
+                .transpose(0, 2, 1, 3)
+                .reshape(tiles_y * tiles_x, tile_y * tile_x)
+            )
+
+        occupied = np.any(tiled(slim_index_native) >= 0, axis=1)
+        corners = np.array(
+            [(y * tile_y, x * tile_x) for y in range(tiles_y) for x in range(tiles_x)]
+        )
+
+        self.tile_shape = (int(tile_y), int(tile_x))
+        self.kernel_shape = tuple(int(size) for size in kernel_native.shape)
+        self.kernel_padded = np.pad(
+            np.asarray(kernel_native, dtype="float64"),
+            ((tile_y - 1, tile_y - 1), (tile_x - 1, tile_x - 1)),
+        )
+        self.slim_index_native = slim_index_native
+        self.inverse_noise = np.ascontiguousarray(tiled(inverse_noise)[occupied])
+        self.slim_index = np.ascontiguousarray(tiled(slim_index_native)[occupied])
+        self.corners = np.ascontiguousarray(corners[occupied])
+
+    def is_faster(
+        self,
+        data_to_pix_unique: np.ndarray,
+        pix_lengths: np.ndarray,
+        pix_pixels: int,
+        psf_precision_pairs: int,
+    ) -> bool:
+        """
+        Whether this is the faster way to compute a mapper's curvature matrix, by comparing the
+        operations it needs to those of `curvature_matrix_via_sparse_operator_from`
+        (see `CURVATURE_TILES_MAX_WORK_SHARE`).
+
+        Always False for a PSF with negative values: the stored precision operator leaves out pairs
+        whose value is not positive, so the two would not agree.
+
+        Parameters
+        ----------
+        psf_precision_pairs
+            The number of image-pixel pairs the PSF precision operator stores.
+        """
+        if self.kernel_padded.min() < 0.0:
+            return False
+
+        mappings = float(np.sum(pix_lengths))
+        mappings_per_pixel = mappings / len(pix_lengths)
+
+        pair_work = psf_precision_pairs * mappings_per_pixel
+
+        if pix_pixels <= CURVATURE_TWO_STAGE_MAX_PIX_PIXELS:
+            row_work = mappings * pix_pixels
+        else:
+            row_work = pair_work * mappings_per_pixel
+
+        tiles_work = curvature_tiles_work_from(
+            self.corners,
+            self.tile_shape,
+            self.kernel_shape,
+            self.slim_index_native,
+            data_to_pix_unique,
+            pix_lengths,
+            pix_pixels,
+        )
+
+        return tiles_work <= CURVATURE_TILES_MAX_WORK_SHARE * (pair_work + row_work)
+
+    def curvature_matrix_from(
+        self,
+        data_to_pix_unique: np.ndarray,
+        data_weights: np.ndarray,
+        pix_lengths: np.ndarray,
+        pix_pixels: int,
+        operated_mapping_matrix_list: Optional[List[np.ndarray]] = None,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """
+        The curvature matrix `F` of one mapper and, if `operated_mapping_matrix_list` is given, its block
+        with linear functions such as the Gaussians of the lens light.
+
+        That block is `B^T L`, where `L` is the linear functions' operated mapping matrix divided by the
+        noise. `L` is added to each tile's matrix as more rows, so the one BLAS call gives both blocks and
+        no linear function has to be convolved again.
+
+        Parameters
+        ----------
+        data_to_pix_unique, data_weights, pix_lengths, pix_pixels
+            As in `curvature_matrix_via_sparse_operator_from`.
+        operated_mapping_matrix_list
+            The PSF-convolved images of the linear functions, each of shape [image_pixels, functions].
+
+        Returns
+        -------
+        The [pix_pixels, pix_pixels] matrix, and the [pix_pixels, functions] one or None.
+        """
+        from scipy.linalg.blas import dsyrk
+
+        if operated_mapping_matrix_list is None:
+            operated_mapping_matrix = np.zeros((len(pix_lengths), 0))
+        else:
+            operated_mapping_matrix = np.hstack(
+                [np.asarray(matrix) for matrix in operated_mapping_matrix_list]
+            )
+
+        functions = operated_mapping_matrix.shape[1]
+        rows_max = pix_pixels + functions
+
+        curvature_matrix = np.zeros((pix_pixels, pix_pixels))
+        off_diag = np.zeros((pix_pixels, functions))
+
+        source_to_local = np.full(pix_pixels, -1, np.int64)
+        local_to_source = np.zeros(pix_pixels, np.int64)
+        blurred_mapping_matrix = np.empty(
+            (rows_max, self.tile_shape[0] * self.tile_shape[1])
+        )
+        # One buffer for every tile's result: a new one each time is given back to the system and
+        # paged in again.
+        tile_curvature_buffer = np.empty(rows_max**2)
+
+        for tile, (corner_y, corner_x) in enumerate(self.corners):
+            total = curvature_tile_sources_from(
+                corner_y,
+                corner_x,
+                self.tile_shape,
+                self.kernel_shape,
+                self.slim_index_native,
+                data_to_pix_unique,
+                pix_lengths,
+                source_to_local,
+                local_to_source,
+            )
+
+            if total == 0:
+                continue
+
+            curvature_tile_blurred_mapping_matrix_from(
+                corner_y,
+                corner_x,
+                self.tile_shape,
+                self.kernel_shape,
+                self.kernel_padded,
+                self.slim_index_native,
+                self.inverse_noise[tile],
+                data_to_pix_unique,
+                data_weights,
+                pix_lengths,
+                source_to_local,
+                total,
+                blurred_mapping_matrix,
+            )
+
+            curvature_tile_linear_functions_from(
+                self.slim_index[tile],
+                self.inverse_noise[tile],
+                operated_mapping_matrix,
+                total,
+                blurred_mapping_matrix,
+            )
+
+            # The transposes make both arrays Fortran ordered, so neither is copied. The lower
+            # triangle of the Fortran-ordered result is the upper one of its transpose.
+            rows = total + functions
+            tile_curvature = dsyrk(
+                1.0,
+                blurred_mapping_matrix[:rows].T,
+                c=tile_curvature_buffer[: rows**2].reshape((rows, rows), order="F"),
+                trans=1,
+                lower=1,
+                overwrite_c=1,
+            ).T
+
+            curvature_tile_added_from(
+                curvature_matrix, off_diag, tile_curvature, local_to_source, total
+            )
+
+            source_to_local[local_to_source[:total]] = -1
+
+        symmetric_from_upper_triangle(curvature_matrix)
+
+        return curvature_matrix, (
+            None if operated_mapping_matrix_list is None else off_diag
+        )
+
+
 @numba_util.jit()
 def curvature_matrix_via_sparse_operator_reference_from(
     psf_precision_operator: np.ndarray,
@@ -1310,6 +1748,62 @@ class SparseLinAlgImagingNumba:
         self.noise_map = noise_map
         self.psf = psf
         self.mask = mask
+
+    @cached_property
+    def curvature_tiles(self) -> CurvatureTiles:
+        """The dataset's tiles, built on first use (a few milliseconds)."""
+        return CurvatureTiles(
+            noise_map_native=np.array(self.noise_map.native.array),
+            kernel_native=np.array(self.psf.kernel.native.array),
+            native_index_for_slim_index=np.array(
+                self.mask.derive_indexes.native_for_slim
+            ),
+        )
+
+    def curvature_matrix_mapper_diag_from(
+        self,
+        data_to_pix_unique: np.ndarray,
+        data_weights: np.ndarray,
+        pix_lengths: np.ndarray,
+        pix_pixels: int,
+        operated_mapping_matrix_list: Optional[List[np.ndarray]] = None,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """
+        The mapper x mapper block of the curvature matrix `F`, by whichever of `CurvatureTiles` and
+        `curvature_matrix_via_sparse_operator_from` needs less work. They agree to about 1e-15.
+
+        The tiles also give the mapper's block with the linear functions of `operated_mapping_matrix_list`
+        at little extra cost. It is the second value returned, or None if the tiles were not used and
+        the caller has to compute it.
+
+        The parameters are those of `CurvatureTiles.curvature_matrix_from`.
+        """
+        if self.curvature_tiles.is_faster(
+            data_to_pix_unique=data_to_pix_unique,
+            pix_lengths=pix_lengths,
+            pix_pixels=pix_pixels,
+            psf_precision_pairs=len(self.indexes),
+        ):
+            return self.curvature_tiles.curvature_matrix_from(
+                data_to_pix_unique=data_to_pix_unique,
+                data_weights=data_weights,
+                pix_lengths=pix_lengths,
+                pix_pixels=pix_pixels,
+                operated_mapping_matrix_list=operated_mapping_matrix_list,
+            )
+
+        return (
+            curvature_matrix_via_sparse_operator_from(
+                psf_precision_operator=self.psf_precision_operator_sparse,
+                psf_precision_indexes=self.indexes,
+                psf_precision_lengths=self.lengths,
+                data_to_pix_unique=data_to_pix_unique,
+                data_weights=data_weights,
+                pix_lengths=pix_lengths,
+                pix_pixels=pix_pixels,
+            ),
+            None,
+        )
 
     @property
     def psf_precision_operator(self):
