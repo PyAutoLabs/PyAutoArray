@@ -469,7 +469,7 @@ def data_vector_via_psf_weighted_data_from(
 def curvature_matrix_with_added_to_diag_from(
     curvature_matrix: np.ndarray,
     value: float,
-    no_regularization_index_list: Optional[List] = None,
+    no_regularization_index_list: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     It is common for the `curvature_matrix` computed to not be positive-definite, leading for the inversion

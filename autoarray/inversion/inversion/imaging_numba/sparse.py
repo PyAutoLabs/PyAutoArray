@@ -353,7 +353,10 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
                 inversion_imaging_numba_util.curvature_matrix_with_added_to_diag_from(
                     curvature_matrix=curvature_matrix,
                     value=self.settings.no_regularization_add_to_curvature_diag_value,
-                    no_regularization_index_list=self.no_regularization_index_list,
+                    # An array, because numba is dropping support for list arguments.
+                    no_regularization_index_list=np.asarray(
+                        self.no_regularization_index_list, dtype=np.int64
+                    ),
                 )
             )
 
