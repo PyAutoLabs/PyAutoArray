@@ -1,5 +1,6 @@
 """
-The `jitter` of the `Adapt` schemes, which add nothing to the diagonal of the regularization matrix `H` by default.
+The `jitter` of the `Constant` and `Adapt` schemes, which add nothing to the diagonal of the regularization matrix `H` by
+default.
 
 Earlier versions always added `1e-8`, which exceeds the links between pixels at small coefficients. `log det H`, and with it
 the Bayesian evidence, was then set by the jitter: wrong by up to thousands at the lower limit of the default priors.
@@ -19,6 +20,8 @@ from autoarray.inversion.inversion.dataset_interface import DatasetInterface
 PIXELS = 25
 
 NAMES = [
+    "Constant",
+    "ConstantSplit",
     "Adapt",
     "AdaptPower",
     "AdaptSplit",
@@ -29,7 +32,7 @@ NAMES = [
 
 
 # The schemes whose matrix is built from the neighbors of the mesh.
-NEIGHBOR_NAMES = ["Adapt", "AdaptPower"]
+NEIGHBOR_NAMES = ["Constant", "Adapt", "AdaptPower"]
 
 
 def _xp_from(backend):
@@ -37,6 +40,9 @@ def _xp_from(backend):
 
 
 def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs):
+    if name.startswith("Constant"):
+        return getattr(aa.reg, name)(coefficient=coefficient, **kwargs)
+
     if "Zeroth" in name:
         kwargs.update(zeroth_coefficient=zeroth_coefficient, zeroth_signal_scale=0.3)
 

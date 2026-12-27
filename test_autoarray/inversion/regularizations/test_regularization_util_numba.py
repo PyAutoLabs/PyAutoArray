@@ -289,6 +289,7 @@ def test__constant_split__matrix_from_mapper__matches_reference_chain(
             splitted_mappings=reference_tables[0],
             splitted_sizes=reference_tables[1],
             splitted_weights=reference_tables[2],
+            jitter=0.0,
         )
     )
 

@@ -58,7 +58,7 @@ def test__uniform_coefficients__matrix_equals_constant_exactly(
     reduce to ``Constant`` of the same coefficient.
     """
     regularization_matrix = aa.reg.AdaptPower(
-        inner_coefficient=coefficient, outer_coefficient=coefficient, jitter=1.0e-8
+        inner_coefficient=coefficient, outer_coefficient=coefficient
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
     regularization_matrix_constant = aa.reg.Constant(
@@ -75,20 +75,18 @@ def test__legacy_adapt_is_twice_constant__documents_the_scatter_asymmetry(
 ):
     """
     A characterisation test for the legacy behaviour the ``*Power`` classes fix: ``Adapt`` scatters
-    every edge twice, so it is ``2 x`` ``Constant`` (up to the shared ``1e-8`` diagonal floor).
+    every edge twice, so it is ``2 x`` ``Constant``.
     """
-    floor = 1.0e-8 * np.eye(9)
-
     regularization_matrix_adapt = aa.reg.Adapt(
-        inner_coefficient=3.0, outer_coefficient=3.0, jitter=1.0e-8
+        inner_coefficient=3.0, outer_coefficient=3.0
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
     regularization_matrix_constant = aa.reg.Constant(
         coefficient=9.0
     ).regularization_matrix_from(linear_obj=rectangular_mapper_9)
 
-    assert regularization_matrix_adapt - floor == pytest.approx(
-        2.0 * (regularization_matrix_constant - floor), rel=1.0e-12
+    assert regularization_matrix_adapt == pytest.approx(
+        2.0 * regularization_matrix_constant, rel=1.0e-12
     )
 
 

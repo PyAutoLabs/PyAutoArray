@@ -36,13 +36,25 @@ SCHEMES = [
 ]
 
 
+# The matrices of earlier versions, which always had this jitter.
+SCHEMES_WITH_JITTER = [
+    aa.reg.Constant(coefficient=3.0, jitter=1.0e-8),
+    aa.reg.ConstantSplit(coefficient=3.0, jitter=1.0e-8),
+]
+
+
 def _cases(schemes):
     """
     Every (scheme, mesh) pair the scheme applies to: split schemes need an adaptive mesh's split tables,
     which the rectangular mesh does not provide, so they are paired with the Delaunay mesh only.
     """
     return [
-        pytest.param(scheme, mesh, id=f"{type(scheme).__name__}-{mesh}")
+        pytest.param(
+            scheme,
+            mesh,
+            id=f"{type(scheme).__name__}-{mesh}"
+            + ("-jitter" if getattr(scheme, "jitter", None) else ""),
+        )
         for scheme in schemes
         for mesh in ("delaunay", "rectangular")
         if mesh == "delaunay" or not scheme.is_split_regularization
@@ -94,7 +106,10 @@ def _mapper_with(regularization, mesh):
 
 @pytest.mark.parametrize(
     "regularization, mesh",
-    _cases([scheme for scheme in SCHEMES if scheme.has_constant_null_mode]),
+    _cases(
+        [scheme for scheme in SCHEMES if scheme.has_constant_null_mode]
+        + SCHEMES_WITH_JITTER
+    ),
 )
 def test__log_det_regularization_matrix_term__intrinsic__is_pseudo_determinant(
     regularization, mesh
@@ -112,14 +127,14 @@ def test__log_det_regularization_matrix_term__intrinsic__is_pseudo_determinant(
 
     assert log_det == pytest.approx(np.sum(np.log(eigenvalues[1:])), abs=1.0e-7)
 
-    # An `Adapt` scheme has no jitter by default, so its constant mode is exactly null.
-    if isinstance(regularization, aa.reg.Adapt):
+    # There is no jitter by default, so the constant mode is exactly null.
+    if regularization.jitter is None:
         assert abs(eigenvalues[0]) < 1.0e-14 * eigenvalues[-1]
         return
 
     # The full determinant differs by the log of the constant-mode eigenvalue: the 1e-8 jitter plus round-off
-    # of order eps * ||H||. That round-off is what the pseudo-determinant removes; at `Adapt` outer=10 it is
-    # ~2e-4 in the log here, hence the loose tolerance on this illustrative gap only.
+    # of order eps * ||H||. That round-off is what the pseudo-determinant removes, hence the loose tolerance on
+    # this illustrative gap only.
     assert np.sum(np.log(eigenvalues)) - log_det == pytest.approx(
         np.log(1.0e-8), abs=1.0e-3
     )

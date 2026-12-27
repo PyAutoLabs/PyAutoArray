@@ -80,9 +80,9 @@ class AbstractRegularization:
     between pixels and leaves the overall level of the reconstruction unconstrained.
 
     This holds for the smoothness schemes whose every row of ``B`` sums to zero (``Constant``, ``ConstantSplit``,
-    ``Adapt``, ``AdaptPower``, ``AdaptSplit``, ``AdaptSplitPower``); their ``H`` is singular except for the small
-    diagonal jitter which the ``Constant`` schemes add. It does not hold for schemes with a zeroth-order term or a
-    kernel covariance, whose ``H`` is positive-definite in its own right.
+    ``Adapt``, ``AdaptPower``, ``AdaptSplit``, ``AdaptSplitPower``); their ``H`` is singular unless a diagonal
+    ``jitter`` is added. It does not hold for schemes with a zeroth-order term or a kernel covariance, whose ``H`` is
+    positive-definite in its own right.
 
     When ``True`` the Bayesian evidence normalises the prior with the **pseudo-determinant** of ``H`` (the product of
     its non-zero eigenvalues) rather than its determinant, which would be set by the arbitrary jitter and carry its
