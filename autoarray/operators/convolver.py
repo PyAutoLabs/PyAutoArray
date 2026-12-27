@@ -49,19 +49,23 @@ class ConvolverState:
             lose flux near the mask boundary.
 
         ``full_shape``
-            The minimal array shape required for exact linear convolution, defined as::
+            The shape that holds the convolution of every pixel of ``mask_shape``, defined
+            as::
 
                 full_shape = mask_shape + kernel_shape - 1
 
-            Padding to this size guarantees that FFT-based convolution is mathematically
-            equivalent to direct spatial convolution, with no wrap-around artefacts.
+            This is more than the FFT needs, because only the unmasked pixels are read
+            back. It is used only if the smaller frames below cannot hold the mask.
 
         ``fft_shape``
             The FFT-efficient shape actually used for computation. Each dimension is the
-            larger of ``full_shape`` and the frame the unmasked (and blurring) pixels need
+            frame the unmasked (and blurring) pixels need
             (``mask_2d_util.trimmed_shape_for_kernel``: the region plus a kernel half-width
             and a one-pixel buffer, centred on the mask's central pixel), rounded up to the
-            next fast length for real FFTs using ``scipy.fft.next_fast_len``. The frame is
+            next fast length for real FFTs using ``scipy.fft.next_fast_len``. An FFT wraps
+            flux around the edge of the frame, but only onto pixels within a kernel
+            half-width of that edge. Every unmasked pixel is further in than that, so the
+            values read back are those of the linear convolution. The frame is
             sized from the mask, not the native array, so a small mask on a large stamp
             runs its FFTs over the region around the mask rather than the whole stamp. It
             is never larger than the frame the native array would be padded to
@@ -164,11 +168,12 @@ class ConvolverState:
 
         # Cropping is centred, so it only removes masked rows and columns and the
         # row-major slim ordering of the unmasked and blurring pixels is unchanged. If
-        # the crop ever lost one of those pixels, fall back to the padded frame.
-        for frame_shape in (min_frame_shape, padded_shape):
+        # the crop ever lost one of those pixels, fall back to the padded frame, then to
+        # one that also holds `full_shape`.
+        largest_shape = tuple(max(s, r) for s, r in zip(full_shape, padded_shape))
+        for frame_shape in (min_frame_shape, padded_shape, largest_shape):
             fft_shape = tuple(
-                scipy.fft.next_fast_len(max(s, r), real=True)
-                for s, r in zip(full_shape, frame_shape)
+                scipy.fft.next_fast_len(int(r), real=True) for r in frame_shape
             )
             resized = self._resized_masks_from(
                 mask=mask,
@@ -230,6 +235,39 @@ class ConvolverState:
         return resized_mask, resized_mask.derive_mask.blurring_from(
             kernel_shape_native=self.kernel.shape_native
         )
+
+    @cached_property
+    def gather_index(self) -> np.ndarray:
+        """
+        For every pixel of the flattened FFT frame, where its value sits in the 1D array
+        ``[0.0, *image, *blurring_image]``.
+
+        The JAX image convolution builds the frame with one gather through this index. Two
+        scatters into an array of zeros give the same frame, but XLA runs a scatter on a CPU as
+        a loop over the pixels.
+        """
+        index = np.zeros(self.fft_shape, dtype=np.int32)
+        rows, cols = self.mask.slim_to_native_tuple
+        index[rows, cols] = 1 + np.arange(len(rows))
+        blurring_rows, blurring_cols = self.blurring_mask.slim_to_native_tuple
+        index[blurring_rows, blurring_cols] = (
+            1 + len(rows) + np.arange(len(blurring_rows))
+        )
+        return index.ravel()
+
+    @cached_property
+    def blurred_index(self) -> np.ndarray:
+        """
+        For every unmasked pixel, the index of its blurred value in the flattened inverse FFT.
+
+        The kernel's centre is not at the corner of the frame, so the inverse FFT holds the
+        convolved image shifted by half the kernel's width. The index includes that shift.
+        """
+        rows, cols = self.mask.slim_to_native_tuple
+        off_y, off_x = ((k - 1) // 2 for k in self.kernel.shape_native)
+        return np.ravel_multi_index(
+            (np.asarray(rows) + off_y, np.asarray(cols) + off_x), self.fft_shape
+        ).astype(np.int32)
 
     def is_for_mask(self, mask) -> bool:
         """
@@ -1104,7 +1142,6 @@ class Convolver:
                 image=image, blurring_image=blurring_image, jax_method=jax_method, xp=xp
             )
 
-        import jax
         import jax.numpy as jnp
         from autoarray.structures.arrays.uniform_2d import Array2D
 
@@ -1116,22 +1153,37 @@ class Convolver:
         # returns float32 natively. No trailing astype is needed.
         real_dtype = jnp.float32 if use_mixed_precision else jnp.float64
 
-        # Build combined native image in the FFT dtype
-        image_both_native = xp.zeros(state.fft_shape, dtype=real_dtype)
+        # Build the combined native image in the FFT dtype with one gather. The indexes are
+        # known to be in bounds and not negative, so JAX is told not to check them.
+        gather = dict(mode="promise_in_bounds", wrap_negative_indices=False)
 
-        image_both_native = image_both_native.at[state.mask.slim_to_native_tuple].set(
-            jnp.asarray(image.array, dtype=real_dtype)
-        )
+        values = [
+            jnp.zeros(1, dtype=real_dtype),
+            jnp.asarray(image.array, dtype=real_dtype),
+        ]
+        gather_index = state.gather_index
 
         if blurring_image is not None:
-            image_both_native = image_both_native.at[
-                state.blurring_mask.slim_to_native_tuple
-            ].set(jnp.asarray(blurring_image.array, dtype=real_dtype))
+            values.append(jnp.asarray(blurring_image.array, dtype=real_dtype))
         else:
+            gather_index = np.where(gather_index > image.shape_slim, 0, gather_index)
             warnings.warn(
                 "No blurring_image provided. Only the direct image will be convolved. "
                 "This may change the correctness of the PSF convolution."
             )
+
+        values = jnp.concatenate(values)
+
+        # The gather does not check its bounds, so a wrong length would be read silently.
+        if values.shape != (gather_index.max() + 1,):
+            raise exc.KernelException(
+                f"The image and blurring image hold {values.shape[0] - 1} values, but the "
+                f"mask and its blurring region have {gather_index.max()} pixels."
+            )
+
+        image_both_native = (
+            values.at[gather_index].get(**gather).reshape(state.fft_shape)
+        )
 
         # FFT the combined image
         fft_image_native = xp.fft.rfft2(
@@ -1147,23 +1199,12 @@ class Convolver:
         blurred_image_full = xp.fft.irfft2(
             fft_kernel * fft_image_native, s=state.fft_shape, axes=(0, 1)
         )
-        ky, kx = self.kernel.shape_native  # (21, 21)
-        off_y = (ky - 1) // 2
-        off_x = (kx - 1) // 2
-
-        blurred_image_full = xp.roll(
-            blurred_image_full, shift=(-off_y, -off_x), axis=(0, 1)
-        )
-
-        start_indices = (off_y, off_x)
-
-        blurred_image_native = jax.lax.dynamic_slice(
-            blurred_image_full, start_indices, state.fft_shape
-        )
 
         # Return slim form; dtype already matches use_mixed_precision via the
         # FFT path, so no explicit downcast.
-        blurred_slim = blurred_image_native[state.mask.slim_to_native_tuple]
+        blurred_slim = (
+            blurred_image_full.reshape(-1).at[state.blurred_index].get(**gather)
+        )
 
         return Array2D(values=blurred_slim, mask=image.mask)
 

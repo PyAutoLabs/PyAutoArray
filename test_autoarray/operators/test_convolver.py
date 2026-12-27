@@ -1100,3 +1100,112 @@ def test__convolve_over_sample_size__large_stamp_equals_tight_stamp(
     assert all(n <= o for n, o in zip(fft_large, fft_old))
     assert image_large == pytest.approx(image_old, abs=1.0e-10)
     assert mapping_large == pytest.approx(mapping_old, abs=1.0e-10)
+
+
+# ---------------------------------------------------------------------------------------
+# The FFT frame holds the unmasked region plus one kernel half-width on each side, and the
+# JAX image convolution fills and reads it with one gather each. The FFT wraps flux around
+# the edge of so small a frame, so these compare with a convolution that cannot wrap.
+# ---------------------------------------------------------------------------------------
+
+
+def _tight_frame_scene(kernel_shape, stamp_shape):
+    rng = np.random.default_rng(7)
+    kernel = aa.Array2D.no_mask(values=rng.random(kernel_shape), pixel_scales=1.0)
+    mask = _mask_on_stamp(_frame_pattern(), stamp_shape)
+    blurring_mask = mask.derive_mask.blurring_from(kernel_shape_native=kernel_shape)
+    image = aa.Array2D(values=rng.random(mask.pixels_in_mask), mask=mask)
+    blurring_image = aa.Array2D(
+        values=rng.random(blurring_mask.pixels_in_mask), mask=blurring_mask
+    )
+    return kernel, mask, image, blurring_image
+
+
+def _linear_convolution(kernel, mask, images):
+    from scipy.signal import convolve2d
+
+    native = sum(np.array(image.native.array) for image in images)
+    full = convolve2d(native, np.array(kernel.native.array), mode="full")
+    off_y, off_x = ((k - 1) // 2 for k in kernel.shape_native)
+    rows, cols = np.where(~np.array(mask))
+    return full[rows + off_y, cols + off_x]
+
+
+@pytest.mark.parametrize("kernel_shape", [(5, 5), (3, 7), (4, 6)])
+@pytest.mark.parametrize("stamp_shape", [(41, 41), (40, 38)])
+@pytest.mark.parametrize("use_blurring_image", [True, False])
+def test__convolved_image_from__jax_fft__tight_frame_matches_linear_convolution(
+    kernel_shape, stamp_shape, use_blurring_image
+):
+    import scipy.fft
+
+    from autoarray.mask.mask_2d_util import trimmed_shape_for_kernel
+
+    jnp = pytest.importorskip("jax.numpy")
+
+    kernel, mask, image, blurring_image = _tight_frame_scene(kernel_shape, stamp_shape)
+    convolver = aa.Convolver(kernel=kernel, use_fft=True)
+
+    assert convolver.state_from(mask=mask).fft_shape == tuple(
+        scipy.fft.next_fast_len(int(n), real=True)
+        for n in trimmed_shape_for_kernel(np.array(mask), kernel_shape, buffer=1)
+    )
+
+    convolved = convolver.convolved_image_from(
+        image=image,
+        blurring_image=blurring_image if use_blurring_image else None,
+        xp=jnp,
+    )
+
+    images = [image, blurring_image] if use_blurring_image else [image]
+
+    assert np.array(convolved.array) == pytest.approx(
+        _linear_convolution(kernel, mask, images), rel=1.0e-10
+    )
+
+
+def test__convolved_image_from__jax_fft__gradient_is_the_transposed_convolution():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    kernel, mask, image, blurring_image = _tight_frame_scene((3, 5), (41, 41))
+    convolver = aa.Convolver(kernel=kernel, use_fft=True)
+    weights = np.random.default_rng(8).random(mask.pixels_in_mask)
+
+    def weighted_sum(values, blurring_values):
+        convolved = convolver.convolved_image_from(
+            image=aa.Array2D(values=values, mask=mask),
+            blurring_image=aa.Array2D(values=blurring_values, mask=blurring_image.mask),
+            xp=jnp,
+        )
+        return jnp.sum(weights * convolved.array)
+
+    gradients = jax.grad(weighted_sum, argnums=(0, 1))(
+        jnp.array(image.array), jnp.array(blurring_image.array)
+    )
+
+    # The sum is linear in the images, so its gradient is the weights convolved with the
+    # reversed kernel, read at the pixels of each image.
+    reversed_kernel = aa.Array2D.no_mask(
+        values=np.array(kernel.native.array)[::-1, ::-1], pixel_scales=1.0
+    )
+    weight_image = aa.Array2D(values=weights, mask=mask)
+
+    for gradient, region in zip(gradients, (mask, blurring_image.mask)):
+        assert np.array(gradient) == pytest.approx(
+            _linear_convolution(reversed_kernel, region, [weight_image]), rel=1.0e-10
+        )
+
+
+def test__convolved_image_from__jax_fft__blurring_image_of_wrong_length_raises():
+    jnp = pytest.importorskip("jax.numpy")
+
+    kernel, mask, image, _ = _tight_frame_scene((5, 5), (41, 41))
+    wrong = mask.derive_mask.blurring_from(kernel_shape_native=(3, 3))
+
+    with pytest.raises(aa.exc.KernelException):
+        aa.Convolver(kernel=kernel, use_fft=True).convolved_image_from(
+            image=image,
+            blurring_image=aa.Array2D(values=np.ones(wrong.pixels_in_mask), mask=wrong),
+            xp=jnp,
+        )
