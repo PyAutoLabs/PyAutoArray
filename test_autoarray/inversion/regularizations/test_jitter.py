@@ -7,6 +7,7 @@ the Bayesian evidence, was then set by the jitter: wrong by up to thousands at t
 """
 
 import pickle
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 import numpy as np
@@ -54,8 +55,21 @@ def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs)
     )
 
 
+def _lattice():
+    axis = np.linspace(-1.6, 1.6, 5)
+    lattice = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1).reshape(-1, 2)
+
+    return lattice + np.random.default_rng(2).normal(0.0, 0.05, lattice.shape)
+
+
 def _inversion(
-    regularization, xp=np, positive=False, coincident=(), sources=1, scale=1.0
+    regularization,
+    xp=np,
+    positive=False,
+    coincident=(),
+    sources=1,
+    scale=1.0,
+    lattice=None,
 ):
     """
     `sources` mappers with the same mesh, and a data and noise map multiplied by `scale`.
@@ -63,9 +77,7 @@ def _inversion(
     The vertexes `coincident` are repeated at the end of the mesh. A triangulation leaves out all but one of the vertexes
     at the same position, which then have no neighbors.
     """
-    axis = np.linspace(-1.6, 1.6, 5)
-    lattice = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1).reshape(-1, 2)
-    lattice += np.random.default_rng(2).normal(0.0, 0.05, lattice.shape)
+    lattice = _lattice() if lattice is None else lattice
     lattice = np.concatenate([lattice, lattice[list(coincident)]])
     dataset = fixtures.make_masked_imaging_7x7()
 
@@ -349,6 +361,164 @@ def test__pixels_without_neighbors__small_coefficient(name):
     assert 0.0 < value < np.min(np.diag(expected.regularization_matrix))
     assert inversion.log_det_regularization_matrix_term == pytest.approx(
         expected.log_det_regularization_matrix_term + 3.0 * np.log(value), abs=1.0e-9
+    )
+
+
+def _cut_triangulation(monkeypatch, groups):
+    """
+    Leave out every edge of a triangulation between vertexes which are not in the same group.
+    """
+    import scipy.spatial
+
+    groups = np.asarray(groups)
+
+    class DelaunayCut(scipy.spatial.Delaunay):
+        @property
+        def vertex_neighbor_vertices(self):
+            indptr, indices = super().vertex_neighbor_vertices
+            vertexes = np.repeat(np.arange(len(groups)), np.diff(indptr))
+            kept = groups[vertexes] == groups[indices]
+            sizes = np.bincount(vertexes[kept], minlength=len(groups))
+
+            return np.concatenate([[0], np.cumsum(sizes)]), indices[kept]
+
+    monkeypatch.setattr(scipy.spatial, "Delaunay", DelaunayCut)
+
+
+def _exact_evidence_terms(inversion):
+    """
+    `_evidence_terms` with 60 digits, from `F`, `D`, the entries of `H` outside of its diagonal and its row sums. `log det H`
+    is the pseudo-determinant with one null mode.
+    """
+    row_sums = np.asarray(inversion.regularization_row_sums)
+    size = len(row_sums)
+
+    def eliminated(a):
+        for k in range(len(a)):
+            for i in range(k + 1, len(a)):
+                if a[i][k] != 0:
+                    factor = a[i][k] / a[k][k]
+                    a[i] = [x - factor * y for x, y in zip(a[i], a[k])]
+        return a, sum(a[k][k].ln() for k in range(len(a)))
+
+    with localcontext() as context:
+        context.prec = 60
+
+        f, h = (
+            [[Decimal(float(x)) for x in row] for row in np.asarray(matrix)]
+            for matrix in (inversion.curvature_matrix, inversion.regularization_matrix)
+        )
+        d = [Decimal(float(x)) for x in np.asarray(inversion.data_vector)]
+
+        for i in range(size):
+            h[i][i] = Decimal(float(row_sums[i])) - sum(h[i][:i] + h[i][i + 1 :])
+
+        a, log_det_curvature_reg = eliminated(
+            [[x + y for x, y in zip(f[i], h[i])] + [d[i]] for i in range(size)]
+        )
+
+        s = [Decimal(0)] * size
+        for i in reversed(range(size)):
+            known = sum(a[i][j] * s[j] for j in range(i + 1, size))
+            s[i] = (a[i][size] - known) / a[i][i]
+
+        regularization_term = sum(
+            s[i] * h[i][j] * s[j] for i in range(size) for j in range(size)
+        )
+
+        null_vector = np.flatnonzero(row_sums == np.min(row_sums))
+        kept = [i for i in range(size) if i != null_vector[0]]
+
+        _, log_det_regularization = eliminated([[h[i][j] for j in kept] for i in kept])
+        log_det_regularization += Decimal(len(null_vector)).ln()
+
+        return float(
+            regularization_term + log_det_curvature_reg - log_det_regularization
+        )
+
+
+GROUPS_OF_VERTEXES = [
+    # Two and three regions, and a region next to pixels with no neighbors.
+    np.repeat([0, 0, 0, 1, 1], 5),
+    np.tile([0, 0, 1, 2, 2], 5),
+    np.concatenate([np.zeros(10), np.arange(1, 6), np.full(10, 6)]),
+]
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("coefficient", [1.0e-2, 1.0, 1.0e6])
+@pytest.mark.parametrize("groups", GROUPS_OF_VERTEXES)
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__separate_regions__evidence_is_that_of_exact_arithmetic(
+    name, groups, coefficient, backend, monkeypatch
+):
+    """
+    Rounding error can split the triangulation of a source plane which is collapsed to a line. Each region then had a level
+    which `H` does not constrain, for which `log det H` is minus infinity.
+    """
+    _cut_triangulation(monkeypatch, groups)
+
+    inversion = _inversion(
+        _regularization_from(name, coefficient), xp=_xp_from(backend)
+    )
+
+    assert float(_evidence_terms(inversion)) == pytest.approx(
+        _exact_evidence_terms(inversion), abs=1.0e-5
+    )
+
+
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__separate_regions__jax_jit(name, monkeypatch):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    _cut_triangulation(monkeypatch, GROUPS_OF_VERTEXES[0])
+
+    # The neighbors are computed with SciPy, so this is done outside of the traced function.
+    inversion = _inversion(_regularization_from(name, 1.0), xp=jnp)
+    exact = _exact_evidence_terms(inversion)
+
+    def terms_from(coefficient):
+        mapper = aa.Mapper(
+            interpolator=inversion.linear_obj_list[0].interpolator,
+            regularization=_regularization_from(name, coefficient),
+            xp=jnp,
+        )
+        return _evidence_terms(
+            aa.Inversion(
+                dataset=inversion.dataset,
+                linear_obj_list=[mapper],
+                settings=inversion.settings,
+                xp=jnp,
+            )
+        )
+
+    assert float(jax.jit(terms_from)(1.0)) == pytest.approx(exact, abs=1.0e-5)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("coefficient", [1.0, 1.0e3])
+@pytest.mark.parametrize("seed", [131, 377])
+def test__separate_regions__source_plane_collapsed_to_a_line(
+    seed, coefficient, backend
+):
+    x = np.linspace(-1.0, 1.0, 30)
+    y = 0.3 * x + np.random.default_rng(seed).normal(0.0, 4.0e-15, 30)
+
+    inversion = _inversion(
+        aa.reg.Constant(coefficient=coefficient),
+        xp=_xp_from(backend),
+        lattice=np.stack([y, x], axis=-1),
+    )
+
+    without_neighbors = inversion.linear_obj_list[0].neighbors.sizes == 0
+
+    # Another version of Qhull may round differently.
+    if not without_neighbors.any():
+        pytest.skip("The triangulation has no missing vertexes on this platform.")
+
+    assert float(_evidence_terms(inversion)) == pytest.approx(
+        _exact_evidence_terms(inversion), abs=1.0e-5
     )
 
 
