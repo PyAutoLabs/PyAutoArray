@@ -2034,6 +2034,14 @@ class AbstractInversion:
         )
         log_block_sizes = float(sum(np.log(params) for _, params in intrinsic_blocks))
 
+        # A pixel with no neighbors is not part of the null vector, but penalized on its own (see
+        # `AbstractRegularization._jitter_without_neighbors_from`), so it does not count towards the block's size.
+        for offset, params in self._level_contrast_blocks:
+            size = constant_mode.null_vector_size_from(
+                self.regularization_row_sums[offset : offset + params], xp=self._xp
+            )
+            log_block_sizes = log_block_sizes + self._xp.log(size / params)
+
         return log_block_sizes + self._log_det_symmetric_from(
             constant_mode.grounded_matrix_from(
                 matrix=matrix, indexes=grounded_indexes, xp=self._xp

@@ -251,6 +251,47 @@ class AbstractRegularization:
 
         return 1e-8 * xp.ones(int(linear_obj.params))
 
+    @staticmethod
+    def _jitter_if(is_singular, xp=np) -> float:
+        """
+        The `1.0e-8` jitter if the regularization matrix would otherwise be singular, else zero.
+        """
+        if xp is np:
+            return 1.0e-8 if is_singular else 0.0
+
+        return xp.where(is_singular, 1.0e-8, 0.0)
+
+    def _jitter_without_neighbors_from(
+        self, jitter: float, linear_obj: LinearObj, xp=np
+    ):
+        """
+        Returns `jitter`, or if any pixel has no neighbors an array with `jitter` for every other pixel and a small positive
+        value for these, whose row of a matrix built from the neighbors would be zero.
+
+        A Delaunay triangulation leaves out a vertex which coincides with another, for example. No data maps to it, so its
+        value is the only entry of its row in `H` and in `F + H` alike and cancels in the evidence, whatever its size.
+
+        It is `1.0e-8`, or half the smallest squared regularization weight if that is smaller. The second is below the
+        diagonal entry of every pixel with a neighbor, as it must be because an inversion takes the level of the source from
+        the pixel with the largest entry (see `autoarray.inversion.inversion.constant_mode`). The first keeps it small at
+        large coefficients, where it would otherwise hide the constraint of the data on that level.
+
+        The split schemes link every pixel to others without using the neighbors, so for them `jitter` is returned.
+        """
+        if self.is_split_regularization:
+            return jitter
+
+        # The neighbors are a NumPy array on both backends, so this is static under `jax.jit`.
+        without_neighbors = np.all(np.asarray(linear_obj.neighbors) < 0, axis=1)
+
+        if not without_neighbors.any():
+            return jitter
+
+        weights = self.regularization_weights_from(linear_obj=linear_obj, xp=xp)
+        value = xp.minimum(1.0e-8, 0.5 * xp.min(weights**2.0))
+
+        return xp.where(without_neighbors, xp.maximum(jitter, value), jitter)
+
     has_covariance_matrix = False
     """
     Whether `covariance_matrix_from` returns the inverse of this scheme's regularization matrix.

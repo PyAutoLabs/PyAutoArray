@@ -272,6 +272,16 @@ def level_contrast_matrix_from(
     return xp.matmul(means, xp.matmul(contrasts, means.T))
 
 
+def null_vector_size_from(row_sums: np.ndarray, xp=np) -> float:
+    """
+    Returns how many pixels of a block are in the null vector of its `H`, given the row sums of a scheme which has one.
+
+    Every pixel has the same row sum, normally zero, except for a pixel with no neighbors: it is penalized on its own, so
+    its row sum is larger.
+    """
+    return xp.sum(row_sums == xp.min(row_sums))
+
+
 def separated_matrix_from(
     curvature_matrix: np.ndarray,
     regularization_matrix: np.ndarray,

@@ -788,6 +788,11 @@ class InversionJointGroupCoupled(InversionJointGroup):
             ):
                 # The common block is first in `ids`.
                 offset = self._system.offset_list[coupling.index_list[0]]
+
+                # The bands share a mesh, so the same pixels have no neighbors in all of them.
+                size = constant_mode.null_vector_size_from(
+                    self.regularization_row_sums[offset : offset + params], xp=self._xp
+                )
                 level_index = self._system.level_indexes[
                     [block_offset for block_offset, _ in self._system.blocks].index(
                         offset
@@ -797,7 +802,7 @@ class InversionJointGroupCoupled(InversionJointGroup):
                     matrix=matrix, indexes=(level_index - offset,), xp=self._xp
                 )
                 term = term + self._xp.log(
-                    params * self._xp.sum(coupling.flux_scales**2.0)
+                    size * self._xp.sum(coupling.flux_scales**2.0)
                 )
 
             term = term + self._log_det_symmetric_from(matrix, sparse=self._xp is np)

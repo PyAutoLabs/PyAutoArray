@@ -28,6 +28,10 @@ NAMES = [
 ]
 
 
+# The schemes whose matrix is built from the neighbors of the mesh.
+NEIGHBOR_NAMES = ["Adapt", "AdaptPower"]
+
+
 def _xp_from(backend):
     return np if backend == "numpy" else pytest.importorskip("jax.numpy")
 
@@ -44,13 +48,18 @@ def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs)
     )
 
 
-def _inversion(regularization, xp=np):
+def _inversion(regularization, xp=np, positive=False, coincident=()):
+    """
+    The vertexes `coincident` are repeated at the end of the mesh. A triangulation leaves out all but one of the vertexes
+    at the same position, which then have no neighbors.
+    """
     axis = np.linspace(-1.6, 1.6, 5)
     lattice = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1).reshape(-1, 2)
     lattice += np.random.default_rng(2).normal(0.0, 0.05, lattice.shape)
+    lattice = np.concatenate([lattice, lattice[list(coincident)]])
     dataset = fixtures.make_masked_imaging_7x7()
 
-    interpolator = aa.mesh.Delaunay(pixels=PIXELS).interpolator_from(
+    interpolator = aa.mesh.Delaunay(pixels=len(lattice)).interpolator_from(
         source_plane_data_grid=fixtures.make_grid_2d_sub_2_7x7(),
         source_plane_mesh_grid=aa.Grid2DIrregular(values=xp.asarray(lattice)),
         adapt_data=aa.Array2D(values=np.linspace(0.1, 1.0, 9), mask=dataset.mask),
@@ -68,7 +77,7 @@ def _inversion(regularization, xp=np):
             aa.Mapper(interpolator=interpolator, regularization=regularization, xp=xp)
         ],
         settings=aa.Settings(
-            use_positive_only_solver=False, use_edge_zeroed_pixels=False
+            use_positive_only_solver=positive, use_edge_zeroed_pixels=False
         ),
         xp=xp,
     )
@@ -187,6 +196,75 @@ def test__pickled_by_an_earlier_version__keeps_its_jitter(name):
             _regularization_from(name, 1.0e-2, jitter=1.0e-8)
         ).regularization_matrix
     ).all()
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("coefficient", [1.0e-2, 1.0, 1.0e6])
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__do_not_change_the_evidence(
+    name, coefficient, positive, backend
+):
+    """
+    No data maps to a vertex which the triangulation leaves out, so every term is that of the mesh without it.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, coefficient)
+
+    expected = _inversion(regularization, xp=xp, positive=positive)
+    inversion = _inversion(
+        regularization, xp=xp, positive=positive, coincident=[3, 12, 12]
+    )
+
+    without_neighbors = inversion.linear_obj_list[0].neighbors.sizes == 0
+    assert np.sum(without_neighbors) == 3
+
+    matrix = np.asarray(inversion.regularization_matrix)
+    row_sums = np.asarray(inversion.regularization_row_sums)
+
+    assert np.count_nonzero(matrix[without_neighbors]) == 3
+    assert np.diag(matrix)[without_neighbors] == pytest.approx(
+        row_sums[without_neighbors]
+    )
+    assert np.all(row_sums[~without_neighbors] == 0.0)
+
+    for term in ("log_det_curvature_reg_matrix_term", "regularization_term"):
+        assert np.isfinite(float(getattr(inversion, term)))
+
+    assert float(inversion.log_det_curvature_reg_matrix_term) - float(
+        inversion.log_det_regularization_matrix_term
+    ) == pytest.approx(
+        float(expected.log_det_curvature_reg_matrix_term)
+        - float(expected.log_det_regularization_matrix_term),
+        abs=1.0e-7,
+    )
+    assert float(inversion.regularization_term) == pytest.approx(
+        float(expected.regularization_term), rel=1.0e-6, abs=1.0e-9
+    )
+
+    # The interior-point solver of the JAX path leaves a small value where nearly nothing constrains one.
+    if not (positive and backend == "jax"):
+        assert np.asarray(inversion.reconstruction)[without_neighbors] == pytest.approx(
+            np.zeros(3), abs=1.0e-9
+        )
+
+
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__small_coefficient(name):
+    """
+    The value of these pixels must stay below the entries of the others, which a fixed `1e-8` does not.
+    """
+    regularization = _regularization_from(name, 1.0e-6)
+
+    expected = _inversion(regularization)
+    inversion = _inversion(regularization, coincident=[3, 12, 12])
+
+    value = np.max(inversion.regularization_row_sums)
+
+    assert 0.0 < value < np.min(np.diag(expected.regularization_matrix))
+    assert inversion.log_det_regularization_matrix_term == pytest.approx(
+        expected.log_det_regularization_matrix_term + 3.0 * np.log(value), abs=1.0e-9
+    )
 
 
 @pytest.mark.parametrize("name", NAMES)
