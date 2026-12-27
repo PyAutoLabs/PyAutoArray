@@ -357,3 +357,35 @@ def test__fit_imaging__true_skewed_anisotropic_map_fits__transposed_map_does_not
 
     assert 0.9 <= fit_true.chi_squared / total_pixels <= 1.1
     assert fit_transposed.chi_squared / total_pixels > 1.5
+
+
+@pytest.mark.parametrize(
+    "grid_linear_map", [None, ((-1.0, 0.0), (0.0, 1.0)), ((1.3, 0.35), (-0.1, 0.8))]
+)
+def test__coordinates_in_dataset_frame_from__inverse_of_transformed_grid(grid_linear_map):
+    dataset_model = aa.DatasetModel(
+        grid_offset=(0.5, -0.3), grid_rotation_angle=25.0, grid_linear_map=grid_linear_map
+    )
+    coordinates = np.random.default_rng(1).normal(size=(4, 3, 2))
+    transformed = dataset_model.transformed_grid_from(
+        aa.Grid2DIrregular(coordinates.reshape(-1, 2))
+    )
+
+    # The offset is where the origin of the reference frame is in the dataset.
+    assert dataset_model.coordinates_in_dataset_frame_from([[0.0, 0.0]])[
+        0
+    ] == pytest.approx((0.5, -0.3))
+    assert dataset_model.coordinates_in_dataset_frame_from(
+        transformed.array.reshape(4, 3, 2)
+    ) == pytest.approx(coordinates)
+    assert dataset_model.coordinates_in_dataset_frame_from(transformed) == pytest.approx(
+        coordinates.reshape(-1, 2)
+    )
+
+
+def test__coordinates_in_dataset_frame_from__no_transform__values_unchanged():
+    coordinates = np.random.default_rng(1).normal(size=(5, 2))
+
+    for grid_linear_map in (None, np.eye(2)):
+        dataset_model = aa.DatasetModel(grid_linear_map=grid_linear_map)
+        assert dataset_model.coordinates_in_dataset_frame_from(coordinates) is coordinates

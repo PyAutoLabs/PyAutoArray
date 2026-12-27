@@ -737,19 +737,43 @@ class Mapper(LinearObj):
 
     @property
     def mesh_pixels_per_image_pixels(self):
+        return self.mesh_pixels_per_image_pixels_from()
 
+    def mesh_pixels_per_image_pixels_from(self, mask=None, dataset_model=None):
+        """
+        The number of image-plane mesh points in every image pixel.
+
+        The mesh points are in the frame of the mapper's grid. If a fit's `dataset_model` transformed this grid, its
+        pixels are not a regular grid in that frame, so the points must be counted in the frame of the dataset.
+
+        Parameters
+        ----------
+        mask
+            The mask of the dataset. `None` uses the mask of the mapper's grid.
+        dataset_model
+            The `DatasetModel` which transformed the mapper's grid, or `None` if it was not transformed.
+        """
         from autoarray.structures.grids import grid_2d_util
 
+        mask = self.mask if mask is None else mask
+        grid = np.array(self.image_plane_mesh_grid)
+
+        if dataset_model is not None:
+            transformed = dataset_model.coordinates_in_dataset_frame_from(grid)
+            if transformed is not grid:
+                # A mesh point can be on the edge of a pixel: rounding error must not choose its pixel.
+                grid = np.round(transformed, 8)
+
         mesh_pixels_per_image_pixels = grid_2d_util.grid_pixels_in_mask_pixels_from(
-            grid=np.array(self.image_plane_mesh_grid),
-            shape_native=self.mask.shape_native,
-            pixel_scales=self.mask.pixel_scales,
-            origin=self.mask.origin,
+            grid=grid,
+            shape_native=mask.shape_native,
+            pixel_scales=mask.pixel_scales,
+            origin=mask.origin,
         )
 
         return Array2D(
             values=mesh_pixels_per_image_pixels,
-            mask=self.mask,
+            mask=mask,
         )
 
     def mappings_from(

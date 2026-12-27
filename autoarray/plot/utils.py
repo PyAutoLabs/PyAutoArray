@@ -1247,18 +1247,65 @@ GRID_TRANSFORM_GID = "grid_transform"
 def _grid_transform_values_from(dataset_model):
     """
     The ``(y, x)`` shift in arc seconds and the anticlockwise turn in degrees (from -180 to 180) of the model on an
-    image whose fit has this ``dataset_model``: what ``draw_grid_transform`` draws.
+    image whose fit has this ``dataset_model``, the axis it is flipped along (``None`` if it is not) and the words for its
+    scaling (``None`` if it is not scaled): what ``draw_grid_transform`` draws.
 
     The fit evaluates the model at ``p_ref = R(theta) (p - o)`` for a pixel at ``p``, where ``o`` is ``grid_offset`` and
     ``R(theta)`` turns anticlockwise by ``theta = grid_rotation_angle`` (see ``DatasetModel``). A point of the model at
     ``p_ref`` is therefore drawn at ``p = o + R(-theta) p_ref``: the model is shifted by ``+grid_offset`` and turned by
     ``-grid_rotation_angle``, which is clockwise for a positive angle.
+
+    A ``grid_linear_map`` ``L`` (e.g. of ``DatasetModel.from_wcs``) is part of the map, ``p_ref = R(theta) L (p - o)``.
+    The turn is then that of the rotation nearest to the inverse of ``R(theta) L``. The rest of it is put in words:
+
+    - **A flip**, which a dataset whose FITS rows were not reversed on load has: the model is flipped up-down or
+      left-right, whichever leaves the smaller turn, and then turned.
+    - **A scale or shear** of the model, given as the factor its lengths change by, or the smallest and the largest
+      if this depends on the direction. Factors within 0.001 of 1, which cannot be seen, are left out.
     """
     shift = np.array([float(value) for value in dataset_model.grid_offset])
     turn = -float(dataset_model.grid_rotation_angle)
+    flip, scale = None, None
+
+    if dataset_model.grid_linear_map is not None:
+        # R(theta) L in (x, y) order. Reversing the order of both axes of the (y, x) matrix L does this.
+        cos, sin = np.cos(np.deg2rad(-turn)), np.sin(np.deg2rad(-turn))
+        linear_map = np.asarray(dataset_model.grid_linear_map, dtype=float)
+        matrix = np.array([[cos, -sin], [sin, cos]]) @ linear_map[::-1, ::-1]
+        (a, b), (c, d) = matrix
+
+        # Every 2x2 matrix is a rotation by one angle times `similar`, plus a reflection times `mirrored`.
+        similar = 0.5 * np.hypot(a + d, c - b)
+        mirrored = 0.5 * np.hypot(a - d, b + c)
+
+        if similar >= mirrored:
+            turn = -np.rad2deg(np.arctan2(c - b, a + d))
+        else:
+            # The reflection is an up-down flip and then this turn, and is its own inverse.
+            turn = np.rad2deg(np.arctan2(b + c, a - d))
+            if abs(turn) <= 90.0:
+                flip = "up-down"
+            else:
+                flip = "left-right"
+                turn += 180.0
+
+        # The lengths of the model change by the inverse of the singular values of the matrix.
+        factors = 1.0 / np.array([similar + mirrored, abs(similar - mirrored)])
+
+        if np.any(np.abs(factors - 1.0) > 1.0e-3):
+            smallest, largest = factors
+            if largest - smallest <= 1.0e-3:
+                scale = f"scaled by {smallest:.3g}"
+            else:
+                scale = f"stretched {smallest:.3g} to {largest:.3g}"
+
+        # The turn is computed from the matrix, so without one it is only zero to rounding error.
+        turn = 180.0 - (180.0 - turn) % 360.0
+        if abs(turn) < 1.0e-8:
+            turn = 0.0
 
     # Adding 0.0 makes a negative zero positive.
-    return shift + 0.0, 180.0 - (180.0 - turn) % 360.0 + 0.0
+    return shift + 0.0, 180.0 - (180.0 - turn) % 360.0 + 0.0, flip, scale
 
 
 def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper") -> None:
@@ -1273,7 +1320,8 @@ def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper")
       between them, and the angle. A positive ``grid_rotation_angle`` turns the model clockwise, because the fit turns
       the dataset's coordinates anticlockwise.
 
-    See ``_grid_transform_values_from`` for the signs. A ``grid_linear_map`` is not drawn.
+    See ``_grid_transform_values_from`` for the signs. The rotation includes that of a ``grid_linear_map``. If the map
+    also flips, scales or shears the model, the label says so.
 
     Offsets and rotations are often too small to see at their true size. An arrow which would be shorter than 0.06 of
     the image or longer than 0.18 of it is drawn with a length of 0.12, and an angle below 20 degrees is drawn as 30
@@ -1296,10 +1344,10 @@ def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper")
     """
     import matplotlib.patheffects as path_effects
 
-    shift, turn = _grid_transform_values_from(dataset_model)
+    shift, turn, flip, scale = _grid_transform_values_from(dataset_model)
     size = min(abs(extent[1] - extent[0]), abs(extent[3] - extent[2]))
 
-    if size <= 0 or not (np.any(shift) or turn):
+    if size <= 0 or not (np.any(shift) or turn or flip or scale):
         return
 
     xmin, xmax, _, ymax = extent
@@ -1365,7 +1413,13 @@ def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper")
         direction = "anticlockwise" if drawn > 0.0 else "clockwise"
         angle = drawn if to_scale else np.copysign(30.0, drawn)
 
-        vertex = np.array([xmax - 0.11 * size, ymax - 0.28 * size])
+        changes = [f"after {flip} flip"] if flip else []
+        changes += [scale] if scale else []
+
+        # Below the label, which has a line more for each of `changes`.
+        vertex = np.array(
+            [xmax - 0.11 * size, ymax - (0.28 + 0.045 * len(changes)) * size]
+        )
 
         def _point(radius, degrees):
             """At an anticlockwise angle from the line which points up."""
@@ -1379,9 +1433,15 @@ def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper")
         _draw_line([arc[-7], arc[-1]], arrow=True)
 
         label = ["Model rotation", f"{abs(turn):.3g}\u00b0 {direction}"]
+        label += changes
         _draw_label(
             label if to_scale else label + ["not to scale"], xmax - 0.02 * size, "right"
         )
+
+    elif flip or scale:
+        label = ["Model flipped", flip] if flip else ["Model"]
+        label += [scale] if scale else []
+        _draw_label(label, xmax - 0.02 * size, "right")
 
 
 def _vector_yx_for_origin(vector_yx, extent, origin_imshow):

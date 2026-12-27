@@ -2636,4 +2636,6 @@ class AbstractInversion:
             pix_indexes=clumps,
             weight_threshold=weight_threshold,
             peak_values=peak_values,
+            # The mask of the data: that of the mapper's grid is offset if the grid is.
+            mask=self.mask,
         )

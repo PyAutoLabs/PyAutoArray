@@ -169,3 +169,72 @@ def test__marks_stay_in_the_top_corners():
             box = mark.get_window_extent().transformed(ax.transAxes.inverted())
             assert box.x0 > 0.0 and box.x1 < 1.0 and box.y0 > 0.5 and box.y1 < 1.0
             assert box.x1 < 0.5 or box.x0 > 0.5
+
+
+def _rotation(angle):
+    """The matrix, in (y, x) order, which `grid_rotation_angle` applies."""
+    cos, sin = np.cos(np.deg2rad(angle)), np.sin(np.deg2rad(angle))
+    return np.array([[cos, sin], [-sin, cos]])
+
+
+UP_DOWN, LEFT_RIGHT = np.diag([-1.0, 1.0]), np.diag([1.0, -1.0])
+
+
+@pytest.mark.parametrize("grid_rotation_angle", [0.0, 25.0, -70.0])
+@pytest.mark.parametrize("origin_imshow", ["upper", "lower"])
+def test__rotation_in_linear_map__same_marks_as_grid_rotation_angle(
+    grid_rotation_angle, origin_imshow
+):
+    """`DatasetModel.from_wcs` puts the roll of an exposure in the `grid_linear_map`."""
+
+    def marks_from(**kwargs):
+        ax, extent = _axes()
+        dataset_model = aa.DatasetModel(grid_offset=(0.6, -0.4), **kwargs)
+        draw_grid_transform(ax, extent, dataset_model, origin_imshow)
+        return _marks(ax)
+
+    labels, arrows, lines = marks_from(
+        grid_rotation_angle=grid_rotation_angle, grid_linear_map=_rotation(40.0)
+    )
+    expected = marks_from(grid_rotation_angle=grid_rotation_angle + 40.0)
+
+    assert len(labels) == 2
+    assert labels == expected[0]
+    assert np.array(arrows) == pytest.approx(np.array(expected[1]))
+    for line, expected_line in zip(lines, expected[2], strict=True):
+        assert line == pytest.approx(expected_line)
+
+
+@pytest.mark.parametrize(
+    "grid_linear_map, label",
+    [
+        # The inverse of the map, which moves the model, is a flip and then a turn.
+        (UP_DOWN, "Model flipped\nup-down"),
+        (LEFT_RIGHT, "Model flipped\nleft-right"),
+        (UP_DOWN @ _rotation(30.0), "30\u00b0 clockwise\nafter up-down flip"),
+        (LEFT_RIGHT @ _rotation(-30.0), "30\u00b0 anticlockwise\nafter left-right flip"),
+        (-np.eye(2), "180\u00b0 anticlockwise"),
+        (np.eye(2) / 1.05, "Model\nscaled by 1.05"),
+        (np.diag([1.0 / 1.05, 1.0 / 0.97]), "Model\nstretched 0.97 to 1.05"),
+        (
+            UP_DOWN @ np.diag([1.0 / 1.05, 1.0 / 0.97]) @ _rotation(30.0),
+            "30\u00b0 clockwise\nafter up-down flip\nstretched 0.97 to 1.05",
+        ),
+        (1.0002 * _rotation(30.0), "30\u00b0 clockwise"),
+    ],
+)
+def test__linear_map__label_says_if_it_is_more_than_a_rotation(grid_linear_map, label):
+    ax, extent = _axes()
+    draw_grid_transform(ax, extent, aa.DatasetModel(grid_linear_map=grid_linear_map))
+    (text,), _, lines = _marks(ax)
+
+    assert text.replace("Model rotation\n", "") == label
+    assert len(lines) == (3 if "clockwise" in label else 0)
+
+
+@pytest.mark.parametrize("grid_linear_map", [np.eye(2), _rotation(1.0e-12)])
+def test__linear_map_of_identity__nothing_drawn(grid_linear_map):
+    ax, extent = _axes()
+    draw_grid_transform(ax, extent, aa.DatasetModel(grid_linear_map=grid_linear_map))
+
+    assert _marks(ax) == ([], [], [])

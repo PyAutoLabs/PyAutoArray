@@ -112,6 +112,37 @@ class DatasetModel:
             linear_map=self.grid_linear_map,
         )
 
+    def coordinates_in_dataset_frame_from(self, coordinates) -> np.ndarray:
+        """
+        Returns (y, x) `coordinates` of the reference frame in this dataset's native arc-second frame: the inverse of
+        `transformed_grid_from`, `p = o + L^-1 R(-theta) p_ref`.
+
+        The model is defined in the reference frame, so this is where one of its points (e.g. a multiple image, or a
+        mesh point in the image plane) is on the image of the dataset.
+
+        If the `grid_offset`, `grid_rotation_angle` and `grid_linear_map` transform nothing, the coordinates are
+        returned with the values they have.
+
+        Parameters
+        ----------
+        coordinates
+            The (y, x) coordinates in the reference frame, with shape [..., 2].
+        """
+        from autoarray.structures.grids.irregular_2d import Grid2DIrregular
+
+        coordinates = np.asarray(
+            coordinates.array if hasattr(coordinates, "array") else coordinates
+        )
+
+        # The transform is affine, so three points define it: p_ref = p @ matrix + mapped[0], for p in rows.
+        basis = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        mapped = np.asarray(self.transformed_grid_from(Grid2DIrregular(basis)).array)
+
+        if np.array_equal(mapped, basis):
+            return coordinates
+
+        return (coordinates - mapped[0]) @ np.linalg.inv(mapped[1:] - mapped[0])
+
     @classmethod
     def from_wcs(
         cls,
