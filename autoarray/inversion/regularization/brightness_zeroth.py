@@ -64,10 +64,14 @@ def brightness_zeroth_regularization_matrix_from(
 
 
 class BrightnessZeroth(AbstractRegularization):
+    # An object which was pickled by an earlier version has no `smooth_counts` of its own, and uses this value.
+    smooth_counts = False
+
     def __init__(
         self,
         coefficient: float = 1.0,
         signal_scale: float = 1.0,
+        smooth_counts: bool = False,
     ):
         """
         An adaptive regularization scheme which applies zeroth order regularization to pixels with low expected
@@ -101,6 +105,8 @@ class BrightnessZeroth(AbstractRegularization):
         signal_scale
             A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
             low signal regions.
+        smooth_counts
+            Whether the signal of a mesh pixel is averaged with a count that changes smoothly (see ``Adapt``).
         """
 
         super().__init__()
@@ -108,6 +114,7 @@ class BrightnessZeroth(AbstractRegularization):
         validate_coefficient(coefficient=coefficient)
         self.coefficient = coefficient
         self.signal_scale = signal_scale
+        self.smooth_counts = smooth_counts
 
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -128,7 +135,9 @@ class BrightnessZeroth(AbstractRegularization):
         The regularization weights.
         """
         pixel_signals = linear_obj.pixel_signals_from(
-            signal_scale=self.signal_scale, xp=xp
+            signal_scale=self.signal_scale,
+            xp=xp,
+            smooth_counts=self.smooth_counts,
         )
 
         return brightness_zeroth_regularization_weights_from(

@@ -20,6 +20,8 @@ class AdaptPower(Adapt):
         signal_scale: float = 1.0,
         power: float = 1.0,
         jitter: Optional[float] = None,
+        *,
+        smooth_counts: bool = False,
     ):
         """
         Regularization which uses the neighbors of the mesh (e.g. shared Delaunay vertexes) and values adapted to
@@ -81,12 +83,15 @@ class AdaptPower(Adapt):
             unless the matrix would be singular without it: if a coefficient is exactly zero, or for a pixel with no
             neighbors (see ``jitter_from``). Earlier versions always added ``1.0e-8``, which exceeds the smoothness
             terms at small coefficients and made the evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
+        smooth_counts
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``).
         """
         super().__init__(
             inner_coefficient=inner_coefficient,
             outer_coefficient=outer_coefficient,
             signal_scale=signal_scale,
             jitter=jitter,
+            smooth_counts=smooth_counts,
         )
 
         self.power = power
@@ -108,7 +113,9 @@ class AdaptPower(Adapt):
         The regularization weights.
         """
         pixel_signals = linear_obj.pixel_signals_from(
-            signal_scale=self.signal_scale, xp=xp
+            signal_scale=self.signal_scale,
+            xp=xp,
+            smooth_counts=self.uses_smooth_counts,
         )
 
         return adapt_regularization_weights_from(

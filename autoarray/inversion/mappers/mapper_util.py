@@ -14,6 +14,7 @@ def adaptive_pixel_signals_from(
     exclude_zero_weight_mappings: bool = False,
     xp=np,
     zero_weight_tolerance: float = 0.0,
+    smooth_counts: bool = False,
 ) -> np.ndarray:
     """
     Returns the signal in each pixel, where the signal is the sum of its mapped data values.
@@ -25,7 +26,8 @@ def adaptive_pixel_signals_from(
        'relative' signal (i.e. a pixel with 10 pixels doesn't have x2 the signal of one with 5).
        By default every mapping entry within a data point's size counts, including entries whose
        weight is zero. With `exclude_zero_weight_mappings=True` (set by Delaunay interpolators),
-       zero-weight entries are not counted -- see that parameter.
+       zero-weight entries are not counted -- see that parameter. With `smooth_counts=True` the divisor is the sum
+       of the interpolation weights instead.
 
     2) Divided by the maximum pixel-signal, so that all signals vary between 0 and 1. This ensures that the
        regularization weight_list are defined identically for any data quantity or signal-to-noise_map ratio.
@@ -66,6 +68,12 @@ def adaptive_pixel_signals_from(
         NumPy and from JAX outside of `jit`. A count of the weights which are exactly zero is therefore decided by
         rounding, and differs between backends (PyAutoArray#769). Interpolators pass their class attribute of the
         same name. The default of 0.0 is for weights which already have their rounding errors set to zero.
+    smooth_counts
+        If `True`, step 1 divides by the sum of the interpolation weights which map to a pixel, so its signal is their
+        weighted mean of the adapt data. The number of mapped data points is a whole number, which jumps when a data
+        point crosses into another mesh pixel, and the likelihood jumps with it. The weight of a data point falls to
+        zero as it leaves a pixel, so their sum does not jump. A pixel which is touched for the first time still
+        goes from no signal to the signal of that data point.
     """
 
     if xp.__name__.startswith("jax"):
@@ -78,6 +86,7 @@ def adaptive_pixel_signals_from(
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=exclude_zero_weight_mappings,
             zero_weight_tolerance=zero_weight_tolerance,
+            smooth_counts=smooth_counts,
             xp=xp,
         )
     elif _use_numba():
@@ -94,6 +103,7 @@ def adaptive_pixel_signals_from(
             adapt_data=np.asarray(adapt_data),
             exclude_zero_weight_mappings=bool(exclude_zero_weight_mappings),
             zero_weight_tolerance=float(zero_weight_tolerance),
+            smooth_counts=bool(smooth_counts),
         )
     else:
         pixel_signals, pixel_counts = _pixel_signal_sums_numpy(
@@ -105,6 +115,7 @@ def adaptive_pixel_signals_from(
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=exclude_zero_weight_mappings,
             zero_weight_tolerance=zero_weight_tolerance,
+            smooth_counts=smooth_counts,
         )
 
     # 7) Normalize
@@ -180,11 +191,12 @@ def _pixel_signal_sums_jax(
     exclude_zero_weight_mappings,
     xp,
     zero_weight_tolerance,
+    smooth_counts=False,
 ):
     """
     The JAX branch of `adaptive_pixel_signals_from` steps 1-6: the summed weighted adapt-data signal and the
-    number of counted mapping entries in every pixel, built with fixed shapes over the full padded tables so it
-    traces under `jit` and stays differentiable.
+    number of counted mapping entries in every pixel (their summed weights if `smooth_counts`), built with fixed
+    shapes over the full padded tables so it traces under `jit` and stays differentiable.
     """
     M_sub, B = pix_indexes_for_sub_slim_index.shape
 
@@ -218,7 +230,9 @@ def _pixel_signal_sums_jax(
 
     # 5) Scatter-add into signal sums and counts:
     pixel_signals = pixel_signals.at[flat_pixidx].add(flat_contrib)
-    pixel_counts = pixel_counts.at[flat_pixidx].add(valid.astype(float))
+    pixel_counts = pixel_counts.at[flat_pixidx].add(
+        flat_weights if smooth_counts else valid.astype(float)
+    )
 
     # 6) Drop the extra "out-of-bounds" slot:
     return pixel_signals[:pixels], pixel_counts[:pixels]
@@ -233,6 +247,7 @@ def _pixel_signal_sums_numpy(
     adapt_data,
     exclude_zero_weight_mappings,
     zero_weight_tolerance,
+    smooth_counts=False,
 ):
     """
     The NumPy branch of `adaptive_pixel_signals_from` steps 1-6, computed over the live mapping entries only.
@@ -276,7 +291,11 @@ def _pixel_signal_sums_numpy(
     pixel_signals = np.bincount(
         live_indexes, weights=data_values * live_weights, minlength=pixels
     )[:pixels]
-    pixel_counts = np.bincount(live_indexes, minlength=pixels)[:pixels].astype(float)
+    pixel_counts = np.bincount(
+        live_indexes,
+        weights=live_weights if smooth_counts else None,
+        minlength=pixels,
+    )[:pixels].astype(float)
 
     return pixel_signals, pixel_counts
 

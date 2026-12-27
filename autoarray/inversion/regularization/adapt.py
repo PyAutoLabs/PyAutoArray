@@ -1,4 +1,5 @@
 from __future__ import annotations
+import inspect
 import numpy as np
 from typing import Optional, TYPE_CHECKING
 
@@ -241,6 +242,8 @@ class Adapt(AbstractRegularization):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
+        *,
+        smooth_counts: bool = False,
     ):
         """
         Regularization which uses the neighbors of the mesh (e.g. shared Delaunay vertexes) and values adaptred to the
@@ -322,6 +325,13 @@ class Adapt(AbstractRegularization):
             unless the matrix would be singular without it: if a coefficient is exactly zero, or for a pixel with no
             neighbors (see ``jitter_from``). Earlier versions always added ``1.0e-8``, which exceeds the smoothness
             terms at small coefficients and made the evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
+        smooth_counts
+            How the signal of a mesh pixel is averaged over the data points which map to it. ``False`` (default) divides
+            by their number, which jumps when a data point crosses into another mesh pixel. If this changes the largest
+            signal, every regularization weight changes and the likelihood steps, by a few in log likelihood for an
+            example on Euclid imaging. ``True`` divides by the sum of their interpolation weights, which changes smoothly.
+            It changes the evidence of a fit, and is not a free parameter of a model. Turn it on for one with
+            ``af.Model(al.reg.Adapt, smooth_counts=True)``.
         """
 
         super().__init__()
@@ -332,6 +342,22 @@ class Adapt(AbstractRegularization):
         self.outer_coefficient = outer_coefficient
         self.signal_scale = signal_scale
         self.jitter = jitter
+        if smooth_counts:
+            # `smooth_counts` is keyword-only and set only if it is used, so that PyAutoFit leaves it out of the
+            # identifier of a search which does not use it, and fits made before it existed still resume. A fit which
+            # does use it must not resume one of those, so for an instance it is added to the identifier here.
+            self.smooth_counts = True
+            self.__identifier_fields__ = tuple(
+                inspect.getfullargspec(type(self)).args[1:]
+            ) + ("smooth_counts",)
+
+    @property
+    def uses_smooth_counts(self) -> bool:
+        """
+        Whether `smooth_counts` is on. The attribute only exists if it is, because `af.Model(Adapt, smooth_counts=True)`
+        sets it on the instance after its constructor has run, and only if the instance does not have it already.
+        """
+        return bool(getattr(self, "smooth_counts", False))
 
     def jitter_from(self, linear_obj: LinearObj, xp=np) -> float:
         """
@@ -391,7 +417,9 @@ class Adapt(AbstractRegularization):
         The regularization weights.
         """
         pixel_signals = linear_obj.pixel_signals_from(
-            signal_scale=self.signal_scale, xp=xp
+            signal_scale=self.signal_scale,
+            xp=xp,
+            smooth_counts=self.uses_smooth_counts,
         )
 
         return adapt_regularization_weights_from(
