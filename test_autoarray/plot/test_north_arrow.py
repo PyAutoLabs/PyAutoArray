@@ -15,7 +15,7 @@ import matplotlib.pyplot as plt
 import autoarray as aa
 from autoarray import fixtures
 from autoarray.plot.array import plot_array
-from autoarray.plot.utils import NORTH_ARROW_GID
+from autoarray.plot.utils import NORTH_ARROW_GID, draw_north_arrow
 from autoarray.structures.arrays.orientation import sky_frame_from
 from autoarray.dataset.plot import imaging_plots, interferometer_plots
 
@@ -246,4 +246,29 @@ def test__arrows_point_north_and_east_in_display(origin_imshow, north_sign):
     assert tip_y == pytest.approx(tail_y)
 
     assert _labels(ax) == ["E", "N"]
+    plt.close(fig)
+
+
+@pytest.mark.parametrize(
+    "kwargs, color, outline_color",
+    [
+        ({}, "w", "k"),
+        ({"color": "k", "outline_color": "w"}, "k", "w"),
+    ],
+)
+def test__draw_north_arrow__colours(kwargs, color, outline_color):
+    """White with a black outline by default; both colours reach the two arrows and the two labels."""
+    fig, ax = plt.subplots()
+    draw_north_arrow(ax, (-2.5, 2.5, -2.5, 2.5), **kwargs)
+
+    artists = _arrow_artists(ax)
+    assert len(artists) == 4
+
+    for artist in artists:
+        drawn = getattr(artist, "arrow_patch", None) or artist
+        drawn_color = drawn.get_color() if drawn is artist else drawn.get_edgecolor()
+        assert matplotlib.colors.same_color(drawn_color, color)
+
+        (effect,) = drawn.get_path_effects()
+        assert effect._gc["foreground"] == outline_color
     plt.close(fig)

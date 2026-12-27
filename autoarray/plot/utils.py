@@ -1150,7 +1150,13 @@ def _conf_north_arrow() -> bool:
         return True
 
 
-def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
+def draw_north_arrow(
+    ax,
+    extent,
+    origin_imshow: str = "upper",
+    color: str = "w",
+    outline_color: str = "k",
+) -> None:
     """
     Draw a compass, a north (N) and an east (E) arrow, inset from a corner of a north-up image.
 
@@ -1169,6 +1175,12 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
         ``(xmin, xmax, ymin, ymax)`` of the image in data coordinates.
     origin_imshow
         The ``origin`` passed to ``imshow`` (``"upper"`` or ``"lower"``).
+    color
+        The matplotlib colour of the arrows and their labels. The default white is for images; on a panel with a
+        white background pass ``color="k", outline_color="w"``.
+    outline_color
+        The matplotlib colour of the thin outline around the arrows and labels, which should contrast with
+        ``color``.
     """
     import matplotlib.patheffects as path_effects
 
@@ -1193,7 +1205,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
     )
     anchor, north_tip, east_tip, north_label, east_label = points
 
-    outline = [path_effects.withStroke(linewidth=2.5, foreground="k")]
+    outline = [path_effects.withStroke(linewidth=2.5, foreground=outline_color)]
 
     for tip, label_yx, label in (
         (north_tip, north_label, "N"),
@@ -1206,7 +1218,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
             xycoords="data",
             arrowprops=dict(
                 arrowstyle="-|>",
-                color="w",
+                color=color,
                 linewidth=1.5,
                 mutation_scale=12,
                 path_effects=outline,
@@ -1218,7 +1230,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
             label_yx[1],
             label_yx[0],
             label,
-            color="w",
+            color=color,
             ha="center",
             va="center",
             fontsize=12,
