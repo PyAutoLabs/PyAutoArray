@@ -11,6 +11,7 @@ from autoarray.dataset.dataset_model import DatasetModel
 from autoarray.fit import fit_util
 from autoarray.inversion.inversion.abstract import AbstractInversion
 from autoarray.mask.mask_2d import Mask2D
+from autoarray.structures.arrays.uniform_2d import Array2D
 
 from autoarray import type as ty
 
@@ -206,6 +207,40 @@ class FitDataset(AbstractFit):
             blurring=blurring,
             border_relocator=self.dataset.grids.border_relocator,
         )
+
+    def image_in_dataset_frame_from(self, image):
+        """
+        An image the fit computed on its `grids`, on the mask (and so the axes) of the dataset.
+
+        The mask of a transformed grid has the origin of the dataset's mask minus the `grid_offset`. An image computed
+        on it has the pixels of the dataset in the same order, but would be plotted on axes shifted by the offset, unlike
+        the data and the residuals of the same fit. This only replaces the mask: the values do not change.
+
+        An `image` which is not an `Array2D` (e.g. visibilities) is returned as it is.
+
+        Parameters
+        ----------
+        image
+            An image whose pixels are those of the dataset, or of the dataset without its mask.
+        """
+        if not isinstance(image, Array2D):
+            return image
+
+        mask = self.dataset.grids.lp.mask
+
+        if image.mask.pixels_in_mask != mask.pixels_in_mask:
+            # An unmasked image (e.g. `unmasked_blurred_image`), which keeps its own pixels.
+            mask = Mask2D(
+                mask=np.array(image.mask),
+                pixel_scales=mask.pixel_scales,
+                origin=mask.origin,
+                sky_frame=mask.sky_frame,
+            )
+
+        image = image.copy()
+        image.mask = mask
+
+        return image
 
     @property
     def data(self) -> ty.DataLike:
