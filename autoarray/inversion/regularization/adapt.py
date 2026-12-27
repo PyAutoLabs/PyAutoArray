@@ -340,7 +340,8 @@ class Adapt(AbstractRegularization):
         The smoothness terms scale with the squared regularization weights, so at small coefficients they are smaller than
         the `1.0e-8` which earlier versions always added. That value then acted as a second regularization, which set
         `log det H` and made the evidence too high, by hundreds at a coefficient of `1.0e-4`. An inversion does not need it:
-        it separates the constant mode, which is the only null mode of these terms (see `has_constant_null_mode`).
+        it separates the constant mode, which is the only null mode of these terms (see `has_constant_null_mode`), and with
+        several sources it holds the differences between their levels (`constant_mode.level_contrast_matrix_from`).
 
         That is not so if a coefficient is exactly zero, because pixels may then have no regularization at all. The
         `1.0e-8` is kept for this case, without which `H` could not be factorized.

@@ -158,9 +158,10 @@ def _log_det_and_solution(matrix, vector=None):
 
 def _exact_matrices(group):
     """
-    `F`, `H` and `C`. The diagonal of `H` is set by its analytic row sums, so its constant mode is exact.
+    `F`, `H` and `C`. The diagonal of `H` is set by its analytic row sums, so its constant mode is exact. `F` is the one
+    which is solved with, in which the difference between the levels of two sources is held.
     """
-    curvature_matrix = _decimals(group.curvature_matrix)
+    curvature_matrix = _decimals(group.curvature_matrix_levels_held)
     curvature_matrix = (curvature_matrix + curvature_matrix.T) / 2
 
     regularization_matrix = _decimals(group._regularization_matrix)

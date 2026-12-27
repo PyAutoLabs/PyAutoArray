@@ -407,7 +407,46 @@ class AbstractInversion:
         if not self.has(cls=AbstractRegularization):
             return self.curvature_matrix
 
-        return self._xp.add(self.curvature_matrix, self.regularization_matrix)
+        return self._xp.add(
+            self.curvature_matrix_levels_held, self.regularization_matrix
+        )
+
+    @cached_property
+    def curvature_matrix_levels_held(self) -> np.ndarray:
+        """
+        The curvature matrix `F` every solve and `log det(F + H)` use. It is `curvature_matrix` itself, unless two or more
+        mappers have a regularization with a constant null mode (`AbstractRegularization.has_constant_null_mode`).
+
+        The data and the regularization then leave one source free to rise while another falls. A weak constraint on the
+        difference between their mean values is added, without which `F + H` is singular
+        (`constant_mode.level_contrast_matrix_from`). It is not part of `curvature_matrix`, which describes the data
+        alone, nor of the regularization matrix and its terms in the evidence.
+        """
+        blocks = self._level_contrast_blocks
+
+        if len(blocks) < 2:
+            return self.curvature_matrix
+
+        return self.curvature_matrix + constant_mode.level_contrast_matrix_from(
+            curvature_matrix=self.curvature_matrix, blocks=blocks, xp=self._xp
+        )
+
+    @property
+    def _level_contrast_blocks(self) -> constant_mode.Blocks:
+        """
+        The `constant_mode_blocks` whose regularization does not constrain their level.
+        """
+        null_offsets = [
+            param_range[0]
+            for linear_obj, param_range in zip(
+                self.linear_obj_list, self.param_range_list_from(cls=LinearObj)
+            )
+            if getattr(linear_obj.regularization, "has_constant_null_mode", False)
+        ]
+
+        return tuple(
+            block for block in self.constant_mode_blocks if block[0] in null_offsets
+        )
 
     @property
     def curvature_reg_matrix_reduced(self) -> Optional[np.ndarray]:
@@ -870,7 +909,7 @@ class AbstractInversion:
         The parameters which carry the levels of the blocks (`constant_mode.levels_from`).
         """
         return constant_mode.levels_from(
-            curvature_matrix=self.curvature_matrix,
+            curvature_matrix=self.curvature_matrix_levels_held,
             regularization_matrix=self.regularization_matrix,
             row_sums=self.regularization_row_sums,
             blocks=self.constant_mode_blocks,
@@ -896,7 +935,7 @@ class AbstractInversion:
         `F + H`.
         """
         return self._constant_mode_matrix_from(
-            curvature_matrix=self.curvature_matrix,
+            curvature_matrix=self.curvature_matrix_levels_held,
             regularization_matrix=self.regularization_matrix,
             row_sums=self.regularization_row_sums,
             blocks=self.constant_mode_blocks,
@@ -984,7 +1023,9 @@ class AbstractInversion:
             full_offset += int(linear_obj.params)
 
         blocks = tuple(blocks)
-        curvature_matrix = self.curvature_matrix[ids_to_keep][:, ids_to_keep]
+        curvature_matrix = self.curvature_matrix_levels_held[ids_to_keep][
+            :, ids_to_keep
+        ]
         regularization_matrix = self.regularization_matrix[ids_to_keep][:, ids_to_keep]
 
         row_sums = row_sums[ids_to_keep]
@@ -1010,7 +1051,7 @@ class AbstractInversion:
         """
         if ids_to_keep is None:
             system = (
-                self.curvature_matrix,
+                self.curvature_matrix_levels_held,
                 self.regularization_matrix,
                 self.regularization_row_sums,
                 self.constant_mode_blocks,
