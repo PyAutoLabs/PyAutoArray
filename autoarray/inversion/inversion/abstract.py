@@ -882,6 +882,10 @@ class AbstractInversion:
 
         With several blocks (e.g. two mappers) one may rise while another falls, which the data constrain far less than
         either alone. How much less is only known from the factorization itself, so the mode is then always separated.
+
+        It is also always separated if pixels have no neighbors. They are held by a value of at most `1e-8` (see
+        `AbstractRegularization._jitter_without_neighbors_from`), which the rounding error of `H` can exceed long before it
+        is comparable to the constraint on the constant mode.
         """
         if len(self.constant_mode_blocks) == 0:
             return False
@@ -890,6 +894,11 @@ class AbstractInversion:
             return True
 
         if len(self.constant_mode_blocks) > 1:
+            return True
+
+        if len(self._level_contrast_blocks) > 0 and np.any(
+            constant_mode.null_vector_from(self.regularization_row_sums) == 0.0
+        ):
             return True
 
         offset, params = self.constant_mode_blocks[0]

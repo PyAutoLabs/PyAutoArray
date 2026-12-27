@@ -352,6 +352,14 @@ def test__pixels_without_neighbors__small_coefficient(name):
     )
 
 
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__constant_mode_separated__if_pixels_have_no_neighbors(name):
+    regularization = _regularization_from(name, 1.0)
+
+    assert not _inversion(regularization).constant_mode_separated
+    assert _inversion(regularization, coincident=[3]).constant_mode_separated
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test__jax_gradient_of_log_det__matches_finite_difference(name):
     jax = pytest.importorskip("jax")
