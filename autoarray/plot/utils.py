@@ -1262,6 +1262,9 @@ def _grid_transform_values_from(dataset_model):
       left-right, whichever leaves the smaller turn, and then turned.
     - **A scale or shear** of the model, given as the factor its lengths change by, or the smallest and the largest
       if this depends on the direction. Factors within 0.001 of 1, which cannot be seen, are left out.
+
+    A turn of the map below 0.001 radians (0.06 degrees) is left out for the same reason, unless there is also a
+    ``grid_rotation_angle``.
     """
     shift = np.array([float(value) for value in dataset_model.grid_offset])
     turn = -float(dataset_model.grid_rotation_angle)
@@ -1295,13 +1298,18 @@ def _grid_transform_values_from(dataset_model):
         if np.any(np.abs(factors - 1.0) > 1.0e-3):
             smallest, largest = factors
             if largest - smallest <= 1.0e-3:
-                scale = f"scaled by {smallest:.3g}"
+                scale = f"scaled by {smallest:.4g}"
             else:
-                scale = f"stretched {smallest:.3g} to {largest:.3g}"
+                scale = f"stretched {smallest:.4g} to {largest:.4g}"
 
-        # The turn is computed from the matrix, so without one it is only zero to rounding error.
+        # The WCS of an exposure which is not rolled still gives a turn, of 1.0e-4 to 1.0e-2 degrees. One that moves
+        # nothing by more than 0.001 of its distance from the centre cannot be seen. If a rotation was set or fitted, only
+        # rounding error is left out.
         turn = 180.0 - (180.0 - turn) % 360.0
-        if abs(turn) < 1.0e-8:
+        smallest_turn = (
+            1.0e-8 if dataset_model.grid_rotation_angle else np.rad2deg(1.0e-3)
+        )
+        if abs(turn) < smallest_turn:
             turn = 0.0
 
     # Adding 0.0 makes a negative zero positive.

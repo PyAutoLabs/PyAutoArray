@@ -221,6 +221,8 @@ def test__rotation_in_linear_map__same_marks_as_grid_rotation_angle(
             "30\u00b0 clockwise\nafter up-down flip\nstretched 0.97 to 1.05",
         ),
         (1.0002 * _rotation(30.0), "30\u00b0 clockwise"),
+        (np.eye(2) * 0.998, "Model\nscaled by 1.002"),
+        (_rotation(0.1), "0.1\u00b0 clockwise\nnot to scale"),
     ],
 )
 def test__linear_map__label_says_if_it_is_more_than_a_rotation(grid_linear_map, label):
@@ -232,9 +234,22 @@ def test__linear_map__label_says_if_it_is_more_than_a_rotation(grid_linear_map, 
     assert len(lines) == (3 if "clockwise" in label else 0)
 
 
-@pytest.mark.parametrize("grid_linear_map", [np.eye(2), _rotation(1.0e-12)])
+@pytest.mark.parametrize(
+    "grid_linear_map", [np.eye(2), _rotation(1.0e-12), _rotation(0.03), _rotation(-0.03)]
+)
 def test__linear_map_of_identity__nothing_drawn(grid_linear_map):
     ax, extent = _axes()
     draw_grid_transform(ax, extent, aa.DatasetModel(grid_linear_map=grid_linear_map))
 
     assert _marks(ax) == ([], [], [])
+
+
+def test__small_rotation_with_linear_map__drawn_if_it_was_set():
+    """The WCS of an exposure without a roll gives a turn too small to see, but a fitted angle is always shown."""
+    ax, extent = _axes()
+    dataset_model = aa.DatasetModel(
+        grid_rotation_angle=0.03, grid_linear_map=_rotation(0.001)
+    )
+    draw_grid_transform(ax, extent, dataset_model)
+
+    assert _marks(ax)[0] == ["Model rotation\n0.031\u00b0 clockwise\nnot to scale"]
