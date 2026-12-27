@@ -883,9 +883,10 @@ class AbstractInversion:
         With several blocks (e.g. two mappers) one may rise while another falls, which the data constrain far less than
         either alone. How much less is only known from the factorization itself, so the mode is then always separated.
 
-        It is also always separated if pixels have no neighbors. They are held by a value of at most `1e-8` (see
-        `AbstractRegularization._jitter_without_neighbors_from`), which the rounding error of `H` can exceed long before it
-        is comparable to the constraint on the constant mode.
+        It is also always separated if separate regions of the mesh were joined (`Neighbors.regions_joined`). The
+        triangulation of such a mesh, whose vertexes lie almost on a line, also leaves out vertexes. They are held by a
+        value of at most `1e-8` (see `AbstractRegularization._jitter_without_neighbors_from`), which the rounding error of
+        `H` can exceed long before it is comparable to the constraint on the constant mode.
         """
         if len(self.constant_mode_blocks) == 0:
             return False
@@ -896,9 +897,7 @@ class AbstractInversion:
         if len(self.constant_mode_blocks) > 1:
             return True
 
-        if len(self._level_contrast_blocks) > 0 and np.any(
-            constant_mode.null_vector_from(self.regularization_row_sums) == 0.0
-        ):
+        if self._mesh_regions_joined:
             return True
 
         offset, params = self.constant_mode_blocks[0]
@@ -911,6 +910,22 @@ class AbstractInversion:
         )
 
         return not np.max(fractions) <= CONSTANT_MODE_ROUNDING_FRACTION_MAX
+
+    @property
+    def _mesh_regions_joined(self) -> bool:
+        """
+        Whether a mapper's regularization uses the neighbors of a mesh whose separate regions were joined, and does not
+        constrain its level.
+
+        The neighbors were computed for the regularization matrix, so this takes no time. The schemes which use the
+        derivatives at split points instead do not need them, and are left out.
+        """
+        return any(
+            linear_obj.neighbors.regions_joined
+            for linear_obj in self.cls_list_from(cls=Mapper)
+            if getattr(linear_obj.regularization, "has_constant_null_mode", False)
+            and not linear_obj.regularization.is_split_regularization
+        )
 
     @cached_property
     def _constant_mode_levels(self) -> constant_mode.Levels:

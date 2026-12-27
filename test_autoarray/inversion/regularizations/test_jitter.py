@@ -523,11 +523,46 @@ def test__separate_regions__source_plane_collapsed_to_a_line(
 
 
 @pytest.mark.parametrize("name", NEIGHBOR_NAMES)
-def test__constant_mode_separated__if_pixels_have_no_neighbors(name):
+def test__constant_mode_separated__if_regions_were_joined(name, monkeypatch):
     regularization = _regularization_from(name, 1.0)
 
     assert not _inversion(regularization).constant_mode_separated
-    assert _inversion(regularization, coincident=[3]).constant_mode_separated
+
+    _cut_triangulation(monkeypatch, GROUPS_OF_VERTEXES[0])
+
+    assert _inversion(regularization).constant_mode_separated
+
+
+@pytest.mark.parametrize("func_list", [False, True])
+@pytest.mark.parametrize("coincident, jitter", [((), 1.0e-8), ((3, 7), None)])
+@pytest.mark.parametrize("name", [name for name in NAMES if "Zeroth" not in name])
+def test__constant_mode_separated__not_for_other_meshes(
+    name, coincident, jitter, func_list
+):
+    """
+    A jitter of `1e-8` is also the value which holds a pixel with no neighbors, and the row sums of a linear light profile
+    are zero. Neither these nor vertexes at the same position are a mesh in separate regions, so these fits keep the
+    ordinary calculation and its speed.
+    """
+    kwargs = {} if jitter is None else {"jitter": jitter}
+
+    inversion = _inversion(
+        _regularization_from(name, 1.0, **kwargs), coincident=coincident
+    )
+
+    if func_list:
+        profile = aa.m.MockLinearObjFuncList(
+            parameters=2,
+            grid=inversion.dataset.grids.lp,
+            mapping_matrix=np.random.default_rng(1).uniform(0.1, 1.0, (9, 2)),
+        )
+        inversion = aa.Inversion(
+            dataset=inversion.dataset,
+            linear_obj_list=[profile] + inversion.linear_obj_list,
+            settings=inversion.settings,
+        )
+
+    assert not inversion.constant_mode_separated
 
 
 @pytest.mark.parametrize("name", NAMES)

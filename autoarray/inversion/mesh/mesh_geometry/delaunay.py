@@ -104,9 +104,10 @@ def region_links_from(
     scheme that uses the neighbors does not constrain, whereas an inversion assumes that there is one
     (see `autoarray.inversion.inversion.constant_mode`).
 
-    A region is joined by the shortest link between it and the regions joined before. The exact triangulation contains
-    this edge, because it contains the shortest edge between any set of points and all of the others (it contains their
-    minimum spanning tree). Vertices without any neighbors, which the triangulation left out, stay without neighbors.
+    A region is joined by the shortest link between it and the regions joined before. This link is an edge of the exact
+    triangulation of the vertices which have neighbors, because that triangulation contains the shortest edge between any
+    set of them and all of the others (it contains their minimum spanning tree). Vertices without any neighbors, which
+    the computed triangulation left out, stay without neighbors.
 
     The search for regions takes 0.1 ms for a mesh of 1500 pixels, 0.05% of the time of a fit.
 
@@ -255,16 +256,22 @@ class MeshGeometryDelaunay(AbstractMeshGeometry):
         for k in range(self.mesh_grid_xy.shape[0]):
             neighbors[k][0 : sizes[k]] = indices[indptr[k] : indptr[k + 1]]
 
-        for link in region_links_from(
+        links = region_links_from(
             points=np.asarray(self.mesh_grid_xy), indptr=indptr, indices=indices
-        ):
+        )
+
+        for link in links:
             if np.max(sizes[link]) == neighbors.shape[1]:
                 neighbors = np.pad(neighbors, ((0, 0), (0, 1)), constant_values=-1)
 
             neighbors[link, sizes[link]] = link[::-1]
             sizes[link] += 1
 
-        return Neighbors(arr=neighbors.astype("int"), sizes=sizes.astype("int"))
+        return Neighbors(
+            arr=neighbors.astype("int"),
+            sizes=sizes.astype("int"),
+            regions_joined=len(links) > 0,
+        )
 
     @cached_property
     def voronoi(self) -> "scipy.spatial.Voronoi":
