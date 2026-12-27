@@ -428,10 +428,7 @@ class AbstractInversion:
             return self.curvature_matrix
 
         return self.curvature_matrix + constant_mode.level_contrast_matrix_from(
-            curvature_matrix=self.curvature_matrix,
-            row_sums=self.regularization_row_sums,
-            blocks=blocks,
-            xp=self._xp,
+            curvature_matrix=self.curvature_matrix, blocks=blocks, xp=self._xp
         )
 
     @property

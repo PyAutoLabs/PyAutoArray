@@ -235,7 +235,7 @@ def levels_from(
 
 
 def level_contrast_matrix_from(
-    curvature_matrix: np.ndarray, row_sums: np.ndarray, blocks: Blocks, xp=np
+    curvature_matrix: np.ndarray, blocks: Blocks, xp=np
 ) -> np.ndarray:
     """
     Returns the matrix `K` of a weak constraint on the differences between the mean values `c_k` of the blocks,
@@ -254,27 +254,22 @@ def level_contrast_matrix_from(
 
     The overall level of the blocks and the shape of each are not constrained, and neither is `log det H` changed.
 
-    The pixels which are not in the null vector of a block (see `null_vector_from`) are left out of its uniform source and
-    of its mean value. They are hardly constrained by anything else, so one of them would take up the whole difference
-    between the levels and leave it free.
+    The mean values are weighted by how strongly the data constrain every pixel, `u_k = F_kk 1_k / (1_k^T F_kk 1_k)`. A
+    pixel without data then has no weight. In an unweighted mean it would take up the difference between the levels, which
+    would be held only by the links of that pixel in `H`: less than the rounding error of `F` at small coefficients.
+
+    The weights change with the lens model, but do not enter the evidence. As `(F + H) v = 0` for every `v` which raises
+    some levels and lowers others, `det(F + H + K)` is the product of the non-zero eigenvalues of `F + H` and of `v^T K v`
+    for these `v` alone. Their means are the changes of the levels whatever the weights, because each `u_k` sums to one. In
+    the solution `K` only makes the means equal, by adding such a `v`, which changes neither the image nor `s^T H s`.
     """
-    total = curvature_matrix.shape[0]
+    inside = np.zeros((curvature_matrix.shape[0], len(blocks)))
 
-    inside = xp.stack(
-        [
-            xp.concatenate(
-                [
-                    xp.zeros(offset),
-                    null_vector_from(row_sums[offset : offset + params], xp=xp),
-                    xp.zeros(total - offset - params),
-                ]
-            )
-            for offset, params in blocks
-        ],
-        axis=1,
-    )
+    for k, (offset, params) in enumerate(blocks):
+        inside[offset : offset + params, k] = 1.0
 
-    overlaps = xp.matmul(inside.T, xp.matmul(curvature_matrix, inside))
+    images = xp.matmul(curvature_matrix, inside)
+    overlaps = xp.matmul(inside.T, images)
     weights = (
         LEVEL_CONTRAST_FRACTION
         * xp.maximum(overlaps, 0.0)
@@ -282,7 +277,10 @@ def level_contrast_matrix_from(
     )
     contrasts = xp.diag(xp.sum(weights, axis=1)) - weights
 
-    means = inside / xp.sum(inside, axis=0)
+    # A PSF with negative values can make an entry negative. A block without data has zero overlap with the others.
+    means = xp.maximum(inside * images, 0.0)
+    totals = xp.sum(means, axis=0)
+    means = means / xp.where(totals > 0.0, totals, 1.0)
 
     return xp.matmul(means, xp.matmul(contrasts, means.T))
 
