@@ -159,6 +159,53 @@ def test__curvature_matrix__via_sparse_operator__identical_to_mapping():
     )
 
 
+def test__psf_with_negative_values__via_sparse_operator_cpu__evidence_terms_match_mapping():
+    pytest.importorskip("numba")
+
+    mask = aa.Mask2D.circular(shape_native=(15, 15), pixel_scales=1.0, radius=5.0)
+    rng = np.random.default_rng(1)
+
+    y, x = np.indices((7, 7)) - 3
+    kernel = np.exp(-0.5 * (y**2 + x**2)) + 0.02 * np.cos(2.0 * np.hypot(y, x))
+    assert kernel.min() < 0.0
+
+    dataset = aa.Imaging(
+        data=aa.Array2D(values=rng.random((15, 15)), mask=mask),
+        noise_map=aa.Array2D(values=0.1 + 0.1 * rng.random((15, 15)), mask=mask),
+        psf=aa.Convolver(
+            kernel=aa.Array2D.no_mask(values=kernel / kernel.sum(), pixel_scales=1.0)
+        ),
+    )
+
+    mapper = aa.Mapper(
+        interpolator=aa.mesh.RectangularUniform(shape=(5, 5)).interpolator_from(
+            source_plane_data_grid=aa.Grid2D.from_mask(mask=mask, over_sample_size=1),
+            source_plane_mesh_grid=None,
+        ),
+        regularization=aa.reg.Constant(coefficient=1.0),
+    )
+
+    # "off", or the mapping inversion would build the sparse operator for itself.
+    settings = aa.Settings(use_positive_only_solver=False, lazy_sparse_operator="off")
+
+    mapping, sparse = (
+        aa.Inversion(dataset=dataset_, linear_obj_list=[mapper], settings=settings)
+        for dataset_ in (dataset, dataset.apply_sparse_operator_cpu())
+    )
+    assert isinstance(mapping, aa.InversionImagingMapping)
+
+    assert sparse.curvature_matrix == pytest.approx(
+        mapping.curvature_matrix, rel=1.0e-8, abs=1.0e-8
+    )
+    assert sparse.reconstruction == pytest.approx(mapping.reconstruction, rel=1.0e-8)
+    assert sparse.regularization_term == pytest.approx(
+        mapping.regularization_term, rel=1.0e-8
+    )
+    assert sparse.log_det_curvature_reg_matrix_term == pytest.approx(
+        mapping.log_det_curvature_reg_matrix_term, abs=1.0e-8
+    )
+
+
 def test__curvature_matrix_via_sparse_operator__includes_source_interpolation__identical_to_mapping():
     mask = aa.Mask2D(
         mask=[

@@ -45,9 +45,10 @@ KERNELS_ODD = [
     np.arange(1.0, 16.0).reshape(3, 5),  # 3x5 wide
     np.arange(1.0, 16.0).reshape(5, 3),  # 5x3 tall
     np.arange(1.0, 36.0).reshape(5, 7),  # 5x7 wide
+    np.array([[-0.3, 1.0, -0.2], [0.5, 4.0, -0.1], [-0.4, 0.7, 0.0]]),  # negatives
 ]
 
-KERNEL_IDS = ["3x3", "3x5", "5x3", "5x7"]
+KERNEL_IDS = ["3x3", "3x5", "5x3", "5x7", "3x3_negatives"]
 
 
 @pytest.mark.parametrize("kernel", KERNELS_ODD, ids=KERNEL_IDS)
@@ -1227,12 +1228,16 @@ def _curvature_tiles_problem(kernel, shape=(19, 23), pix_pixels=40, seed=3):
     "kernel_shape", [(3, 3), (5, 3), (3, 7), (11, 11), (21, 21)], ids=str
 )
 @pytest.mark.parametrize("tile_shape", [(8, 16), (3, 5), (1, 1)], ids=str)
-def test__curvature_tiles__matches_the_pairwise_kernel(kernel_shape, tile_shape):
+@pytest.mark.parametrize("kernel_minimum", [0.0, -0.5], ids=["positive", "negatives"])
+def test__curvature_tiles__matches_the_pairwise_kernel(
+    kernel_shape, tile_shape, kernel_minimum
+):
     """
     The kernels have no symmetry, so a transposed or reversed PSF fails, and the two largest reach
-    over several tiles and off the edge of the image.
+    over several tiles and off the edge of the image. With negative values in the PSF, about half
+    of the pairs the pairwise kernel reads are negative.
     """
-    kernel = np.random.default_rng(9).random(kernel_shape)
+    kernel = np.random.default_rng(9).random(kernel_shape) + kernel_minimum
 
     tiles, mappings, pairs = _curvature_tiles_problem(kernel=kernel)
 
@@ -1304,7 +1309,7 @@ def _native_noise_map_of(tiles):
     )
 
 
-def test__curvature_tiles__is_faster__counts_work_and_rejects_negative_psfs():
+def test__curvature_tiles__is_faster__counts_work():
     kernel = np.random.default_rng(9).random((3, 3))
 
     tiles, mappings, pairs = _curvature_tiles_problem(kernel=kernel)
@@ -1320,10 +1325,22 @@ def test__curvature_tiles__is_faster__counts_work_and_rejects_negative_psfs():
     assert not tiles.is_faster(**arguments, psf_precision_pairs=0)
     assert tiles.is_faster(**arguments, psf_precision_pairs=10**9)
 
-    kernel[0, 0] = -0.01
-    tiles, _, _ = _curvature_tiles_problem(kernel=kernel)
 
-    assert not tiles.is_faster(**arguments, psf_precision_pairs=10**9)
+def test__psf_precision_operator_sparse_from__stores_no_more_pairs_for_negative_values():
+    """
+    Pairs are only stored where two PSFs overlap, whatever their sign, so a PSF with noisy negative
+    values stores as many as a positive one of the same shape.
+    """
+    kernel = 1.0 + np.random.default_rng(9).random((5, 5))
+    kernel_noisy = np.where(np.arange(25).reshape(5, 5) % 2, -1.0e-3 * kernel, kernel)
+
+    _, _, pairs = _curvature_tiles_problem(kernel=kernel)
+    _, _, pairs_noisy = _curvature_tiles_problem(kernel=kernel_noisy)
+
+    assert pairs_noisy["psf_precision_operator"].min() < 0.0
+    assert np.array_equal(
+        pairs_noisy["psf_precision_lengths"], pairs["psf_precision_lengths"]
+    )
 
 
 def test__sparse_lin_alg_imaging_numba__curvature_matrix_is_the_same_by_either_route(

@@ -243,7 +243,9 @@ def psf_precision_operator_sparse_from(
             if ip0 == ip1:
                 noise_value /= 2.0
 
-            if noise_value > 0.0:
+            # Not `> 0.0`: a PSF with negative values has pairs with negative values, which the
+            # curvature matrix needs.
+            if noise_value != 0.0:
                 psf_precision_operator_tmp[ip0, kernel_index] = noise_value
                 psf_precision_indexes_tmp[ip0, kernel_index] = ip1
                 kernel_index += 1
@@ -1144,17 +1146,11 @@ class CurvatureTiles:
         operations it needs to those of `curvature_matrix_via_sparse_operator_from`
         (see `CURVATURE_TILES_MAX_WORK_SHARE`).
 
-        Always False for a PSF with negative values: the stored precision operator leaves out pairs
-        whose value is not positive, so the two would not agree.
-
         Parameters
         ----------
         psf_precision_pairs
             The number of image-pixel pairs the PSF precision operator stores.
         """
-        if self.kernel_padded.min() < 0.0:
-            return False
-
         mappings = float(np.sum(pix_lengths))
         mappings_per_pixel = mappings / len(pix_lengths)
 

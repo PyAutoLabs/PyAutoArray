@@ -248,6 +248,12 @@ def test__inversion_imaging__via_linear_obj_func_and_mapper(
         regularization=None,
     )
 
+    # This linear object is constant over the data, as is the level of the source, so the data only determine their sum.
+    # The jitter chooses the solution in which the source has no level.
+    rectangular_mapper_7x7_3x3.regularization = aa.reg.Constant(
+        coefficient=1.0, jitter=1.0e-8
+    )
+
     inversion = aa.Inversion(
         dataset=masked_imaging_7x7_no_blur,
         linear_obj_list=[linear_obj, rectangular_mapper_7x7_3x3],
@@ -450,7 +456,9 @@ def test__inversion_imaging__delaunay_nn_failed_rows__finite_and_numba_matches_m
         dataset=masked_imaging_7x7.apply_sparse_operator_cpu(),
         linear_obj_list=[mapper],
     )
-    inversion_mapping = aa.Inversion(dataset=masked_imaging_7x7, linear_obj_list=[mapper])
+    inversion_mapping = aa.Inversion(
+        dataset=masked_imaging_7x7, linear_obj_list=[mapper]
+    )
 
     assert isinstance(inversion_sparse_operator, InversionImagingSparseNumba)
 
@@ -956,7 +964,9 @@ def test__interferometer_route__settings_overrides():
     )
 
     # The forced route wins over the cost model, the hard gate and the kill switch.
-    assert _route_is_numba(**geometry, settings=aa.Settings(interferometer_route="numba"))
+    assert _route_is_numba(
+        **geometry, settings=aa.Settings(interferometer_route="numba")
+    )
     assert _route_is_numba(
         **geometry_numba,
         settings=aa.Settings(
@@ -1155,7 +1165,8 @@ def test__setup_consistency__interferometer_matched_setups_route_as_before(
     )
 
     assert isinstance(
-        inversion, (aa.InversionInterferometerSparse, InversionInterferometerSparseNumba)
+        inversion,
+        (aa.InversionInterferometerSparse, InversionInterferometerSparseNumba),
     )
 
     inversion_mapping = aa.Inversion(

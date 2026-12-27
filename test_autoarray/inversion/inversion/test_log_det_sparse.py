@@ -183,7 +183,7 @@ def test__log_det_sparse_spd_from__column_major_matrix__is_scanned_by_row(monkey
     "regularization, rtol",
     [
         # cond(H) ~ 1e8: the log determinant is well determined in fp64
-        (aa.reg.ConstantSplit(coefficient=1.0), 1.0e-10),
+        (aa.reg.ConstantSplit(coefficient=1.0, jitter=1.0e-8), 1.0e-10),
         # cond(H) ~ 4e12 (the lambda^4 coefficient convention against the stencil's smooth null
         # modes): it is not. See the tolerance note below.
         (

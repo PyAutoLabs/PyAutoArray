@@ -158,9 +158,10 @@ def _log_det_and_solution(matrix, vector=None):
 
 def _exact_matrices(group):
     """
-    `F`, `H` and `C`. The diagonal of `H` is set by its analytic row sums, so its constant mode is exact.
+    `F`, `H` and `C`. The diagonal of `H` is set by its analytic row sums, so its constant mode is exact. `F` is the one
+    which is solved with, in which the difference between the levels of two sources is held.
     """
-    curvature_matrix = _decimals(group.curvature_matrix)
+    curvature_matrix = _decimals(group.curvature_matrix_levels_held)
     curvature_matrix = (curvature_matrix + curvature_matrix.T) / 2
 
     regularization_matrix = _decimals(group._regularization_matrix)
@@ -521,6 +522,34 @@ def test__second_source_which_is_not_coupled(scheme, log_det_method):
     assert group.log_det_regularization_matrix_term == pytest.approx(
         np.sum(np.log(eigenvalues)), abs=1.0e-5
     )
+
+
+def test__pixels_without_neighbors__do_not_change_the_evidence(monkeypatch):
+    """
+    A triangulation leaves out all but one of the vertexes at the same position. No data maps to those of this mesh.
+    """
+    monkeypatch.setitem(SCHEMES, "adapt", lambda c: aa.reg.AdaptPower(c, 0.5 * c, 0.4))
+
+    def terms_from():
+        (group,) = _joint("adapt", smoothing=0.1, colour=10.0).group_inversion_list
+        without_neighbors = group.linear_obj_list[0].neighbors.sizes == 0
+
+        return np.sum(without_neighbors), [
+            group.log_det_curvature_reg_matrix_term
+            - group.log_det_regularization_matrix_term,
+            group.regularization_term,
+        ]
+
+    total, expected = terms_from()
+    assert total == 0
+
+    points = _mesh_grid().array
+    mesh_grid = aa.Grid2DIrregular(np.concatenate([points, points[[3, 12]]]))
+    monkeypatch.setitem(_inversions.__globals__, "_mesh_grid", lambda xp: mesh_grid)
+
+    total, terms = terms_from()
+    assert total == 2
+    assert terms == pytest.approx(expected, rel=1.0e-9)
 
 
 # ===================================================================

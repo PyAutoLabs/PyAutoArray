@@ -1,6 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from typing import TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -12,7 +12,8 @@ from autoarray.inversion.regularization import regularization_util
 
 class ConstantSplit(Constant):
     is_split_regularization = True
-    def __init__(self, coefficient: float = 1.0):
+
+    def __init__(self, coefficient: float = 1.0, jitter: Optional[float] = None):
         """
         Regularization which uses the derivatives at a cross of four points around each pixel centre and a single
         value to smooth an inversion's solution.
@@ -31,9 +32,6 @@ class ConstantSplit(Constant):
         Note that for this scheme the indexes of entries in the regularization matrix are not the source pixel indexes
         but the indexes of each source pixel index cross.
 
-        A small numerical value of 1.0e-8 is added to all elements in constant regularization matrix, to ensure that
-        it is positive definite.
-
         A full description of regularization and this matrix can be found in the parent `AbstractRegularization` class.
 
         **JAX & gradient support** (2026-07 gradient sweep): differentiable and
@@ -47,9 +45,14 @@ class ConstantSplit(Constant):
         ----------
         coefficient
             The regularization coefficient which controls the degree of smooth of the inversion reconstruction.
+        jitter
+            A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
+            unless the coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``).
+            Earlier versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made
+            the evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
 
-        super().__init__(coefficient=coefficient)
+        super().__init__(coefficient=coefficient, jitter=jitter)
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -87,4 +90,5 @@ class ConstantSplit(Constant):
             splitted_sizes=splitted_sizes,
             splitted_weights=splitted_weights,
             xp=xp,
+            jitter=self.jitter_from(linear_obj=linear_obj, xp=xp),
         )

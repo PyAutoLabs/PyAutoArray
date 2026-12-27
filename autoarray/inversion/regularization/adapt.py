@@ -87,7 +87,7 @@ def weighted_regularization_matrix_from(
         An array of length (total_pixels) which gives the number of neighbors of every pixel in the
         Delaunay grid.
     jitter
-        A value added to every diagonal entry of the matrix.
+        A value added to every diagonal entry of the matrix, or an array with the value of every pixel.
 
     Returns
     -------
@@ -119,7 +119,7 @@ def weighted_regularization_matrix_from(
     #    - sum contributions reg_w[j] into diag[j]
     #    (diagonal at OUT=S picks up zeros only)
     diag_updates_i = xp.concatenate(
-        [xp.full((S,), jitter), xp.zeros((1,))], axis=0  # out‐of‐bounds slot stays zero
+        [jitter * xp.ones(S), xp.zeros((1,))], axis=0  # out‐of‐bounds slot stays zero
     )
 
     if xp.__name__.startswith("jax"):
@@ -182,7 +182,7 @@ def weighted_regularization_matrix_single_scatter_from(
         An array of length (total_pixels) which provides the index of all neighbors of every pixel in
         the mesh grid (entries of -1 correspond to no neighbor).
     jitter
-        A value added to every diagonal entry of the matrix.
+        A value added to every diagonal entry of the matrix, or an array with the value of every pixel.
 
     Returns
     -------
@@ -214,7 +214,7 @@ def weighted_regularization_matrix_single_scatter_from(
     mat = xp.zeros((S + 1, S + 1), dtype=regularization_weights.dtype)
 
     diag_updates_i = xp.concatenate(
-        [xp.full((S,), jitter), xp.zeros((1,))], axis=0  # out-of-bounds slot stays zero
+        [jitter * xp.ones(S), xp.zeros((1,))], axis=0  # out-of-bounds slot stays zero
     )
 
     # 6) Scatter each ordered pair exactly once: onto the diagonal of i and the (i, j) off-diagonal
@@ -319,9 +319,9 @@ class Adapt(AbstractRegularization):
             low signal regions.
         jitter
             A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
-            unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
-            versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
-            evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
+            unless the matrix would be singular without it: if a coefficient is exactly zero, or for a pixel with no
+            neighbors (see ``jitter_from``). Earlier versions always added ``1.0e-8``, which exceeds the smoothness
+            terms at small coefficients and made the evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
 
         super().__init__()
@@ -340,10 +340,12 @@ class Adapt(AbstractRegularization):
         The smoothness terms scale with the squared regularization weights, so at small coefficients they are smaller than
         the `1.0e-8` which earlier versions always added. That value then acted as a second regularization, which set
         `log det H` and made the evidence too high, by hundreds at a coefficient of `1.0e-4`. An inversion does not need it:
-        it separates the constant mode, which is the only null mode of these terms (see `has_constant_null_mode`).
+        it separates the constant mode, which is the only null mode of these terms (see `has_constant_null_mode`), and with
+        several sources it holds the differences between their levels (`constant_mode.level_contrast_matrix_from`).
 
         That is not so if a coefficient is exactly zero, because pixels may then have no regularization at all. The
-        `1.0e-8` is kept for this case, without which `H` could not be factorized.
+        `1.0e-8` is kept for this case, without which `H` could not be factorized. If a pixel has no neighbors it alone is
+        given a value, and an array is returned (see `_jitter_without_neighbors_from`).
 
         An object which was pickled by an earlier version has no `jitter`, and keeps the `1.0e-8` it was fitted with.
         """
@@ -352,19 +354,13 @@ class Adapt(AbstractRegularization):
         if jitter is not None:
             return jitter
 
-        return self._jitter_if(
+        jitter = self._jitter_if(
             (self.inner_coefficient == 0.0) | (self.outer_coefficient == 0.0), xp=xp
         )
 
-    @staticmethod
-    def _jitter_if(is_singular, xp=np) -> float:
-        """
-        The `1.0e-8` jitter if the regularization matrix would otherwise be singular, else zero.
-        """
-        if xp is np:
-            return 1.0e-8 if is_singular else 0.0
-
-        return xp.where(is_singular, 1.0e-8, 0.0)
+        return self._jitter_without_neighbors_from(
+            jitter=jitter, linear_obj=linear_obj, xp=xp
+        )
 
     def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """

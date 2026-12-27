@@ -80,9 +80,9 @@ class AbstractRegularization:
     between pixels and leaves the overall level of the reconstruction unconstrained.
 
     This holds for the smoothness schemes whose every row of ``B`` sums to zero (``Constant``, ``ConstantSplit``,
-    ``Adapt``, ``AdaptPower``, ``AdaptSplit``, ``AdaptSplitPower``); their ``H`` is singular except for the small
-    diagonal jitter which the ``Constant`` schemes add. It does not hold for schemes with a zeroth-order term or a
-    kernel covariance, whose ``H`` is positive-definite in its own right.
+    ``Adapt``, ``AdaptPower``, ``AdaptSplit``, ``AdaptSplitPower``); their ``H`` is singular unless a diagonal
+    ``jitter`` is added. It does not hold for schemes with a zeroth-order term or a kernel covariance, whose ``H`` is
+    positive-definite in its own right.
 
     When ``True`` the Bayesian evidence normalises the prior with the **pseudo-determinant** of ``H`` (the product of
     its non-zero eigenvalues) rather than its determinant, which would be set by the arbitrary jitter and carry its
@@ -250,6 +250,49 @@ class AbstractRegularization:
             return None
 
         return 1e-8 * xp.ones(int(linear_obj.params))
+
+    @staticmethod
+    def _jitter_if(is_singular, xp=np) -> float:
+        """
+        The `1.0e-8` jitter if the regularization matrix would otherwise be singular, else zero.
+        """
+        if xp is np:
+            return 1.0e-8 if is_singular else 0.0
+
+        return xp.where(is_singular, 1.0e-8, 0.0)
+
+    def _jitter_without_neighbors_from(
+        self, jitter: float, linear_obj: LinearObj, xp=np
+    ):
+        """
+        Returns `jitter`, or if any pixel has no neighbors an array with `jitter` for every other pixel and a small positive
+        value for these, whose row of a matrix built from the neighbors would be zero.
+
+        A Delaunay triangulation leaves out a vertex which coincides with another, for example. Normally no data maps to it.
+        Its value is then the only entry of its row in `H` and in `F + H` alike and cancels in the evidence, whatever its
+        size. Data can map to it if it is on the edge of the mesh, from points outside of the mesh, and always can with a
+        mesh which does not interpolate with the triangulation (e.g. `KNNBarycentric`). The data then constrain its value.
+
+        It is `1.0e-8`, or half the smallest squared regularization weight if that is smaller. The second is below the
+        diagonal entry of every pixel with a neighbor, as it must be because an inversion takes the level of the source from
+        the pixel with the largest entry (see `autoarray.inversion.inversion.constant_mode`). The first keeps it small at
+        large coefficients, where it would otherwise hide the constraint of the data on that level.
+
+        The split schemes link every pixel to others without using the neighbors, so for them `jitter` is returned.
+        """
+        if self.is_split_regularization:
+            return jitter
+
+        # The neighbors are a NumPy array on both backends, so this is static under `jax.jit`.
+        without_neighbors = np.all(np.asarray(linear_obj.neighbors) < 0, axis=1)
+
+        if not without_neighbors.any():
+            return jitter
+
+        weights = self.regularization_weights_from(linear_obj=linear_obj, xp=xp)
+        value = xp.minimum(1.0e-8, 0.5 * xp.min(weights**2.0))
+
+        return xp.where(without_neighbors, xp.maximum(jitter, value), jitter)
 
     has_covariance_matrix = False
     """

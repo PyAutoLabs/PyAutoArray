@@ -12,6 +12,7 @@ Before the constant mode was separated these terms were dominated by the roundin
 factorization failed.
 """
 
+from decimal import Decimal, localcontext
 from fractions import Fraction
 
 import numpy as np
@@ -636,6 +637,444 @@ def test__two_blocks_with_the_same_uniform_image__match_exact_arithmetic(
         assert 2.0 * np.sum(np.log(np.diag(factor))) == pytest.approx(
             log_det, abs=1.0e-2
         )
+
+
+# ===================================================================
+# The levels of several sources, of which the data constrain only the sum
+# ===================================================================
+
+
+def _sources_inversion(regularization_list, positive=False, xp=np, scale=1.0, **kwargs):
+    dataset = _dataset()
+
+    return aa.Inversion(
+        dataset=DatasetInterface(
+            data=scale * dataset.data,
+            noise_map=scale * dataset.noise_map,
+            grids=dataset.grids,
+            psf=dataset.psf,
+        ),
+        linear_obj_list=[_mapper(reg, xp=xp) for reg in regularization_list],
+        settings=aa.Settings(use_positive_only_solver=positive, **kwargs),
+        xp=xp,
+    )
+
+
+def _high_precision_terms(inversion):
+    """
+    The terms of `_terms` and the reconstruction in 60-digit arithmetic, for mappers whose regularization has a null mode.
+
+    `F` is formed from the mapping matrix without rounding error, the diagonal of `H` is minus the sum of the rest of its
+    row, and `log det H` is the pseudo-determinant. The differences between the mean values of the sources, weighted by the
+    data, are held as documented.
+    """
+    decimals = np.vectorize(lambda value: Decimal(float(value)), otypes=[object])
+
+    def log_det_and_solution(matrix, vector):
+        a = np.concatenate([matrix, vector[:, None]], axis=1)
+        n, log_det = len(vector), Decimal(0)
+
+        for k in range(n):
+            assert a[k, k] > 0
+            log_det += a[k, k].ln()
+            a[k + 1 :, k:] -= np.outer(a[k + 1 :, k] / a[k, k], a[k, k:])
+
+        solution = decimals(np.zeros(n))
+        for k in reversed(range(n)):
+            rest = a[k, k + 1 : n].dot(solution[k + 1 :]) if k + 1 < n else Decimal(0)
+            solution[k] = (a[k, n] - rest) / a[k, k]
+
+        return log_det, solution
+
+    with localcontext() as context:
+        context.prec = 60
+
+        mapping = decimals(np.asarray(inversion.operated_mapping_matrix))
+        weights = 1 / decimals(inversion.noise_map.array) ** 2
+        curvature = mapping.T.dot(mapping * weights[:, None])
+        vector = mapping.T.dot(decimals(inversion.data.array) * weights)
+
+        regularization = decimals(np.asarray(inversion.regularization_matrix))
+        np.fill_diagonal(regularization, Decimal(0))
+        np.fill_diagonal(regularization, -np.sum(regularization, axis=1))
+
+        blocks = [
+            np.arange(offset, offset + params)
+            for offset, params in inversion.constant_mode_blocks
+        ]
+        held = np.array(curvature)
+
+        for i in range(len(blocks)):
+            for j in range(i):
+                contrast = decimals(np.zeros(len(vector)))
+
+                for ids, sign in ((blocks[i], 1), (blocks[j], -1)):
+                    image = np.sum(curvature[np.ix_(ids, ids)], axis=1)
+                    contrast[ids] = sign * image / np.sum(image)
+
+                overlap = np.sum(curvature[np.ix_(blocks[i], blocks[j])])
+                strength = Decimal(constant_mode.LEVEL_CONTRAST_FRACTION) * overlap
+                held += strength * np.outer(contrast, contrast)
+
+        log_det, solution = log_det_and_solution(held + regularization, vector)
+
+        for ids in blocks:
+            matrix = regularization[np.ix_(ids[1:], ids[1:])]
+            log_det -= log_det_and_solution(matrix, vector[ids[1:]])[0]
+            log_det -= Decimal(len(ids)).ln()
+
+        return (
+            np.array(
+                [
+                    float(solution.dot(regularization.dot(solution))),
+                    float(log_det),
+                ]
+            ),
+            solution.astype(float),
+        )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize(
+    "name, coefficients",
+    [
+        ("Adapt", (1.0e-2, 1.0e-2)),
+        ("Adapt", (1.0, 1.0)),
+        ("Adapt", (1.0e3, 1.0)),
+        ("AdaptPower", (1.0, 1.0)),
+        ("AdaptSplit", (1.0e-2, 1.0e-2)),
+        ("AdaptSplit", (1.0, 1.0)),
+        ("AdaptSplit", (1.0, 1.0, 1.0)),
+        ("AdaptSplit", (1.0e3, 1.0e3)),
+        ("AdaptSplitPower", (1.0, 1.0)),
+    ],
+)
+def test__several_sources__match_high_precision(name, coefficients, backend):
+    """
+    Uniform sources give the same image whichever of them reconstructs it, and these schemes add nothing to the diagonal
+    of `H`, so `F + H` is singular unless the difference between the levels is held.
+    """
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    inversion = _sources_inversion(
+        [_regularization_from(name, coefficient) for coefficient in coefficients], xp=xp
+    )
+    terms, solution = _high_precision_terms(inversion)
+
+    assert _terms(inversion) == pytest.approx(terms, rel=1.0e-6, abs=1.0e-5)
+    assert np.asarray(inversion.reconstruction) == pytest.approx(
+        solution, abs=1.0e-5 * np.max(np.abs(solution))
+    )
+
+
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("log_det_method", ["cholesky", "slogdet"])
+def test__several_sources__do_not_depend_on_the_units_of_the_data(
+    log_det_method, positive
+):
+    """
+    Data 1e4 times brighter, with `H` smaller by the square of that, give a source 1e4 times brighter. `log det(F + H)`
+    has one more eigenvalue per source than the pseudo-determinant of `H`, so it differs by `2 log(1e-4)` for each.
+    """
+    terms_list, solution_list = [], []
+
+    for scale in (1.0, 1.0e4):
+        regularization = _regularization_from("AdaptSplit", scale**-0.5)
+        inversion = _sources_inversion(
+            [regularization] * 2,
+            positive=positive,
+            scale=scale,
+            log_det_method=log_det_method,
+        )
+        terms_list.append(_terms(inversion))
+        solution_list.append(inversion.reconstruction / scale)
+
+    assert solution_list[1] == pytest.approx(solution_list[0], rel=1.0e-4, abs=1.0e-6)
+    assert terms_list[1] == pytest.approx(
+        terms_list[0] + [0.0, 4.0 * np.log(1.0e-4)], abs=1.0e-5
+    )
+
+
+def test__level_contrast_matrix_from():
+    rng = np.random.default_rng(4)
+    blocks = ((1, 3), (4, 2), (6, 4))
+
+    # The first two blocks have the same uniform image. That of the third does not overlap it.
+    mapping = np.zeros((12, 10))
+    mapping[:8, 1:4] = rng.dirichlet(np.ones(3), size=8)
+    mapping[:8, 4:6] = rng.dirichlet(np.ones(2), size=8)
+    mapping[8:, 6:] = rng.dirichlet(np.ones(4), size=4)
+
+    matrix = constant_mode.level_contrast_matrix_from(
+        curvature_matrix=100.0 * mapping.T @ mapping, blocks=blocks
+    )
+
+    # The mean value of a block is that of its image.
+    s = np.array([9.0, 1.0, 2.0, 3.0, 4.0, 6.0, 7.0, 7.0, 6.0, 8.0])
+    difference = np.mean(mapping[:8, 1:4] @ s[1:4] - mapping[:8, 4:6] @ s[4:6])
+
+    assert s @ matrix @ s == pytest.approx(
+        constant_mode.LEVEL_CONTRAST_FRACTION * 800.0 * difference**2
+    )
+    assert matrix[1:6, 1:6] @ np.ones(5) == pytest.approx(np.zeros(5), abs=1.0e-22)
+    assert np.all(matrix[0] == 0.0) and np.all(matrix[6:] == 0.0)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__level_contrast_matrix_from__pixels_and_blocks_without_data(backend):
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    # The third pixel of the first block has no data. All of the data of the second block are in one pixel, and the last
+    # block has none.
+    mapping = np.zeros((8, 7))
+    mapping[:, :2] = np.random.default_rng(4).dirichlet(np.ones(2), size=8)
+    mapping[:, 4] = 1.0
+
+    matrix = constant_mode.level_contrast_matrix_from(
+        curvature_matrix=xp.asarray(mapping.T @ mapping),
+        blocks=((0, 3), (3, 2), (5, 2)),
+        xp=xp,
+    )
+    means = np.array([*np.mean(mapping[:, :2], axis=0), 0.0, 0.0, -1.0, 0.0, 0.0])
+
+    assert np.asarray(matrix) == pytest.approx(
+        constant_mode.LEVEL_CONTRAST_FRACTION * 8.0 * np.outer(means, means),
+        abs=1.0e-24,
+    )
+
+
+def test__curvature_matrix_levels_held__only_where_two_levels_are_free():
+    adapt = _regularization_from("AdaptSplit", 1.0)
+    zeroth = _regularization_from("ConstantZeroth", 1.0)
+
+    for regularization_list in ([adapt], [adapt, zeroth]):
+        inversion = _sources_inversion(regularization_list)
+        assert inversion.curvature_matrix_levels_held is inversion.curvature_matrix
+
+    inversion = _sources_inversion([adapt, zeroth, adapt])
+    difference = inversion.curvature_matrix_levels_held - inversion.curvature_matrix
+    changed = np.abs(difference) > 1.0e-14 * np.max(inversion.curvature_matrix)
+
+    assert changed[:PIXELS, 2 * PIXELS :].all()
+    assert not changed[PIXELS : 2 * PIXELS].any()
+
+
+def _lens_sources_inversion(
+    name,
+    coefficient,
+    einstein_radius=0.5,
+    scale=1.0,
+    mesh="rectangular",
+    outside=0,
+    positive=False,
+    xp=np,
+    **kwargs,
+):
+    """
+    Two sources behind an isothermal lens, which deflects the light of the second twice as much as that of the first.
+
+    The pixels on the edge of the rectangular mesh have no data. Nor have the `outside` vertexes added around the Delaunay
+    mesh.
+    """
+    shape_native = (19, 19)
+    mask = aa.Mask2D.circular(shape_native=shape_native, pixel_scales=0.2, radius=1.9)
+    grid = np.asarray(aa.Grid2D.from_mask(mask=mask).array)
+    radii = np.sqrt(np.sum(grid**2, axis=1) + 1.0e-4)[:, None]
+
+    kernel = np.exp(-0.5 * np.sum((np.indices((3, 3)) - 1.0) ** 2, axis=0))
+    noise = np.random.default_rng(1).normal(0.0, 0.1, shape_native)
+
+    dataset = aa.Imaging(
+        data=aa.Array2D(values=scale * (1.0 + noise), mask=mask),
+        noise_map=aa.Array2D.full(
+            fill_value=scale * 0.1, shape_native=shape_native, pixel_scales=0.2
+        ).apply_mask(mask=mask),
+        psf=aa.Convolver(
+            kernel=aa.Array2D.no_mask(values=kernel / np.sum(kernel), pixel_scales=0.2)
+        ),
+        over_sample_size_pixelization=1,
+    )
+    mapper_list = []
+
+    for deflection in (einstein_radius, 2.0 * einstein_radius):
+        source_grid = xp.asarray(grid) * (1.0 - deflection / xp.asarray(radii))
+
+        if mesh == "rectangular":
+            mesh_grid, mesh_object = None, aa.mesh.RectangularRTUAdaptDensity(
+                shape=(6, 6)
+            )
+        else:
+            axis = np.linspace(-1.2, 1.2, 5)
+            vertexes = np.stack(np.meshgrid(axis, axis), axis=-1).reshape(-1, 2)
+            vertexes += np.random.default_rng(2).normal(0.0, 0.05, vertexes.shape)
+            angles = 2.0 * np.pi * (np.arange(outside) + 0.3) / max(outside, 1)
+            circle = 4.0 * np.stack([np.cos(angles), np.sin(angles)], axis=-1)
+
+            mesh_grid = aa.Grid2DIrregular(
+                values=xp.asarray(np.concatenate([1.5 * vertexes, circle]))
+            )
+            mesh_object = aa.mesh.Delaunay(pixels=len(vertexes) + outside)
+
+        interpolator = mesh_object.interpolator_from(
+            source_plane_data_grid=aa.Grid2D(
+                values=source_grid, mask=mask, over_sample_size=1
+            ),
+            source_plane_mesh_grid=mesh_grid,
+            adapt_data=aa.Array2D(values=np.linspace(0.1, 1.0, len(grid)), mask=mask),
+            xp=xp,
+        )
+        mapper_list.append(
+            aa.Mapper(
+                interpolator=interpolator,
+                regularization=_regularization_from(name, coefficient),
+                xp=xp,
+            )
+        )
+
+    kwargs.setdefault("use_edge_zeroed_pixels", False)
+
+    return aa.Inversion(
+        dataset=dataset,
+        linear_obj_list=mapper_list,
+        settings=aa.Settings(use_positive_only_solver=positive, **kwargs),
+        xp=xp,
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize(
+    "name, coefficient, scale, mesh, outside",
+    [
+        ("Adapt", 1.0e-4, 1.0, "rectangular", 0),
+        ("Adapt", 1.0e-4, 1.0, "delaunay", 2),
+        ("AdaptPower", 1.0e-2, 1.0e-7, "delaunay", 8),
+        ("Constant", 1.0e-2, 1.0e-7, "rectangular", 0),
+        ("ConstantSplit", 1.0e-2, 1.0e-7, "delaunay", 8),
+        ("ConstantSplit", 1.0, 1.0, "delaunay", 8),
+    ],
+)
+def test__several_sources__pixels_without_data__match_high_precision(
+    name, coefficient, scale, mesh, outside, backend
+):
+    """
+    A pixel without data is held only by its links in `H`, so it must not take up the difference between the levels.
+    """
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    inversion = _lens_sources_inversion(
+        name, coefficient, scale=scale, mesh=mesh, outside=outside, xp=xp
+    )
+    assert np.sum(np.diag(np.asarray(inversion.curvature_matrix)) == 0.0) >= 20
+
+    terms, _ = _high_precision_terms(inversion)
+
+    assert _terms(inversion) == pytest.approx(terms, rel=1.0e-5, abs=1.0e-5)
+
+
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("name", ["AdaptPower", "ConstantSplit"])
+def test__several_sources__offset_is_the_same_for_every_lens_model(name, positive):
+    """
+    The weights of the mean values change with the lens model, but the constraint on their difference changes the evidence
+    by `log(LEVEL_CONTRAST_FRACTION)` and a constant which depends on the noise alone. Ten times the constraint must
+    therefore change it by `log(10)`.
+    """
+    differences = []
+
+    for einstein_radius in (0.3, 0.5, 0.7):
+        terms = []
+
+        for factor in (1.0, 10.0):
+            with pytest.MonkeyPatch.context() as monkeypatch:
+                monkeypatch.setattr(
+                    constant_mode,
+                    "LEVEL_CONTRAST_FRACTION",
+                    factor * constant_mode.LEVEL_CONTRAST_FRACTION,
+                )
+                terms.append(
+                    _terms(
+                        _lens_sources_inversion(
+                            name,
+                            1.0e-6,
+                            einstein_radius=einstein_radius,
+                            mesh="delaunay",
+                            outside=8,
+                            positive=positive,
+                        )
+                    )
+                )
+        differences.append(terms[1] - terms[0])
+
+    for difference in differences:
+        assert difference == pytest.approx([0.0, np.log(10.0)], abs=1.0e-5)
+
+
+@pytest.mark.parametrize("positive", [False, True])
+def test__several_sources__jax_gradient_of_the_lens_model(positive):
+    """
+    The weights of the mean values depend on the lens model through `F`. The mesh has pixels without data.
+    """
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    def value_from(einstein_radius):
+        inversion = _lens_sources_inversion(
+            "Constant",
+            1.0e-1,
+            einstein_radius=einstein_radius,
+            positive=positive,
+            xp=jnp,
+        )
+        image = sum(
+            jnp.matmul(matrix, values)
+            for matrix, values in zip(
+                inversion.operated_mapping_matrix_list,
+                jnp.split(inversion.reconstruction, 2),
+            )
+        )
+        return (
+            jnp.sum(((inversion.data.array - image) / inversion.noise_map.array) ** 2)
+            + inversion.regularization_term
+            + inversion.log_det_curvature_reg_matrix_term
+            - inversion.log_det_regularization_matrix_term
+        )
+
+    points = jnp.array([0.45, 0.6])
+    _, gradients = jax.jit(jax.vmap(jax.value_and_grad(value_from)))(points)
+    value = jax.jit(value_from)
+
+    for point, gradient in zip(points, gradients):
+        step = 1.0e-4
+        expected = (value(point + step) - value(point - step)) / (2.0 * step)
+
+        assert float(gradient) == pytest.approx(float(expected), rel=1.0e-3)
+
+
+@pytest.mark.parametrize("positive", [False, True])
+def test__several_sources__jax_gradient(positive):
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+
+    def value_from(log_coefficients):
+        inversion = _sources_inversion(
+            [_regularization_from("AdaptSplit", jnp.exp(c)) for c in log_coefficients],
+            positive=positive,
+            xp=jnp,
+        )
+        return (
+            inversion.regularization_term
+            + inversion.log_det_curvature_reg_matrix_term
+            - inversion.log_det_regularization_matrix_term
+        )
+
+    point = jnp.array([0.3, -0.5])
+    gradient = np.asarray(jax.jit(jax.grad(value_from))(point))
+    value = jax.jit(value_from)
+
+    for index in range(2):
+        step = 1.0e-3 * np.eye(2)[index]
+        expected = (value(point + step) - value(point - step)) / 2.0e-3
+        assert gradient[index] == pytest.approx(float(expected), rel=1.0e-3, abs=1.0e-3)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])

@@ -494,6 +494,7 @@ def image_regions_from(
     pix_indexes,
     weight_threshold: float = 0.0,
     min_pixels: int = 1,
+    mask=None,
 ) -> List[ImageRegion]:
     """
     The connected image-plane regions which a group of mesh pixels maps to.
@@ -514,6 +515,9 @@ def image_regions_from(
         Raising it keeps only the data pixels which map dominantly to the source region.
     min_pixels
         Connected image-plane regions with fewer than this many pixels are discarded.
+    mask
+        The `Mask2D` of the data, which gives the regions their coordinates. `None` uses the mask of the mapper's
+        grid, whose origin is not the data's if a fit's `dataset_model` offset the grid.
 
     Returns
     -------
@@ -526,7 +530,7 @@ def image_regions_from(
     weights = mapping_matrix[:, pix_indexes].sum(axis=1)
 
     return image_regions_from_slim_mask(
-        mask=mapper.mask,
+        mask=mapper.mask if mask is None else mask,
         slim_bool=weights > weight_threshold,
         min_pixels=min_pixels,
     )
@@ -700,6 +704,7 @@ def mappings_from(
     weight_threshold: float = 0.0,
     min_pixels: int = 1,
     peak_values: Optional[List[float]] = None,
+    mask=None,
 ) -> List["Mapping"]:
     """
     The `Mapping` objects of one or more groups of mesh pixels.
@@ -718,6 +723,8 @@ def mappings_from(
     peak_values
         The peak reconstructed value of each group, stored on the returned `Mapping` objects. `None`
         leaves every `peak_value` as `None` (the bare-`Mapper` case, which has no reconstruction).
+    mask
+        The `Mask2D` of the data, as `image_regions_from`.
 
     Returns
     -------
@@ -767,6 +774,7 @@ def mappings_from(
                     pix_indexes=group,
                     weight_threshold=weight_threshold,
                     min_pixels=min_pixels,
+                    mask=mask,
                 ),
                 peak_value=None if peak_values is None else float(peak_values[i]),
             )

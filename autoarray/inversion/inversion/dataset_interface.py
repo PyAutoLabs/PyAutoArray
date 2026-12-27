@@ -10,6 +10,8 @@ class DatasetInterface:
         noise_covariance_matrix=None,
         sparse_dirty_image=None,
         data_term=None,
+        real_space_mask=None,
+        dataset_model=None,
     ):
         """
         Generic class which acts as an interface between a dataset and an inversion.
@@ -76,6 +78,13 @@ class DatasetInterface:
             `inversion_interferometer_util.sparse_profile_terms_from` alongside the subtracted
             `sparse_dirty_image`. If `None`, the operator's cached scalar is used. A scalar (traced under
             `jax.jit` when the profile image is).
+        real_space_mask
+            The real-space mask of an interferometer dataset. It is only needed for one without a `transformer` whose
+            `grids` have an offset, which their mask includes. If `None`, the mask of the `transformer` or of the
+            `grids` is used.
+        dataset_model
+            The `DatasetModel` which transformed the `grids` from the frame of the dataset, or `None` if they are not
+            transformed. It is not used by the inversion itself, only to draw the image-plane mesh over its images.
         """
         self.data = data
         self.noise_map = noise_map
@@ -86,6 +95,8 @@ class DatasetInterface:
         self.noise_covariance_matrix = noise_covariance_matrix
         self.sparse_dirty_image = sparse_dirty_image
         self.data_term = data_term
+        self.real_space_mask = real_space_mask
+        self.dataset_model = dataset_model
 
     @property
     def mask(self):

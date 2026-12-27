@@ -1150,7 +1150,13 @@ def _conf_north_arrow() -> bool:
         return True
 
 
-def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
+def draw_north_arrow(
+    ax,
+    extent,
+    origin_imshow: str = "upper",
+    color: str = "w",
+    outline_color: str = "k",
+) -> None:
     """
     Draw a compass, a north (N) and an east (E) arrow, inset from a corner of a north-up image.
 
@@ -1169,6 +1175,12 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
         ``(xmin, xmax, ymin, ymax)`` of the image in data coordinates.
     origin_imshow
         The ``origin`` passed to ``imshow`` (``"upper"`` or ``"lower"``).
+    color
+        The matplotlib colour of the arrows and their labels. The default white is for images; on a panel with a
+        white background pass ``color="k", outline_color="w"``.
+    outline_color
+        The matplotlib colour of the thin outline around the arrows and labels, which should contrast with
+        ``color``.
     """
     import matplotlib.patheffects as path_effects
 
@@ -1193,7 +1205,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
     )
     anchor, north_tip, east_tip, north_label, east_label = points
 
-    outline = [path_effects.withStroke(linewidth=2.5, foreground="k")]
+    outline = [path_effects.withStroke(linewidth=2.5, foreground=outline_color)]
 
     for tip, label_yx, label in (
         (north_tip, north_label, "N"),
@@ -1206,7 +1218,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
             xycoords="data",
             arrowprops=dict(
                 arrowstyle="-|>",
-                color="w",
+                color=color,
                 linewidth=1.5,
                 mutation_scale=12,
                 path_effects=outline,
@@ -1218,7 +1230,7 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
             label_yx[1],
             label_yx[0],
             label,
-            color="w",
+            color=color,
             ha="center",
             va="center",
             fontsize=12,
@@ -1227,6 +1239,217 @@ def draw_north_arrow(ax, extent, origin_imshow: str = "upper") -> None:
             zorder=7,
         )
         text.set_gid(NORTH_ARROW_GID)
+
+
+GRID_TRANSFORM_GID = "grid_transform"
+
+
+def _grid_transform_values_from(dataset_model):
+    """
+    The ``(y, x)`` shift in arc seconds and the anticlockwise turn in degrees (from -180 to 180) of the model on an
+    image whose fit has this ``dataset_model``, the axis it is flipped along (``None`` if it is not) and the words for its
+    scaling (``None`` if it is not scaled): what ``draw_grid_transform`` draws.
+
+    The fit evaluates the model at ``p_ref = R(theta) (p - o)`` for a pixel at ``p``, where ``o`` is ``grid_offset`` and
+    ``R(theta)`` turns anticlockwise by ``theta = grid_rotation_angle`` (see ``DatasetModel``). A point of the model at
+    ``p_ref`` is therefore drawn at ``p = o + R(-theta) p_ref``: the model is shifted by ``+grid_offset`` and turned by
+    ``-grid_rotation_angle``, which is clockwise for a positive angle.
+
+    A ``grid_linear_map`` ``L`` (e.g. of ``DatasetModel.from_wcs``) is part of the map, ``p_ref = R(theta) L (p - o)``.
+    The turn is then that of the rotation nearest to the inverse of ``R(theta) L``. The rest of it is put in words:
+
+    - **A flip**, which a dataset whose FITS rows were not reversed on load has: the model is flipped up-down or
+      left-right, whichever leaves the smaller turn, and then turned.
+    - **A scale or shear** of the model, given as the factor its lengths change by, or the smallest and the largest
+      if this depends on the direction. Factors within 0.001 of 1, which cannot be seen, are left out.
+
+    A turn of the map below 0.001 radians (0.06 degrees) is left out for the same reason, unless there is also a
+    ``grid_rotation_angle``.
+    """
+    shift = np.array([float(value) for value in dataset_model.grid_offset])
+    turn = -float(dataset_model.grid_rotation_angle)
+    flip, scale = None, None
+
+    if dataset_model.grid_linear_map is not None:
+        # R(theta) L in (x, y) order. Reversing the order of both axes of the (y, x) matrix L does this.
+        cos, sin = np.cos(np.deg2rad(-turn)), np.sin(np.deg2rad(-turn))
+        linear_map = np.asarray(dataset_model.grid_linear_map, dtype=float)
+        matrix = np.array([[cos, -sin], [sin, cos]]) @ linear_map[::-1, ::-1]
+        (a, b), (c, d) = matrix
+
+        # Every 2x2 matrix is a rotation by one angle times `similar`, plus a reflection times `mirrored`.
+        similar = 0.5 * np.hypot(a + d, c - b)
+        mirrored = 0.5 * np.hypot(a - d, b + c)
+
+        if similar >= mirrored:
+            turn = -np.rad2deg(np.arctan2(c - b, a + d))
+        else:
+            # The reflection is an up-down flip and then this turn, and is its own inverse.
+            turn = np.rad2deg(np.arctan2(b + c, a - d))
+            if abs(turn) <= 90.0:
+                flip = "up-down"
+            else:
+                flip = "left-right"
+                turn += 180.0
+
+        # The lengths of the model change by the inverse of the singular values of the matrix.
+        factors = 1.0 / np.array([similar + mirrored, abs(similar - mirrored)])
+
+        if np.any(np.abs(factors - 1.0) > 1.0e-3):
+            smallest, largest = factors
+            if largest - smallest <= 1.0e-3:
+                scale = f"scaled by {smallest:.4g}"
+            else:
+                scale = f"stretched {smallest:.4g} to {largest:.4g}"
+
+        # The WCS of an exposure which is not rolled still gives a turn, of 1.0e-4 to 1.0e-2 degrees. One that moves
+        # nothing by more than 0.001 of its distance from the centre cannot be seen. If a rotation was set or fitted, only
+        # rounding error is left out.
+        turn = 180.0 - (180.0 - turn) % 360.0
+        smallest_turn = (
+            1.0e-8 if dataset_model.grid_rotation_angle else np.rad2deg(1.0e-3)
+        )
+        if abs(turn) < smallest_turn:
+            turn = 0.0
+
+    # Adding 0.0 makes a negative zero positive.
+    return shift + 0.0, 180.0 - (180.0 - turn) % 360.0 + 0.0, flip, scale
+
+
+def draw_grid_transform(ax, extent, dataset_model, origin_imshow: str = "upper") -> None:
+    """
+    Draw how far the model is shifted and turned on the image of a dataset by the ``grid_offset`` and
+    ``grid_rotation_angle`` of a fit's ``dataset_model``, in the top corners of the image.
+
+    - **Shift** (top left): an arrow pointing the way the model moves on the image, relative to where it would be drawn
+      without the ``dataset_model``, and its (y, x) in arc seconds. This is ``+grid_offset``: a galaxy with a ``centre``
+      of (0.0, 0.0) is drawn at ``grid_offset``.
+    - **Rotation** (top right): a dashed line, a solid line turned from it the way the model turns on the image, an arrow
+      between them, and the angle. A positive ``grid_rotation_angle`` turns the model clockwise, because the fit turns
+      the dataset's coordinates anticlockwise.
+
+    See ``_grid_transform_values_from`` for the signs. The rotation includes that of a ``grid_linear_map``. If the map
+    also flips, scales or shears the model, the label says so.
+
+    Offsets and rotations are often too small to see at their true size. An arrow which would be shorter than 0.06 of
+    the image or longer than 0.18 of it is drawn with a length of 0.12, and an angle below 20 degrees is drawn as 30
+    degrees. The label then says "not to scale". It always gives the true value.
+
+    A shift or rotation of zero is not drawn, so nothing is drawn for the default ``DatasetModel``. Under
+    ``imshow_origin: lower`` the raster is reflected, and so are the marks: they, and the word "clockwise" or
+    "anticlockwise", always show the way the model moves in the figure. Every artist is tagged ``gid="grid_transform"`` (``GRID_TRANSFORM_GID``).
+
+    Parameters
+    ----------
+    ax
+        The matplotlib ``Axes`` the image is drawn on.
+    extent
+        ``(xmin, xmax, ymin, ymax)`` of the image in data coordinates.
+    dataset_model
+        The ``DatasetModel`` of the fit.
+    origin_imshow
+        The ``origin`` passed to ``imshow`` (``"upper"`` or ``"lower"``).
+    """
+    import matplotlib.patheffects as path_effects
+
+    shift, turn, flip, scale = _grid_transform_values_from(dataset_model)
+    size = min(abs(extent[1] - extent[0]), abs(extent[3] - extent[2]))
+
+    if size <= 0 or not (np.any(shift) or turn or flip or scale):
+        return
+
+    xmin, xmax, _, ymax = extent
+    reflected = origin_imshow == "lower"
+
+    def _draw_line(points, arrow=False, **kwargs):
+        style = dict(color="w", linewidth=1.8, path_effects=outline, zorder=7, **kwargs)
+        if arrow:
+            artist = ax.annotate(
+                "",
+                xy=points[1],
+                xytext=points[0],
+                arrowprops=dict(
+                    arrowstyle="-|>", mutation_scale=14, shrinkA=0, shrinkB=0, **style
+                ),
+            )
+        else:
+            (artist,) = ax.plot(*np.transpose(points), **style)
+        artist.set_gid(GRID_TRANSFORM_GID)
+
+    def _draw_label(lines, x, ha):
+        ax.text(
+            x,
+            ymax - 0.02 * size,
+            "\n".join(lines),
+            color="w",
+            ha=ha,
+            va="top",
+            fontsize=fontsize,
+            fontweight="bold",
+            linespacing=1.15,
+            path_effects=outline,
+            zorder=7,
+        ).set_gid(GRID_TRANSFORM_GID)
+
+    outline = [path_effects.withStroke(linewidth=3.0, foreground="k")]
+
+    # Both labels fit side by side in a panel of any size.
+    width = ax.get_position().width * ax.get_figure().get_figwidth() * 72.0
+    fontsize = float(np.clip(0.03 * width, 5.0, 14.0))
+
+    if np.any(shift):
+        # The way the arrow points in the figure, as (x, y).
+        arrow = np.array([shift[1], -shift[0] if reflected else shift[0]])
+        length = np.hypot(*arrow)
+        to_scale = 0.06 * size <= length <= 0.18 * size
+        if not to_scale:
+            arrow = arrow * (0.12 * size / length)
+
+        centre = np.array([xmin + 0.11 * size, ymax - 0.22 * size])
+        _draw_line([centre - 0.5 * arrow, centre + 0.5 * arrow], arrow=True)
+
+        value = ", ".join(f"{v:+.3g}\u2033".replace("-", "\u2212") for v in shift)
+        label = ["Model shift (y, x)", f"({value})"]
+        _draw_label(
+            label if to_scale else label + ["not to scale"], xmin + 0.02 * size, "left"
+        )
+
+    if turn:
+        # Anticlockwise in the figure.
+        drawn = -turn if reflected else turn
+        to_scale = abs(drawn) >= 20.0
+        direction = "anticlockwise" if drawn > 0.0 else "clockwise"
+        angle = drawn if to_scale else np.copysign(30.0, drawn)
+
+        changes = [f"after {flip} flip"] if flip else []
+        changes += [scale] if scale else []
+
+        # Below the label, which has a line more for each of `changes`.
+        vertex = np.array(
+            [xmax - 0.11 * size, ymax - (0.28 + 0.045 * len(changes)) * size]
+        )
+
+        def _point(radius, degrees):
+            """At an anticlockwise angle from the line which points up."""
+            radians = np.deg2rad(degrees)
+            return vertex + radius * size * np.array([-np.sin(radians), np.cos(radians)])
+
+        arc = [_point(0.09, value) for value in np.linspace(0.0, angle, 25)]
+        _draw_line([vertex, _point(0.13, 0.0)], linestyle=(0, (2, 1.5)))
+        _draw_line([vertex, _point(0.13, angle)])
+        _draw_line(arc[:-6])
+        _draw_line([arc[-7], arc[-1]], arrow=True)
+
+        label = ["Model rotation", f"{abs(turn):.3g}\u00b0 {direction}"]
+        label += changes
+        _draw_label(
+            label if to_scale else label + ["not to scale"], xmax - 0.02 * size, "right"
+        )
+
+    elif flip or scale:
+        label = ["Model flipped", flip] if flip else ["Model"]
+        label += [scale] if scale else []
+        _draw_label(label, xmax - 0.02 * size, "right")
 
 
 def _vector_yx_for_origin(vector_yx, extent, origin_imshow):

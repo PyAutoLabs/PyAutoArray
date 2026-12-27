@@ -45,6 +45,10 @@ by the links to them, which are large numbers, and as the reference it would bri
 The change of variables still has determinant one (in absolute value), and the entries of `F` for `d_k` are formed from
 differences which are taken before they are summed.
 
+If neither `F` nor `H` constrains `d_k`, accurate variables are not enough: `F + H` is singular. This is the normal case
+for two sources with no zeroth-order regularization, because every mapper maps a uniform source to a uniform image. A
+weak constraint on the differences between the levels is therefore added to `F` (`level_contrast_matrix_from`).
+
 A block is described by `(offset, params)`: the index of its first parameter and its number of parameters. Blocks and
 their sizes are Python integers and the levels are only used as indexes, so all functions may be called inside `jax.jit`.
 """
@@ -66,6 +70,17 @@ The most regularized pixel leaves an error in `log det(F + H)` of about `eps` di
 threshold it is about 2e-9. It is larger if pixels without data are joined to the others by links much weaker than their
 own: 4e-6 for a chain of 60 such pixels with links 1000 times weaker. Below the threshold the rounding error of `H`,
 which is the reason to choose the most regularized pixel, is at most about 2e-23 of the constraint.
+"""
+
+
+LEVEL_CONTRAST_FRACTION = 1.0e-10
+"""
+The strength of the constraint on the difference between the levels of two blocks, relative to the constraint of the data
+on what they have in common (`level_contrast_matrix_from`).
+
+The rounding error of `F` is about 1e-16 of the same quantity, so it changes the evidence by about 1e-6. The constraint
+itself lowers the log evidence by half this fraction of the squared signal-to-noise of a uniform source as bright as the
+difference between the mean values of the two sources: 0.005 for a signal-to-noise of 1e4.
 """
 
 
@@ -217,6 +232,68 @@ def levels_from(
             xp.stack([xp.sum(row_sums[o : o + params]) for o, params in blocks])
         ),
     )
+
+
+def level_contrast_matrix_from(
+    curvature_matrix: np.ndarray, blocks: Blocks, xp=np
+) -> np.ndarray:
+    """
+    Returns the matrix `K` of a weak constraint on the differences between the mean values `c_k` of the blocks,
+
+        s^T K s = sum_(j < k) w_jk (c_j - c_k)^2,    w_jk = LEVEL_CONTRAST_FRACTION * max(1_j^T F 1_k, 0)
+
+    which is added to `F` when two or more blocks have a regularization with a constant null mode (e.g. the two sources of
+    a double source plane lens). Uniform sources give the same image whichever block reconstructs them, so if one rises
+    while the other falls neither `F` nor `H` changes, and `F + H` is singular without `K`.
+
+    The strength comes from `F`, so it does not depend on the units of the data or on the regularization coefficients.
+    `1_j^T F 1_k` is the overlap of the images of the two uniform sources, weighted by the noise. If both cover all of the
+    data it depends on the mask, noise and PSF alone, so `K` changes the evidence by the same amount for every lens model.
+    If they do not overlap (e.g. they are in different wavebands of a joint inversion), the data constrain both levels and
+    `K` is zero.
+
+    The overall level of the blocks and the shape of each are not constrained, and neither is `log det H` changed.
+
+    The mean values are weighted by how strongly the data constrain every pixel, `u_k = F_kk 1_k / (1_k^T F_kk 1_k)`. A
+    pixel without data then has no weight. In an unweighted mean it would take up the difference between the levels, which
+    would be held only by the links of that pixel in `H`: less than the rounding error of `F` at small coefficients.
+
+    The weights change with the lens model, but do not enter the evidence. As `(F + H) v = 0` for every `v` which raises
+    some levels and lowers others, `det(F + H + K)` is the product of the non-zero eigenvalues of `F + H` and of `v^T K v`
+    for these `v` alone. Their means are the changes of the levels whatever the weights, because each `u_k` sums to one. In
+    the solution `K` only makes the means equal, by adding such a `v`, which changes neither the image nor `s^T H s`.
+    """
+    inside = np.zeros((curvature_matrix.shape[0], len(blocks)))
+
+    for k, (offset, params) in enumerate(blocks):
+        inside[offset : offset + params, k] = 1.0
+
+    images = xp.matmul(curvature_matrix, inside)
+    overlaps = xp.matmul(inside.T, images)
+    weights = (
+        LEVEL_CONTRAST_FRACTION
+        * xp.maximum(overlaps, 0.0)
+        * (1.0 - np.eye(len(blocks)))
+    )
+    contrasts = xp.diag(xp.sum(weights, axis=1)) - weights
+
+    # A PSF with negative values can make an entry negative. A block without data has zero overlap with the others.
+    means = xp.maximum(inside * images, 0.0)
+    totals = xp.sum(means, axis=0)
+    means = means / xp.where(totals > 0.0, totals, 1.0)
+
+    return xp.matmul(means, xp.matmul(contrasts, means.T))
+
+
+def null_vector_from(row_sums: np.ndarray, xp=np) -> np.ndarray:
+    """
+    Returns the null vector of the `H` of a block, given the row sums of a scheme which has one: `1.0` for every pixel in it
+    and `0.0` for the others.
+
+    Every pixel has the same row sum, normally zero, except for a pixel with no neighbors: it is penalized on its own, so
+    its row sum is larger and it is not in the null vector.
+    """
+    return xp.where(row_sums == xp.min(row_sums), 1.0, 0.0)
 
 
 def separated_matrix_from(

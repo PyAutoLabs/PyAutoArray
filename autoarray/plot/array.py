@@ -26,6 +26,7 @@ from autoarray.plot.utils import (
     plot_regions,
     draw_north_arrow,
     _conf_north_arrow,
+    draw_grid_transform,
 )
 
 from autoarray.structures.arrays.orientation import SKY_FRAME_NORTH_UP
@@ -70,6 +71,7 @@ def plot_array(
     arcsec_after_decimal: Optional[bool] = None,
     north_arrow: bool = False,
     sky_frame: Optional[str] = None,
+    dataset_model=None,
     # --- figure control (used only when ax is None) -----------------------------
     figsize: Optional[Tuple[int, int]] = None,
     output_path: Optional[str] = None,
@@ -156,6 +158,9 @@ def plot_array(
         The sky frame of ``array``. ``None`` (the default) reads it from the array
         (``orientation.sky_frame_from``: its header's frame, else its mask's). Pass it for a plain ``ndarray``,
         which carries no frame.
+    dataset_model
+        The ``DatasetModel`` of a fit, for a plot of its model image. If it has a grid offset or rotation, how far the
+        model is shifted and turned on the image is drawn in its top corners (see ``draw_grid_transform``).
     figsize
         Figure size in inches.
     output_path
@@ -398,6 +403,9 @@ def plot_array(
         and _conf_north_arrow()
     ):
         draw_north_arrow(ax, extent, origin_imshow)
+
+    if dataset_model is not None and extent is not None:
+        draw_grid_transform(ax, extent, dataset_model, origin_imshow)
 
     # --- labels / ticks --------------------------------------------------------
     apply_labels(

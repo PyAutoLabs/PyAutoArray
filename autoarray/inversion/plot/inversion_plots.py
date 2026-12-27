@@ -101,6 +101,9 @@ def subplot_of_mapper(
     """
     mapper = inversion.cls_list_from(cls=Mapper)[mapper_index]
 
+    # If a fit's `dataset_model` transformed the grids, the image-plane mesh is not in the frame of the images.
+    dataset_model = getattr(inversion.dataset, "dataset_model", None)
+
     _pf = (lambda t: f"{title_prefix.rstrip()} {t}") if title_prefix else (lambda t: t)
 
     fig, axes = subplots(3, 4, figsize=conf_subplot_figsize(3, 4))
@@ -164,6 +167,13 @@ def subplot_of_mapper(
             array = inversion.mapped_reconstructed_data_dict[mapper]
         return array
 
+    def _image_plane_mesh_grid():
+        if mapper.image_plane_mesh_grid is None or dataset_model is None:
+            return numpy_grid(mapper.image_plane_mesh_grid)
+        return dataset_model.coordinates_in_dataset_frame_from(
+            mapper.image_plane_mesh_grid
+        )
+
     try:
         plot_array(
             _recon_array(),
@@ -191,7 +201,7 @@ def subplot_of_mapper(
             title=_pf("Mesh Pixel Grid Overlaid"),
             colormap=colormap,
             use_log10=use_log10,
-            grid=numpy_grid(mapper.image_plane_mesh_grid),
+            grid=_image_plane_mesh_grid(),
             positions=positions,
             lines=lines,
         )
@@ -266,9 +276,7 @@ def subplot_of_mapper(
 
     # panel 8: sub pixels per image pixels
     try:
-        sub_size = Array2D(
-            values=mapper.over_sampler.sub_size, mask=inversion.dataset.mask
-        )
+        sub_size = Array2D(values=mapper.over_sampler.sub_size, mask=inversion.mask)
         plot_array(
             sub_size,
             ax=axes[8],
@@ -282,7 +290,9 @@ def subplot_of_mapper(
     # panel 9: mesh pixels per image pixels
     try:
         plot_array(
-            mapper.mesh_pixels_per_image_pixels,
+            mapper.mesh_pixels_per_image_pixels_from(
+                mask=inversion.mask, dataset_model=dataset_model
+            ),
             ax=axes[9],
             title=_pf("Mesh Pixels Per Image Pixels"),
             colormap=colormap,

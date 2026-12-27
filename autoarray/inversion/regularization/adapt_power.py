@@ -78,9 +78,9 @@ class AdaptPower(Adapt):
             samples it.
         jitter
             A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing
-            unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
-            versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
-            evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
+            unless the matrix would be singular without it: if a coefficient is exactly zero, or for a pixel with no
+            neighbors (see ``jitter_from``). Earlier versions always added ``1.0e-8``, which exceeds the smoothness
+            terms at small coefficients and made the evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         """
         super().__init__(
             inner_coefficient=inner_coefficient,

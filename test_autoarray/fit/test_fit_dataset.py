@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 import autoarray as aa
@@ -173,3 +174,46 @@ def test__grids__with_grid_rotation_angle_zero__matches_subtracted_from(
     # angle=0 is identity rotation, so the result must equal the offset-only path.
     assert fit_rotated.grids.lp[0] == pytest.approx((0.0, -3.0), 1.0e-4)
     assert fit_rotated.grids.pixelization[0] == pytest.approx((0.0, -3.0), 1.0e-4)
+
+def _fit_with_offset_from(dataset):
+    return aa.m.MockFitImaging(
+        dataset=dataset, dataset_model=aa.DatasetModel(grid_offset=(0.6, -0.4))
+    )
+
+
+def test__image_in_dataset_frame_from__image_of_transformed_grid__on_mask_of_dataset(
+    masked_imaging_7x7,
+):
+    fit = _fit_with_offset_from(masked_imaging_7x7)
+    values = np.arange(9.0)
+    image = aa.Array2D(values=values, mask=fit.grids.lp.mask)
+    assert image.mask.origin == pytest.approx((-0.6, 0.4))
+
+    image_in_dataset_frame = fit.image_in_dataset_frame_from(image)
+
+    assert image_in_dataset_frame.mask is masked_imaging_7x7.mask
+    assert np.array_equal(image_in_dataset_frame.array, values)
+
+    # The input is not changed.
+    assert image.mask is fit.grids.lp.mask
+
+
+def test__image_in_dataset_frame_from__unmasked_image__keeps_its_pixels(
+    masked_imaging_7x7,
+):
+    fit = _fit_with_offset_from(masked_imaging_7x7)
+    values = np.arange(49.0).reshape(7, 7)
+    image = aa.Array2D.no_mask(values=values, pixel_scales=1.0, origin=(-0.6, 0.4))
+
+    image = fit.image_in_dataset_frame_from(image)
+
+    assert image.mask.origin == (0.0, 0.0)
+    assert np.array_equal(image.native.array, values)
+
+
+def test__image_in_dataset_frame_from__visibilities__returned_as_they_are(
+    masked_imaging_7x7, visibilities_7
+):
+    fit = _fit_with_offset_from(masked_imaging_7x7)
+
+    assert fit.image_in_dataset_frame_from(visibilities_7) is visibilities_7

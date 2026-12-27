@@ -70,6 +70,7 @@ def subplot_fit_imaging(
         fit.model_data,
         ax=axes[2],
         title="Model Image",
+        dataset_model=fit.dataset_model,
         colormap=colormap,
         use_log10=use_log10,
         grid=grid,

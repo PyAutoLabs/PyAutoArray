@@ -1,0 +1,371 @@
+"""
+The `jitter` of the `Constant` and `Adapt` schemes, which add nothing to the diagonal of the regularization matrix `H` by
+default.
+
+Earlier versions always added `1e-8`, which exceeds the links between pixels at small coefficients. `log det H`, and with it
+the Bayesian evidence, was then set by the jitter: wrong by up to thousands at the lower limit of the default priors.
+"""
+
+import pickle
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+import autoarray as aa
+
+from autoarray import fixtures
+from autoarray.inversion.inversion.dataset_interface import DatasetInterface
+
+PIXELS = 25
+
+NAMES = [
+    "Constant",
+    "ConstantSplit",
+    "Adapt",
+    "AdaptPower",
+    "AdaptSplit",
+    "AdaptSplitPower",
+    "AdaptSplitZeroth",
+    "AdaptSplitZerothPower",
+]
+
+
+# The schemes whose matrix is built from the neighbors of the mesh.
+NEIGHBOR_NAMES = ["Constant", "Adapt", "AdaptPower"]
+
+
+def _xp_from(backend):
+    return np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+
+def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs):
+    if name.startswith("Constant"):
+        return getattr(aa.reg, name)(coefficient=coefficient, **kwargs)
+
+    if "Zeroth" in name:
+        kwargs.update(zeroth_coefficient=zeroth_coefficient, zeroth_signal_scale=0.3)
+
+    return getattr(aa.reg, name)(
+        inner_coefficient=0.3 * coefficient,
+        outer_coefficient=coefficient,
+        signal_scale=0.4,
+        **kwargs,
+    )
+
+
+def _inversion(
+    regularization, xp=np, positive=False, coincident=(), sources=1, scale=1.0
+):
+    """
+    `sources` mappers with the same mesh, and a data and noise map multiplied by `scale`.
+
+    The vertexes `coincident` are repeated at the end of the mesh. A triangulation leaves out all but one of the vertexes
+    at the same position, which then have no neighbors.
+    """
+    axis = np.linspace(-1.6, 1.6, 5)
+    lattice = np.stack(np.meshgrid(axis, axis, indexing="ij"), axis=-1).reshape(-1, 2)
+    lattice += np.random.default_rng(2).normal(0.0, 0.05, lattice.shape)
+    lattice = np.concatenate([lattice, lattice[list(coincident)]])
+    dataset = fixtures.make_masked_imaging_7x7()
+
+    interpolator = aa.mesh.Delaunay(pixels=len(lattice)).interpolator_from(
+        source_plane_data_grid=fixtures.make_grid_2d_sub_2_7x7(),
+        source_plane_mesh_grid=aa.Grid2DIrregular(values=xp.asarray(lattice)),
+        adapt_data=aa.Array2D(values=np.linspace(0.1, 1.0, 9), mask=dataset.mask),
+        xp=xp,
+    )
+
+    return aa.Inversion(
+        dataset=DatasetInterface(
+            data=scale * dataset.data,
+            noise_map=scale * dataset.noise_map,
+            grids=dataset.grids,
+            psf=dataset.psf,
+        ),
+        linear_obj_list=[
+            aa.Mapper(interpolator=interpolator, regularization=regularization, xp=xp)
+            for _ in range(sources)
+        ],
+        settings=aa.Settings(
+            use_positive_only_solver=positive, use_edge_zeroed_pixels=False
+        ),
+        xp=xp,
+    )
+
+
+def _exact_log_det(regularization_matrix, row_sums, null_mode):
+    """
+    The `log det H` in exact arithmetic of the matrix with these off-diagonal entries and row sums. For a null mode it is the
+    pseudo-determinant.
+    """
+    n = regularization_matrix.shape[0]
+    a = [[Fraction(float(x)) for x in row] for row in regularization_matrix]
+
+    for i in range(n):
+        a[i][i] = Fraction(float(row_sums[i])) - sum(a[i][:i] + a[i][i + 1 :])
+
+    if null_mode:
+        a = [row[1:] for row in a[1:]]
+
+    log_det = float(np.log(n)) if null_mode else 0.0
+
+    for k in range(len(a)):
+        log_det += float(np.log(float(a[k][k])))
+        for i in range(k + 1, len(a)):
+            factor = a[i][k] / a[k][k]
+            a[i] = [x - factor * y for x, y in zip(a[i], a[k])]
+
+    return log_det
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("coefficient", [1.0e-6, 1.0e-2, 1.0])
+@pytest.mark.parametrize("name", NAMES)
+def test__log_det_regularization_matrix__is_that_without_jitter(
+    name, coefficient, backend
+):
+    regularization = _regularization_from(name, coefficient)
+    inversion = _inversion(regularization, xp=_xp_from(backend))
+
+    row_sums = np.zeros(PIXELS)
+
+    if "Zeroth" in name:
+        row_sums = (
+            np.asarray(
+                aa.reg.BrightnessZeroth(
+                    coefficient=1.0e-6, signal_scale=0.3
+                ).regularization_weights_from(
+                    linear_obj=inversion.linear_obj_list[0], xp=_xp_from(backend)
+                )
+            )
+            ** 2.0
+        )
+
+    exact = _exact_log_det(
+        np.asarray(inversion.regularization_matrix),
+        row_sums,
+        null_mode=regularization.has_constant_null_mode,
+    )
+
+    assert float(inversion.log_det_regularization_matrix_term) == pytest.approx(
+        exact, abs=1.0e-2
+    )
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test__jitter__is_added_to_the_diagonal_and_the_row_sums(name):
+    inversion = _inversion(_regularization_from(name, 1.0))
+    inversion_jitter = _inversion(_regularization_from(name, 1.0, jitter=1.0e-3))
+
+    assert inversion_jitter.regularization_matrix == pytest.approx(
+        inversion.regularization_matrix + 1.0e-3 * np.eye(PIXELS), abs=1.0e-12
+    )
+    assert inversion_jitter.regularization_row_sums == pytest.approx(
+        inversion.regularization_row_sums + 1.0e-3, abs=1.0e-15
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize(
+    "name, coefficient, zeroth_coefficient",
+    [(name, 0.0, 1.0) for name in NAMES]
+    + [("AdaptSplitZeroth", 1.0, 0.0), ("AdaptSplitZerothPower", 1.0, 0.0)],
+)
+def test__zero_coefficient__keeps_the_jitter_of_earlier_versions(
+    name, coefficient, zeroth_coefficient, backend
+):
+    """
+    The regularization matrix is singular without a jitter if a coefficient is zero.
+    """
+    xp = _xp_from(backend)
+
+    inversion, inversion_jitter = (
+        _inversion(
+            _regularization_from(name, coefficient, zeroth_coefficient, jitter=jitter),
+            xp=xp,
+        )
+        for jitter in (None, 1.0e-8)
+    )
+
+    log_det = float(inversion.log_det_regularization_matrix_term)
+
+    assert np.isfinite(log_det)
+    assert log_det == float(inversion_jitter.log_det_regularization_matrix_term)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test__pickled_by_an_earlier_version__keeps_its_jitter(name):
+    regularization = _regularization_from(name, 1.0e-2)
+    del regularization.jitter
+
+    regularization = pickle.loads(pickle.dumps(regularization))
+
+    assert (
+        _inversion(regularization).regularization_matrix
+        == _inversion(
+            _regularization_from(name, 1.0e-2, jitter=1.0e-8)
+        ).regularization_matrix
+    ).all()
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("coefficient", [1.0e-2, 1.0, 1.0e6])
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__do_not_change_the_evidence(
+    name, coefficient, positive, backend
+):
+    """
+    No data maps to these vertexes, which the triangulation leaves out, so every term is that of the mesh without them.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, coefficient)
+
+    expected = _inversion(regularization, xp=xp, positive=positive)
+    inversion = _inversion(
+        regularization, xp=xp, positive=positive, coincident=[3, 12, 12]
+    )
+
+    without_neighbors = inversion.linear_obj_list[0].neighbors.sizes == 0
+    assert np.sum(without_neighbors) == 3
+
+    matrix = np.asarray(inversion.regularization_matrix)
+    row_sums = np.asarray(inversion.regularization_row_sums)
+
+    assert np.count_nonzero(matrix[without_neighbors]) == 3
+    assert np.diag(matrix)[without_neighbors] == pytest.approx(
+        row_sums[without_neighbors]
+    )
+    assert np.all(row_sums[~without_neighbors] == 0.0)
+
+    for term in ("log_det_curvature_reg_matrix_term", "regularization_term"):
+        assert np.isfinite(float(getattr(inversion, term)))
+
+    assert float(inversion.log_det_curvature_reg_matrix_term) - float(
+        inversion.log_det_regularization_matrix_term
+    ) == pytest.approx(
+        float(expected.log_det_curvature_reg_matrix_term)
+        - float(expected.log_det_regularization_matrix_term),
+        abs=1.0e-7,
+    )
+    assert float(inversion.regularization_term) == pytest.approx(
+        float(expected.regularization_term), rel=1.0e-6, abs=1.0e-9
+    )
+
+    # The interior-point solver of the JAX path leaves a small value where nearly nothing constrains one.
+    if not (positive and backend == "jax"):
+        assert np.asarray(inversion.reconstruction)[without_neighbors] == pytest.approx(
+            np.zeros(3), abs=1.0e-9
+        )
+
+
+def _evidence_terms(inversion):
+    return (
+        inversion.regularization_term
+        + inversion.log_det_curvature_reg_matrix_term
+        - inversion.log_det_regularization_matrix_term
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("scale", [1.0, 1.0e-7])
+@pytest.mark.parametrize("sources", [2, 3])
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__several_sources(name, sources, scale, backend):
+    """
+    They have no part in the difference between the levels of the sources, which is held because neither the data nor the
+    regularization constrain it.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, 1.0 / scale**0.5)
+    kwargs = {"xp": xp, "sources": sources, "scale": scale}
+
+    expected = _inversion(regularization, **kwargs)
+    inversion = _inversion(regularization, coincident=[3, 12, 12], **kwargs)
+
+    assert float(_evidence_terms(inversion)) == pytest.approx(
+        float(_evidence_terms(expected)), abs=1.0e-4
+    )
+
+
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__several_sources__jax_transformations(name):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    def terms_function_from(coincident):
+        # The neighbors of a triangulation are computed with SciPy, so the mappers are made outside of the traced function.
+        inversion = _inversion(
+            _regularization_from(name, 1.0), xp=jnp, sources=2, coincident=coincident
+        )
+        _evidence_terms(inversion)
+
+        def terms_from(log_coefficient):
+            regularization = _regularization_from(name, jnp.exp(log_coefficient))
+
+            return _evidence_terms(
+                aa.Inversion(
+                    dataset=inversion.dataset,
+                    linear_obj_list=[
+                        aa.Mapper(
+                            interpolator=mapper.interpolator,
+                            regularization=regularization,
+                            xp=jnp,
+                        )
+                        for mapper in inversion.linear_obj_list
+                    ],
+                    settings=inversion.settings,
+                    xp=jnp,
+                )
+            )
+
+        return jax.jit(jax.vmap(jax.value_and_grad(terms_from)))
+
+    points = jnp.array([-0.5, 0.3])
+
+    expected, values = (
+        np.asarray(terms_function_from(coincident)(points))
+        for coincident in ((), (3, 12, 12))
+    )
+
+    # The values and their gradients.
+    assert values == pytest.approx(expected, abs=1.0e-4)
+    assert np.all(np.abs(values) > 1.0e-3)
+
+
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__small_coefficient(name):
+    """
+    The value of these pixels must stay below the entries of the others, which a fixed `1e-8` does not.
+    """
+    regularization = _regularization_from(name, 1.0e-6)
+
+    expected = _inversion(regularization)
+    inversion = _inversion(regularization, coincident=[3, 12, 12])
+
+    value = np.max(inversion.regularization_row_sums)
+
+    assert 0.0 < value < np.min(np.diag(expected.regularization_matrix))
+    assert inversion.log_det_regularization_matrix_term == pytest.approx(
+        expected.log_det_regularization_matrix_term + 3.0 * np.log(value), abs=1.0e-9
+    )
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test__jax_gradient_of_log_det__matches_finite_difference(name):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    def log_det_from(log_coefficient):
+        return _inversion(
+            _regularization_from(name, jnp.exp(log_coefficient)), xp=jnp
+        ).log_det_regularization_matrix_term
+
+    x = float(np.log(1.0e-3))
+    step = 1.0e-3
+
+    gradient = float(jax.grad(log_det_from)(x))
+    difference = float(log_det_from(x + step) - log_det_from(x - step)) / (2.0 * step)
+
+    assert gradient == pytest.approx(difference, rel=1.0e-4)
