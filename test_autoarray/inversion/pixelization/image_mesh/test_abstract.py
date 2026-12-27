@@ -42,6 +42,22 @@ def test__mesh_pixels_per_image_pixels_from(mask, mesh_grid, image_mesh):
     )
 
 
+def test__mesh_pixels_per_image_pixels_from__points_beyond_the_array_are_not_counted(
+    mask, image_mesh
+):
+    mesh_grid = aa.Grid2DIrregular(
+        values=[(0.0, 0.0), (1.4, 0.0), (1.6, 0.0), (-1.6, 0.0), (0.0, 1.6), (3.0, 0.0)]
+    )
+
+    mesh_pixels_per_image_pixels = image_mesh.mesh_pixels_per_image_pixels_from(
+        mask=mask, mesh_grid=mesh_grid
+    )
+
+    assert mesh_pixels_per_image_pixels.native == pytest.approx(
+        np.array([[0, 1, 0], [0, 1, 0], [0, 0, 0]]), 1.0e-4
+    )
+
+
 def test__append_with_circle_edge_points():
 
     image_plane_mesh_grid = aa.Grid2DIrregular(

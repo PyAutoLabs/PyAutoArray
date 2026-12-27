@@ -710,14 +710,20 @@ def grid_pixels_in_mask_pixels_from(
 
     Returns
     -------
-    An array containing the integer number of image-mesh pixels that fall without each of the data's mask.
+    An array containing the integer number of image-mesh pixels that fall without each of the data's mask. Points
+    beyond the edge of the array (e.g. the ``edge_pixels`` of an image mesh if its mask reaches the edge) are in no
+    pixel, so they are not counted.
     """
-    grid_pixel_centres = geometry_util.grid_pixel_centres_2d_slim_from(
+    grid_pixels = geometry_util.grid_pixels_2d_slim_from(
         grid_scaled_2d_slim=grid,
         shape_native=shape_native,
         pixel_scales=pixel_scales,
         origin=origin,
-    ).astype("int")
+    )
+
+    inside = np.all((grid_pixels >= 0) & (grid_pixels < np.array(shape_native)), axis=1)
+
+    grid_pixel_centres = grid_pixels[inside].astype("int")
 
     mesh_pixels_per_image_pixel = np.zeros(shape=shape_native)
 
