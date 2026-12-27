@@ -54,8 +54,12 @@ def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs)
     )
 
 
-def _inversion(regularization, xp=np, positive=False, coincident=()):
+def _inversion(
+    regularization, xp=np, positive=False, coincident=(), sources=1, scale=1.0
+):
     """
+    `sources` mappers with the same mesh, and a data and noise map multiplied by `scale`.
+
     The vertexes `coincident` are repeated at the end of the mesh. A triangulation leaves out all but one of the vertexes
     at the same position, which then have no neighbors.
     """
@@ -74,13 +78,14 @@ def _inversion(regularization, xp=np, positive=False, coincident=()):
 
     return aa.Inversion(
         dataset=DatasetInterface(
-            data=dataset.data,
-            noise_map=dataset.noise_map,
+            data=scale * dataset.data,
+            noise_map=scale * dataset.noise_map,
             grids=dataset.grids,
             psf=dataset.psf,
         ),
         linear_obj_list=[
             aa.Mapper(interpolator=interpolator, regularization=regularization, xp=xp)
+            for _ in range(sources)
         ],
         settings=aa.Settings(
             use_positive_only_solver=positive, use_edge_zeroed_pixels=False
@@ -212,7 +217,7 @@ def test__pixels_without_neighbors__do_not_change_the_evidence(
     name, coefficient, positive, backend
 ):
     """
-    No data maps to a vertex which the triangulation leaves out, so every term is that of the mesh without it.
+    No data maps to these vertexes, which the triangulation leaves out, so every term is that of the mesh without them.
     """
     xp = _xp_from(backend)
     regularization = _regularization_from(name, coefficient)
@@ -253,6 +258,80 @@ def test__pixels_without_neighbors__do_not_change_the_evidence(
         assert np.asarray(inversion.reconstruction)[without_neighbors] == pytest.approx(
             np.zeros(3), abs=1.0e-9
         )
+
+
+def _evidence_terms(inversion):
+    return (
+        inversion.regularization_term
+        + inversion.log_det_curvature_reg_matrix_term
+        - inversion.log_det_regularization_matrix_term
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("scale", [1.0, 1.0e-7])
+@pytest.mark.parametrize("sources", [2, 3])
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__several_sources(name, sources, scale, backend):
+    """
+    They have no part in the difference between the levels of the sources, which is held because neither the data nor the
+    regularization constrain it.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, 1.0 / scale**0.5)
+    kwargs = {"xp": xp, "sources": sources, "scale": scale}
+
+    expected = _inversion(regularization, **kwargs)
+    inversion = _inversion(regularization, coincident=[3, 12, 12], **kwargs)
+
+    assert float(_evidence_terms(inversion)) == pytest.approx(
+        float(_evidence_terms(expected)), abs=1.0e-4
+    )
+
+
+@pytest.mark.parametrize("name", NEIGHBOR_NAMES)
+def test__pixels_without_neighbors__several_sources__jax_transformations(name):
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    def terms_function_from(coincident):
+        # The neighbors of a triangulation are computed with SciPy, so the mappers are made outside of the traced function.
+        inversion = _inversion(
+            _regularization_from(name, 1.0), xp=jnp, sources=2, coincident=coincident
+        )
+        _evidence_terms(inversion)
+
+        def terms_from(log_coefficient):
+            regularization = _regularization_from(name, jnp.exp(log_coefficient))
+
+            return _evidence_terms(
+                aa.Inversion(
+                    dataset=inversion.dataset,
+                    linear_obj_list=[
+                        aa.Mapper(
+                            interpolator=mapper.interpolator,
+                            regularization=regularization,
+                            xp=jnp,
+                        )
+                        for mapper in inversion.linear_obj_list
+                    ],
+                    settings=inversion.settings,
+                    xp=jnp,
+                )
+            )
+
+        return jax.jit(jax.vmap(jax.value_and_grad(terms_from)))
+
+    points = jnp.array([-0.5, 0.3])
+
+    expected, values = (
+        np.asarray(terms_function_from(coincident)(points))
+        for coincident in ((), (3, 12, 12))
+    )
+
+    # The values and their gradients.
+    assert values == pytest.approx(expected, abs=1.0e-4)
+    assert np.all(np.abs(values) > 1.0e-3)
 
 
 @pytest.mark.parametrize("name", NEIGHBOR_NAMES)

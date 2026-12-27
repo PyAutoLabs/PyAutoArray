@@ -800,7 +800,9 @@ def test__level_contrast_matrix_from():
     mapping[8:, 6:] = rng.dirichlet(np.ones(4), size=4)
 
     matrix = constant_mode.level_contrast_matrix_from(
-        curvature_matrix=100.0 * mapping.T @ mapping, blocks=blocks
+        curvature_matrix=100.0 * mapping.T @ mapping,
+        row_sums=np.zeros(10),
+        blocks=blocks,
     )
 
     # `s` has mean values 2, 5 and 7 in the blocks.
@@ -811,6 +813,34 @@ def test__level_contrast_matrix_from():
     )
     assert matrix[1:6, 1:6] @ np.ones(5) == pytest.approx(np.zeros(5), abs=1.0e-22)
     assert np.all(matrix[0] == 0.0) and np.all(matrix[6:] == 0.0)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__level_contrast_matrix_from__pixels_without_neighbors_are_left_out(backend):
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    # The last pixel of the first block has a larger row sum, and no data.
+    mapping = np.random.default_rng(4).dirichlet(np.ones(2), size=(8, 2))
+    mapping = np.insert(mapping.reshape(8, 4), 2, 0.0, axis=1)
+    curvature_matrix = xp.asarray(mapping.T @ mapping)
+
+    matrix = constant_mode.level_contrast_matrix_from(
+        curvature_matrix=curvature_matrix,
+        row_sums=xp.asarray([1.0e-9, 1.0e-9, 1.0e-8, 0.0, 0.0]),
+        blocks=((0, 3), (3, 2)),
+        xp=xp,
+    )
+    others = np.array([0, 1, 3, 4])
+
+    assert np.all(matrix[2] == 0.0) and np.all(matrix[:, 2] == 0.0)
+    assert matrix[others][:, others] == pytest.approx(
+        constant_mode.level_contrast_matrix_from(
+            curvature_matrix=curvature_matrix[others][:, others],
+            row_sums=xp.zeros(4),
+            blocks=((0, 2), (2, 2)),
+            xp=xp,
+        )
+    )
 
 
 def test__curvature_matrix_levels_held__only_where_two_levels_are_free():

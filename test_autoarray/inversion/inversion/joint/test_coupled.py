@@ -526,7 +526,7 @@ def test__second_source_which_is_not_coupled(scheme, log_det_method):
 
 def test__pixels_without_neighbors__do_not_change_the_evidence(monkeypatch):
     """
-    A triangulation leaves out all but one of the vertexes at the same position, to which no data maps.
+    A triangulation leaves out all but one of the vertexes at the same position. No data maps to those of this mesh.
     """
     monkeypatch.setitem(SCHEMES, "adapt", lambda c: aa.reg.AdaptPower(c, 0.5 * c, 0.4))
 

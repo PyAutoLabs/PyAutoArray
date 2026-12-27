@@ -235,7 +235,7 @@ def levels_from(
 
 
 def level_contrast_matrix_from(
-    curvature_matrix: np.ndarray, blocks: Blocks, xp=np
+    curvature_matrix: np.ndarray, row_sums: np.ndarray, blocks: Blocks, xp=np
 ) -> np.ndarray:
     """
     Returns the matrix `K` of a weak constraint on the differences between the mean values `c_k` of the blocks,
@@ -253,11 +253,26 @@ def level_contrast_matrix_from(
     `K` is zero.
 
     The overall level of the blocks and the shape of each are not constrained, and neither is `log det H` changed.
-    """
-    inside = np.zeros((curvature_matrix.shape[0], len(blocks)))
 
-    for k, (offset, params) in enumerate(blocks):
-        inside[offset : offset + params, k] = 1.0
+    The pixels which are not in the null vector of a block (see `null_vector_from`) are left out of its uniform source and
+    of its mean value. They are hardly constrained by anything else, so one of them would take up the whole difference
+    between the levels and leave it free.
+    """
+    total = curvature_matrix.shape[0]
+
+    inside = xp.stack(
+        [
+            xp.concatenate(
+                [
+                    xp.zeros(offset),
+                    null_vector_from(row_sums[offset : offset + params], xp=xp),
+                    xp.zeros(total - offset - params),
+                ]
+            )
+            for offset, params in blocks
+        ],
+        axis=1,
+    )
 
     overlaps = xp.matmul(inside.T, xp.matmul(curvature_matrix, inside))
     weights = (
@@ -267,19 +282,20 @@ def level_contrast_matrix_from(
     )
     contrasts = xp.diag(xp.sum(weights, axis=1)) - weights
 
-    means = inside / np.sum(inside, axis=0)
+    means = inside / xp.sum(inside, axis=0)
 
     return xp.matmul(means, xp.matmul(contrasts, means.T))
 
 
-def null_vector_size_from(row_sums: np.ndarray, xp=np) -> float:
+def null_vector_from(row_sums: np.ndarray, xp=np) -> np.ndarray:
     """
-    Returns how many pixels of a block are in the null vector of its `H`, given the row sums of a scheme which has one.
+    Returns the null vector of the `H` of a block, given the row sums of a scheme which has one: `1.0` for every pixel in it
+    and `0.0` for the others.
 
     Every pixel has the same row sum, normally zero, except for a pixel with no neighbors: it is penalized on its own, so
-    its row sum is larger.
+    its row sum is larger and it is not in the null vector.
     """
-    return xp.sum(row_sums == xp.min(row_sums))
+    return xp.where(row_sums == xp.min(row_sums), 1.0, 0.0)
 
 
 def separated_matrix_from(

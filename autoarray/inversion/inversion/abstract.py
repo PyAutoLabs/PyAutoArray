@@ -428,7 +428,10 @@ class AbstractInversion:
             return self.curvature_matrix
 
         return self.curvature_matrix + constant_mode.level_contrast_matrix_from(
-            curvature_matrix=self.curvature_matrix, blocks=blocks, xp=self._xp
+            curvature_matrix=self.curvature_matrix,
+            row_sums=self.regularization_row_sums,
+            blocks=blocks,
+            xp=self._xp,
         )
 
     @property
@@ -2037,8 +2040,10 @@ class AbstractInversion:
         # A pixel with no neighbors is not part of the null vector, but penalized on its own (see
         # `AbstractRegularization._jitter_without_neighbors_from`), so it does not count towards the block's size.
         for offset, params in self._level_contrast_blocks:
-            size = constant_mode.null_vector_size_from(
-                self.regularization_row_sums[offset : offset + params], xp=self._xp
+            size = self._xp.sum(
+                constant_mode.null_vector_from(
+                    self.regularization_row_sums[offset : offset + params], xp=self._xp
+                )
             )
             log_block_sizes = log_block_sizes + self._xp.log(size / params)
 

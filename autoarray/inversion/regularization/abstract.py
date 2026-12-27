@@ -268,8 +268,10 @@ class AbstractRegularization:
         Returns `jitter`, or if any pixel has no neighbors an array with `jitter` for every other pixel and a small positive
         value for these, whose row of a matrix built from the neighbors would be zero.
 
-        A Delaunay triangulation leaves out a vertex which coincides with another, for example. No data maps to it, so its
-        value is the only entry of its row in `H` and in `F + H` alike and cancels in the evidence, whatever its size.
+        A Delaunay triangulation leaves out a vertex which coincides with another, for example. Normally no data maps to it.
+        Its value is then the only entry of its row in `H` and in `F + H` alike and cancels in the evidence, whatever its
+        size. Data can map to it if it is on the edge of the mesh, from points outside of the mesh, and always can with a
+        mesh which does not interpolate with the triangulation (e.g. `KNNBarycentric`). The data then constrain its value.
 
         It is `1.0e-8`, or half the smallest squared regularization weight if that is smaller. The second is below the
         diagonal entry of every pixel with a neighbor, as it must be because an inversion takes the level of the source from
