@@ -12,7 +12,7 @@ from autoarray.inversion.inversion import inversion_util
 
 PIXEL_SCALE = 0.2
 FRACTION = 1.0e-11
-SCALE_LIST = [1.0e-4, 1.0e4]
+SCALE_LIST = [1.0e-7, 1.0e-4, 1.0e4]
 
 FORMALISMS = [
     "mapping",
@@ -263,7 +263,7 @@ def test__a_fixed_value_can_still_be_given(formalism):
     assert difference == pytest.approx(np.diag(expected), abs=1.0e-8)
 
 
-def _joint(scale_list, xp=np, **settings):
+def _joint(scale_list, xp=np, joint_settings=None, **settings):
     """
     A joint fit of datasets which have the same Gaussians. Their units are given by `scale_list`.
     """
@@ -288,6 +288,7 @@ def _joint(scale_list, xp=np, **settings):
             key_list_list=[key_list] * len(scale_list),
             representative_index_dict=dict.fromkeys(key_list, 0),
         ),
+        settings=joint_settings,
         xp=xp,
     )
 
@@ -313,10 +314,13 @@ def test__joint__fit_does_not_depend_on_the_units_of_the_data(backend, scale):
     )
 
 
-def test__joint__a_fixed_value_is_added_once():
+@pytest.mark.parametrize("joint_settings", [None, aa.Settings()])
+def test__joint__a_fixed_value_is_added_once(joint_settings):
     with_value, without = (
         _joint(
-            [1.0, 1.0], no_regularization_add_to_curvature_diag_value=value
+            [1.0, 1.0],
+            joint_settings=joint_settings,
+            no_regularization_add_to_curvature_diag_value=value,
         ).group_inversion_list[0]
         for value in (0.5, 0.0)
     )
@@ -326,7 +330,7 @@ def test__joint__a_fixed_value_is_added_once():
     )
 
 
-def _joint_of_bright_and_faint(amplitude):
+def _joint_of_bright_and_faint(amplitude, **settings):
     dataset = _dataset("mapping", 1.0)
     grid = aa.Grid2D.from_mask(mask=dataset.grids.lp.mask)
 
@@ -343,7 +347,7 @@ def _joint_of_bright_and_faint(amplitude):
             )
             for index in range(2)
         ],
-        settings=aa.Settings(use_positive_only_solver=False),
+        settings=aa.Settings(use_positive_only_solver=False, **settings),
     )
 
     return aa.JointInversion(
@@ -355,14 +359,35 @@ def _joint_of_bright_and_faint(amplitude):
     )
 
 
-def test__joint__key_without_signal_raises_but_not_a_faint_one():
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {},
+        dict(no_regularization_add_to_curvature_diag_fraction=0.0),
+        dict(no_regularization_add_to_curvature_diag_value=0.0),
+        dict(no_regularization_add_to_curvature_diag_value=1.0e-3),
+    ],
+)
+def test__joint__key_without_signal_raises_but_not_a_faint_one(settings):
     """
     The value on the diagonal of a parameter which the data do not constrain is told apart from a faint signal.
     """
-    assert len(_joint_of_bright_and_faint(1.0e-10).group_inversion_list) == 1
+    amplitude = 1.0e-10 if len(settings) == 0 else 1.0e-3
+
+    assert (
+        len(_joint_of_bright_and_faint(amplitude, **settings).group_inversion_list) == 1
+    )
 
     with pytest.raises(aa.exc.InversionException, match="'faint'.*not constrained"):
-        _joint_of_bright_and_faint(0.0).group_inversion_list
+        _joint_of_bright_and_faint(0.0, **settings).group_inversion_list
+
+
+def test__settings__pickled_before_the_fraction_was_added():
+    settings = aa.Settings(no_regularization_add_to_curvature_diag_value=0.5)
+    del settings.__dict__["_no_regularization_add_to_curvature_diag_fraction"]
+
+    assert settings.no_regularization_add_to_curvature_diag_value == 0.5
+    assert settings.no_regularization_add_to_curvature_diag_fraction == FRACTION
 
 
 def test__settings__fraction_defaults_to_the_packaged_value():

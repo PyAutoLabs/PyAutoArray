@@ -8,6 +8,9 @@ logger = logging.getLogger(__name__)
 
 
 class Settings:
+    # Settings pickled before this argument was added do not have it.
+    _no_regularization_add_to_curvature_diag_fraction = None
+
     def __init__(
         self,
         use_mixed_precision: bool = False,
@@ -114,7 +117,9 @@ class Settings:
             dense Cholesky of the (n, n) system, so looser tolerances buy real speed: ``1e-6`` saves ~15-20% of
             solve time with a log-evidence shift of order 1e-8 on production HST pixelization+MGE fits
             (measured in https://github.com/PyAutoLabs/PyAutoArray/issues/369). Only the JAX (`xp=jnp`) path
-            honors this; the NumPy fnnls path is unaffected.
+            honors this; the NumPy fnnls path is unaffected. A solve without a mapper
+            (`nnls_preconditioning_no_mapper="raw"`) has its own default, and the tolerance is that of the system
+            multiplied by a number which makes the largest diagonal entry of its matrix about ``1e7``.
         nnls_max_iter
             Iteration cap of the JAX positive-only (NNLS) interior-point solve. `None` (default) uses
             jaxnnls's own hard-coded cap of 50 (production HST pixelization+MGE systems converge in ~19-21
@@ -302,7 +307,7 @@ class Settings:
         self._use_positive_only_solver = use_positive_only_solver
         self._use_edge_zeroed_pixels = use_edge_zeroed_pixels
         self._use_border_relocator = use_border_relocator
-        self.no_regularization_add_to_curvature_diag_value = (
+        self._no_regularization_add_to_curvature_diag_value = (
             no_regularization_add_to_curvature_diag_value
         )
         self._no_regularization_add_to_curvature_diag_fraction = (
@@ -369,6 +374,10 @@ class Settings:
             return conf.instance["general"]["inversion"]["use_border_relocator"]
 
         return self._use_border_relocator
+
+    @property
+    def no_regularization_add_to_curvature_diag_value(self) -> Optional[float]:
+        return self._no_regularization_add_to_curvature_diag_value
 
     @property
     def no_regularization_add_to_curvature_diag_fraction(self) -> float:

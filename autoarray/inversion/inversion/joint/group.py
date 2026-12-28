@@ -326,6 +326,10 @@ def _is_above_added_value(diag: np.ndarray, settings: Settings) -> np.ndarray:
 
     # The value is a fraction of the largest entry before the addition.
     fraction = settings.no_regularization_add_to_curvature_diag_fraction
+
+    if fraction == 0.0:
+        return diag != 0.0
+
     value = np.max(diag) * fraction / (1.0 + fraction)
 
     return (np.max(diag) > inversion_util.NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA) & (
@@ -502,7 +506,21 @@ def group_inversion_summed_from(
             curvature_matrix = xp.add(curvature_matrix, curvature_matrix_i)
             data_vector = xp.add(data_vector, data_vector_i)
 
-    floor = settings.no_regularization_add_to_curvature_diag_value
+    # By default the value is that of the datasets.
+    floor = next(
+        (
+            value
+            for value in (
+                settings.no_regularization_add_to_curvature_diag_value,
+                *(
+                    inversion_list[index].settings.no_regularization_add_to_curvature_diag_value
+                    for index in group_spec.inversion_index_list
+                ),
+            )
+            if value is not None
+        ),
+        None,
+    )
 
     # A parameter in one dataset with no flux scale already has the floor exactly once, so nothing is added.
     if (

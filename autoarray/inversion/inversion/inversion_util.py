@@ -74,6 +74,9 @@ def no_regularization_diag_value_from(
     if settings.no_regularization_add_to_curvature_diag_value is not None:
         return settings.no_regularization_add_to_curvature_diag_value
 
+    if settings.no_regularization_add_to_curvature_diag_fraction == 0.0:
+        return 0.0
+
     index = np.asarray(no_regularization_index_list)
 
     value = settings.no_regularization_add_to_curvature_diag_fraction * xp.max(
