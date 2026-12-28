@@ -25,8 +25,7 @@ class AdaptSplitZeroth(Adapt):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
-        *,
-        smooth_counts: bool = False,
+        smooth_counts: bool = True,
     ):
         """
         Regularization which uses zeroth order regularization, the derivatives at a cross of four points around each
@@ -107,7 +106,8 @@ class AdaptSplitZeroth(Adapt):
             versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
             evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         smooth_counts
-            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``).
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``). ``True``
+            by default.
         """
 
         validate_coefficient(coefficient=zeroth_coefficient, name="zeroth_coefficient")
@@ -133,7 +133,7 @@ class AdaptSplitZeroth(Adapt):
         brightness_zeroth = BrightnessZeroth(
             coefficient=self.zeroth_coefficient,
             signal_scale=self.zeroth_signal_scale,
-            smooth_counts=self.uses_smooth_counts,
+            smooth_counts=self.smooth_counts,
         )
 
         return brightness_zeroth.regularization_weights_from(
@@ -210,7 +210,7 @@ class AdaptSplitZeroth(Adapt):
         brightness_zeroth = BrightnessZeroth(
             coefficient=self.zeroth_coefficient,
             signal_scale=self.zeroth_signal_scale,
-            smooth_counts=self.uses_smooth_counts,
+            smooth_counts=self.smooth_counts,
         )
 
         regularization_matrix_zeroth = brightness_zeroth.regularization_matrix_from(

@@ -6,6 +6,8 @@ never carried ``Adapt``'s factor-2 scatter asymmetry. The only difference is the
 convention, and with ``power=1.0`` (the default) the two families coincide exactly.
 """
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -72,8 +74,19 @@ def test__zeroth__power_2_reproduces_the_legacy_matrix(delaunay_mapper_9_3x3):
     assert (regularization_matrix_power == regularization_matrix_legacy).all()
 
 
+@pytest.fixture(name="mapper")
+def make_mapper(delaunay_mapper_9_3x3):
+    """The mapper with an adapt image which is not uniform, without which every signal is 1 and the zeroth leg is 0."""
+    mapper = copy.copy(delaunay_mapper_9_3x3)
+    mapper.interpolator = copy.copy(mapper.interpolator)
+    mapper.interpolator.adapt_data = aa.Array2D.no_mask(
+        values=np.linspace(0.1, 1.0, 9), shape_native=(3, 3), pixel_scales=0.1
+    )
+    return mapper
+
+
 def test__zeroth__split_leg_equals_constant_split_plus_the_unchanged_zeroth_leg(
-    delaunay_mapper_9_3x3,
+    mapper,
 ):
     """
     ``zeroth_coefficient`` is squared exactly once by ``BrightnessZeroth`` and is therefore unchanged
@@ -85,16 +98,14 @@ def test__zeroth__split_leg_equals_constant_split_plus_the_unchanged_zeroth_leg(
         signal_scale=1.0,
         zeroth_coefficient=3.0,
         zeroth_signal_scale=2.0,
-    ).regularization_matrix_from(linear_obj=delaunay_mapper_9_3x3)
+    ).regularization_matrix_from(linear_obj=mapper)
 
     regularization_matrix_expected = aa.reg.ConstantSplit(
         coefficient=2.0
-    ).regularization_matrix_from(
-        linear_obj=delaunay_mapper_9_3x3
-    ) + aa.reg.BrightnessZeroth(
+    ).regularization_matrix_from(linear_obj=mapper) + aa.reg.BrightnessZeroth(
         coefficient=3.0, signal_scale=2.0
     ).regularization_matrix_from(
-        linear_obj=delaunay_mapper_9_3x3
+        linear_obj=mapper
     )
 
     assert regularization_matrix == pytest.approx(
