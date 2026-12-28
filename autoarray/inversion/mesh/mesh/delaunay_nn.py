@@ -1,9 +1,13 @@
 """Sibson natural-neighbour interpolation on a Delaunay mesh."""
 
+import inspect
+
 from autoarray.inversion.mesh.interpolator.sibson import (
+    OUTSIDE_HULL,
     SIBSON_MAX_CAVITY_TRIANGLES,
     SIBSON_MAX_NEIGHBORS,
     SIBSON_QUERY_CHUNK,
+    SPLIT_AREAS,
 )
 from autoarray.inversion.mesh.mesh.delaunay import Delaunay
 
@@ -42,6 +46,20 @@ class DelaunayNN(Delaunay):
         Number of final boundary vertices fixed to zero.
     areas_factor
         Scale applied to the area-derived split-cross offsets.
+    split_areas
+        The area of a mesh pixel which sets how far the split regularizations (e.g. ``AdaptSplit``) put its cross of
+        four points from it. ``"triangles"`` (default) is a third of the area of the triangles which touch it, which
+        jumps when two triangles swap their shared edge, and the likelihood jumps with it. ``"voronoi"`` is the area
+        of its Voronoi cell, which only jumps when a pixel joins or leaves the hull of the mesh. ``"distance"`` is
+        found from the distances to all other mesh pixels and never jumps, but it makes the crosses of crowded
+        pixels smaller, so it is a different regularization.
+    outside_hull
+        How a point outside the hull of the mesh is interpolated. ``"vertex"`` (default) gives it the value of the
+        nearest mesh vertex, which jumps when a point crosses the hull. ``"edge"`` gives it the value at the nearest
+        point of the hull, which does not.
+
+    Both options are off by default, change the evidence of a fit and are not free parameters of a model. Turn them on
+    with ``af.Model(al.mesh.DelaunayNN, split_areas="voronoi", outside_hull="edge")``.
     """
 
     max_cavity_triangles = SIBSON_MAX_CAVITY_TRIANGLES
@@ -53,12 +71,52 @@ class DelaunayNN(Delaunay):
         pixels: int,
         zeroed_pixels: int | None = 0,
         areas_factor: float = 0.5,
+        *,
+        split_areas: str = "triangles",
+        outside_hull: str = "vertex",
     ):
         super().__init__(
             pixels=pixels,
             zeroed_pixels=zeroed_pixels,
             areas_factor=areas_factor,
         )
+
+        # The options are keyword-only and set only if they are used, so that PyAutoFit leaves them out of the
+        # identifier of a search which does not use them, and fits made before they existed still resume. For an
+        # instance which does use one, it is added to the identifier here.
+        used = {}
+        if split_areas != SPLIT_AREAS[0]:
+            used["split_areas"] = split_areas
+        if outside_hull != OUTSIDE_HULL[0]:
+            used["outside_hull"] = outside_hull
+        if used:
+            for name, value in used.items():
+                setattr(self, name, value)
+            self.__identifier_fields__ = tuple(
+                inspect.getfullargspec(type(self)).args[1:]
+            ) + tuple(used)
+
+        # Raises an error if either is not one of its options.
+        self._option_from("split_areas", SPLIT_AREAS)
+        self._option_from("outside_hull", OUTSIDE_HULL)
+
+    def _option_from(self, name, options):
+        """
+        The value of an option. The attribute only exists if it is used, because `af.Model(DelaunayNN, name=value)`
+        sets it on the instance after its constructor has run.
+        """
+        value = getattr(self, name, options[0])
+        if value not in options:
+            raise ValueError(f"{name} must be one of {options}, got {value!r}")
+        return value
+
+    @property
+    def split_areas_used(self) -> str:
+        return self._option_from("split_areas", SPLIT_AREAS)
+
+    @property
+    def outside_hull_used(self) -> str:
+        return self._option_from("outside_hull", OUTSIDE_HULL)
 
     @property
     def interpolator_cls(self):
