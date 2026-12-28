@@ -2,6 +2,10 @@ from functools import partial
 import numpy as np
 from typing import Tuple
 
+# The sum of interpolation weights, in data points, below which the signal of a mesh pixel fades to zero with
+# `smooth_counts`. Pixels above it are not changed.
+SMOOTH_COUNTS_FADE = 0.1
+
 
 def adaptive_pixel_signals_from(
     pixels: int,
@@ -72,8 +76,8 @@ def adaptive_pixel_signals_from(
         If `True`, step 1 divides by the sum of the interpolation weights which map to a pixel, so its signal is their
         weighted mean of the adapt data. The number of mapped data points is a whole number, which jumps when a data
         point crosses into another mesh pixel, and the likelihood jumps with it. The weight of a data point falls to
-        zero as it leaves a pixel, so their sum does not jump. A pixel which is touched for the first time still
-        goes from no signal to the signal of that data point.
+        zero as it leaves a pixel, so their sum does not jump. The signal of a pixel whose weights sum to less than
+        `SMOOTH_COUNTS_FADE` falls to zero with that sum, so it does not jump either when its last data point leaves.
     """
 
     if xp.__name__.startswith("jax"):
@@ -116,6 +120,17 @@ def adaptive_pixel_signals_from(
             exclude_zero_weight_mappings=exclude_zero_weight_mappings,
             zero_weight_tolerance=zero_weight_tolerance,
             smooth_counts=smooth_counts,
+        )
+
+    if smooth_counts:
+        # A weighted mean keeps the value of the last data point until its weight is exactly zero, and is then zero.
+        # Below the fade `f` a sum of weights `c` is replaced by `(c^2 / f + f) / 2`, which multiplies the mean by
+        # `2 x / (1 + x^2)` with `x = c / f`. That is 1 with no slope at `x = 1`, so nothing changes above the fade.
+        fade = SMOOTH_COUNTS_FADE
+        pixel_counts = xp.where(
+            pixel_counts < fade,
+            0.5 * (pixel_counts**2 / fade + fade),
+            pixel_counts,
         )
 
     # 7) Normalize

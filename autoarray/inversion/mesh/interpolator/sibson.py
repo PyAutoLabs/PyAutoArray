@@ -19,6 +19,7 @@ import numpy as np
 from autonerves import cached_property
 
 from autoarray.inversion.mesh.interpolator.delaunay import (
+    DELAUNAY_LOCATE_CHUNK,
     DelaunayInterface,
     InterpolatorDelaunay,
     _jax_delaunay_tables,
@@ -40,6 +41,10 @@ from autoarray.util.lazy_jit import lazy_jit
 # autolens_workspace_test/scripts/misc/jax_assertions/delaunay_nn_caps.py.
 SIBSON_MAX_CAVITY_TRIANGLES = 32
 SIBSON_MAX_NEIGHBORS = 32
+
+# The options of ``DelaunayNN``; the first of each is the default.
+SPLIT_AREAS = ("triangles", "voronoi", "distance")
+OUTSIDE_HULL = ("vertex", "edge")
 
 # Natural-neighbour areas within this fraction of the total are round-off around a true zero (e.g. a
 # cocircular neighbour): they are snapped to exactly 0 before normalising, so the NumPy, JAX and numba bodies
@@ -1099,6 +1104,169 @@ def sibson_mappings_weights_from(
     return mappings, sizes, weights
 
 
+# The sum of `d^-4` over the other points of a square lattice of unit spacing.
+SQUARE_LATTICE_SUM = 6.02681203
+
+
+def distance_areas_from(points, xp=np):
+    """The area of every mesh pixel, from its distances `d` to all the others: `sqrt(6.0268 / sum(d^-4))`.
+
+    On a square lattice this is the area of a cell. It does not use the triangles, so it has no jumps, but it is
+    smaller than the area of a cell where points are crowded on one side, as the nearest points dominate the sum.
+    """
+    squared = xp.sum((points[:, None, :] - points[None, :, :]) ** 2, axis=2)
+    # A point itself, and any point which coincides with it, is left out of the sum.
+    apart = squared > 0.0
+    inverse = xp.where(apart, 1.0 / xp.where(apart, squared, 1.0) ** 2, 0.0)
+    return xp.sqrt(SQUARE_LATTICE_SUM / xp.sum(inverse, axis=1))
+
+
+def voronoi_areas_from(points, simplices_padded, simplex_neighbors, xp=np):
+    """The area of the Voronoi cell of every mesh pixel, from the Delaunay triangles.
+
+    Each triangle gives a vertex the area between it, the middles of its two edges and the circumcentre, which is
+    negative if the circumcentre is beyond an edge. The sum over the triangles is the area of the cell. It does not
+    jump when two triangles swap their shared edge, because their circumcentres then coincide.
+
+    The cells of pixels on the hull are not bounded, so these have a third of the area of their triangles
+    instead, as with ``barycentric_dual_area_from``. The area still jumps when a pixel joins or leaves the hull.
+    """
+
+    def add(values, indexes, updates):
+        if xp is np:
+            np.add.at(values, indexes, updates)
+            return values
+        return values.at[indexes].add(updates)
+
+    valid = simplices_padded[:, 0] >= 0
+    simplices = xp.where(simplices_padded < 0, 0, simplices_padded)
+    vertices = [points[simplices[:, k]] for k in range(3)]
+
+    double_area = xp.abs(
+        _cross(vertices[1] - vertices[0], vertices[2] - vertices[0])
+    )
+    valid_area = valid & (double_area > 0.0)
+    double_area = xp.where(valid_area, double_area, 1.0)
+
+    cells = xp.zeros(points.shape[0], dtype=points.dtype)
+    thirds = xp.zeros(points.shape[0], dtype=points.dtype)
+    hull = xp.zeros(points.shape[0], dtype=points.dtype)
+
+    for k in range(3):
+        k_1, k_2 = (k + 1) % 3, (k + 2) % 3
+        a, b, c = vertices[k], vertices[k_1], vertices[k_2]
+        cot_b = xp.sum((a - b) * (c - b), axis=1) / double_area
+        cot_c = xp.sum((a - c) * (b - c), axis=1) / double_area
+        cell = (
+            xp.sum((a - b) ** 2, axis=1) * cot_c + xp.sum((a - c) ** 2, axis=1) * cot_b
+        ) / 8.0
+        cells = add(cells, simplices[:, k], xp.where(valid_area, cell, 0.0))
+        thirds = add(
+            thirds, simplices[:, k], xp.where(valid_area, double_area / 6.0, 0.0)
+        )
+        # The simplex opposite vertex k is missing, so the edge between the other two is on the hull.
+        on_hull = xp.where(valid & (simplex_neighbors[:, k] < 0), 1.0, 0.0)
+        hull = add(add(hull, simplices[:, k_1], on_hull), simplices[:, k_2], on_hull)
+
+    return xp.where((hull > 0.0) | (cells <= 0.0), thirds, cells)
+
+
+def split_areas_from(points, simplices_padded, simplex_neighbors, split_areas, xp=np):
+    """The areas which set the size of the cross of split points around every mesh pixel (see ``DelaunayNN``)."""
+    if split_areas == "voronoi":
+        return voronoi_areas_from(points, simplices_padded, simplex_neighbors, xp=xp)
+    if split_areas == "distance":
+        return distance_areas_from(points, xp=xp)
+    raise ValueError(f"split_areas must be one of {SPLIT_AREAS}, got {split_areas!r}")
+
+
+def outside_at_hull_edge_from(
+    query_points,
+    points,
+    simplices_padded,
+    simplex_neighbors,
+    simplex_indexes,
+    mappings,
+    sizes,
+    weights,
+    xp=np,
+    chunk=DELAUNAY_LOCATE_CHUNK,
+):
+    """Replace the rows of the queries outside the hull by the interpolation at the nearest point of its boundary.
+
+    That point is on an edge between two mesh vertices, where the Sibson interpolant is linear, so a query has
+    two weights and they do not jump when it crosses the hull. The JAX path goes through the queries in chunks,
+    which bounds the ``(chunk, N)`` distances to the edges in the same way as ``_nearest_vertex_seed_from``.
+    """
+    simplices = xp.where(simplices_padded < 0, 0, simplices_padded)
+    starts = xp.concatenate([simplices[:, (k + 1) % 3] for k in range(3)])
+    ends = xp.concatenate([simplices[:, (k + 2) % 3] for k in range(3)])
+    on_hull = xp.concatenate(
+        [(simplices_padded[:, 0] >= 0) & (simplex_neighbors[:, k] < 0) for k in range(3)]
+    )
+
+    # The hull has at most as many edges as there are mesh vertices.
+    if xp is np:
+        edges = np.nonzero(on_hull)[0]
+        used = np.ones(edges.shape[0], dtype=bool)
+    else:
+        edges = xp.nonzero(on_hull, size=points.shape[0], fill_value=-1)[0]
+        used = edges >= 0
+    starts, ends = starts[edges], ends[edges]
+
+    origin, along = points[starts], points[ends] - points[starts]
+    squared_length = xp.sum(along**2, axis=1)
+    squared_length = xp.where(used & (squared_length > 0.0), squared_length, 1.0)
+
+    def nearest_from(queries):
+        offset = queries[:, None, :] - origin[None, :, :]
+        fraction = xp.clip(
+            xp.sum(offset * along[None, :, :], axis=2) / squared_length, 0.0, 1.0
+        )
+        squared = xp.sum((offset - fraction[:, :, None] * along[None, :, :]) ** 2, axis=2)
+        edge = xp.argmin(xp.where(used, squared, xp.inf), axis=1)
+        return edge, xp.take_along_axis(fraction, edge[:, None], axis=1)[:, 0]
+
+    if xp is np:
+        outside = np.nonzero(simplex_indexes < 0)[0]
+        mappings, sizes, weights = mappings.copy(), sizes.copy(), weights.copy()
+        if outside.shape[0] == 0:
+            return mappings, sizes, weights
+        parts = [
+            nearest_from(query_points[outside[i : i + chunk]])
+            for i in range(0, outside.shape[0], chunk)
+        ]
+        edge = np.concatenate([part[0] for part in parts])
+        fraction = np.concatenate([part[1] for part in parts])
+        mappings[outside], weights[outside], sizes[outside] = -1, 0.0, 2
+        mappings[outside, 0], mappings[outside, 1] = starts[edge], ends[edge]
+        weights[outside, 0], weights[outside, 1] = 1.0 - fraction, fraction
+        return mappings, sizes, weights
+
+    import jax
+
+    query_count = query_points.shape[0]
+    padding = (-query_count) % chunk
+    padded = xp.concatenate(
+        [query_points, xp.zeros((padding, 2), dtype=query_points.dtype)]
+    )
+    edge, fraction = jax.lax.map(nearest_from, padded.reshape(-1, chunk, 2))
+    edge = edge.reshape(-1)[:query_count]
+    fraction = fraction.reshape(-1)[:query_count]
+
+    row = xp.full_like(mappings, -1).at[:, 0].set(starts[edge].astype(mappings.dtype))
+    row = row.at[:, 1].set(ends[edge].astype(mappings.dtype))
+    row_weights = xp.zeros_like(weights).at[:, 0].set(1.0 - fraction)
+    row_weights = row_weights.at[:, 1].set(fraction)
+
+    outside = simplex_indexes < 0
+    return (
+        xp.where(outside[:, None], row, mappings),
+        xp.where(outside, 2, sizes).astype(sizes.dtype),
+        xp.where(outside[:, None], row_weights, weights),
+    )
+
+
 def scipy_delaunay_nn(
     points_np,
     query_points_np,
@@ -1106,6 +1274,8 @@ def scipy_delaunay_nn(
     max_cavity_triangles=SIBSON_MAX_CAVITY_TRIANGLES,
     max_neighbors=SIBSON_MAX_NEIGHBORS,
     query_chunk=SIBSON_QUERY_CHUNK,
+    split_areas="triangles",
+    outside_hull="vertex",
 ):
     """Build all NumPy tables required by ``InterpolatorDelaunayNN``."""
     from scipy.spatial import Delaunay
@@ -1127,7 +1297,7 @@ def scipy_delaunay_nn(
             pix_indexes_for_simplex_index=triangle.simplices,
             delaunay_points=points,
         )
-        return sibson_mappings_weights_from_tables(
+        outputs = sibson_mappings_weights_from_tables(
             query_points=query_points,
             points=points,
             simplices_padded=simplices_padded,
@@ -1139,16 +1309,34 @@ def scipy_delaunay_nn(
             query_chunk=query_chunk,
             xp=np,
         )
+        if outside_hull == "edge":
+            outputs = (
+                outside_at_hull_edge_from(
+                    query_points,
+                    points,
+                    simplices_padded,
+                    neighbors_padded,
+                    simplex_indexes,
+                    *outputs[:3],
+                )
+                + outputs[3:]
+            )
+        return outputs
 
     mappings, sizes, weights, cavity_sizes, overflow, degenerate = mappings_weights_for(
         query_points_np
     )
 
-    areas = barycentric_dual_area_from(
-        mesh_grid=points,
-        simplices=triangle.simplices,
-        xp=np,
-    )
+    if split_areas == "triangles":
+        areas = barycentric_dual_area_from(
+            mesh_grid=points,
+            simplices=triangle.simplices,
+            xp=np,
+        )
+    else:
+        areas = split_areas_from(
+            points, simplices_padded, neighbors_padded, split_areas, xp=np
+        )
     split_points = split_points_from(
         points=points,
         area_weights=areas_factor * np.sqrt(areas),
@@ -1189,6 +1377,8 @@ def jax_delaunay_nn(
     max_cavity_triangles=SIBSON_MAX_CAVITY_TRIANGLES,
     max_neighbors=SIBSON_MAX_NEIGHBORS,
     query_chunk=SIBSON_QUERY_CHUNK,
+    split_areas="triangles",
+    outside_hull="vertex",
 ):
     """Build all JAX tables required by ``InterpolatorDelaunayNN``.
 
@@ -1225,6 +1415,11 @@ def jax_delaunay_nn(
     for vertex_index in range(3):
         areas = areas.at[simplices[:, vertex_index]].add(contribution)
 
+    if split_areas != "triangles":
+        areas = split_areas_from(
+            points, simplices_padded, simplex_neighbors, split_areas, xp=jnp
+        )
+
     split_points = split_points_from(
         points=points,
         area_weights=areas_factor * jnp.sqrt(areas),
@@ -1259,6 +1454,20 @@ def jax_delaunay_nn(
         circumcircles=circumcircles,
         xp=jnp,
     )
+
+    if outside_hull == "edge":
+        outputs = (
+            outside_at_hull_edge_from(
+                all_query_points,
+                points,
+                simplices_padded,
+                simplex_neighbors,
+                simplex_indexes,
+                *outputs[:3],
+                xp=jnp,
+            )
+            + outputs[3:]
+        )
 
     (
         mappings,
@@ -1369,6 +1578,8 @@ class InterpolatorDelaunayNN(InterpolatorDelaunay):
             "max_cavity_triangles": self.mesh.max_cavity_triangles,
             "max_neighbors": self.mesh.max_neighbors,
             "query_chunk": self.mesh.query_chunk,
+            "split_areas": self.mesh.split_areas_used,
+            "outside_hull": self.mesh.outside_hull_used,
         }
         if self._xp.__name__.startswith("jax"):
             outputs = jax_delaunay_nn(
