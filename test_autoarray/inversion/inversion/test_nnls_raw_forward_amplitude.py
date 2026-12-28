@@ -308,3 +308,28 @@ def test__raw_forward_gradient_is_finite_and_non_zero(jnp, name):
         gq = np.asarray(grad(jnp.asarray(q)))
         assert np.all(np.isfinite(gq))
         assert np.any(gq != 0.0)
+
+
+@pytest.mark.parametrize("scale", [1.0e-6, 1.0e-4, 1.0e4, 1.0e6])
+@pytest.mark.parametrize("name", NAMES)
+def test__raw_forward_does_not_depend_on_the_units_of_the_data(jnp, name, scale):
+    """
+    Data and noise which are both multiplied by `scale` divide the matrix by its square and the vector by itself. The
+    solution is then multiplied by it.
+    """
+    Q, q, x_ref = SYSTEMS[name]
+
+    stats = {}
+    x = aa.util.inversion.reconstruction_positive_only_from(
+        data_vector=jnp.asarray(q / scale),
+        curvature_reg_matrix=jnp.asarray(Q / scale**2.0),
+        preconditioning="raw",
+        stats=stats,
+        xp=jnp,
+    )
+    x = np.asarray(x) / scale
+
+    assert int(stats["converged"]) == 1
+    assert np.min(x) >= 0.0
+    assert abs(np.sum(x) / np.sum(x_ref) - 1.0) <= FLUX_TOL
+    assert np.sum(x[x_ref <= 1.0e-6 * np.max(x_ref)]) <= FLUX_TOL * np.sum(x_ref)
