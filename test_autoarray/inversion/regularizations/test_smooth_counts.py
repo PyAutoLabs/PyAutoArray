@@ -114,6 +114,53 @@ def test__an_untouched_mesh_pixel_has_no_signal(monkeypatch):
         assert signals == pytest.approx(np.array([1.0, 0.5, 0.0]))
 
 
+def _signals_of_a_pixel_losing_its_last_data_point(weight, xp=np):
+    """Pixel 0 has one data point, of value 4, whose weight on it is `weight`. Pixel 1 has the rest and another."""
+    return mapper_util.adaptive_pixel_signals_from(
+        pixels=2,
+        pixel_weights=xp.stack(
+            [xp.array([weight, 0.0]), xp.array([1.0 - weight, 1.0])], axis=1
+        ),
+        signal_scale=1.0,
+        pix_indexes_for_sub_slim_index=xp.array([[0, 1], [0, 1]]),
+        pix_size_for_sub_slim_index=xp.array([2, 2]),
+        slim_index_for_sub_slim_index=xp.array([0, 1]),
+        adapt_data=xp.array([4.0, 4.0]),
+        smooth_counts=True,
+        xp=xp,
+    )
+
+
+def test__the_signal_fades_as_the_last_data_point_leaves_a_pixel(monkeypatch):
+    for _ in _backends(monkeypatch):
+        fade = mapper_util.SMOOTH_COUNTS_FADE
+        signal = lambda weight: _signals_of_a_pixel_losing_its_last_data_point(weight)[
+            0
+        ]
+
+        # Above the fade it is the mean, exactly. Below, it falls to zero without a jump.
+        assert signal(0.5) == signal(fade) == 1.0
+        assert signal(0.5 * fade) == pytest.approx(0.8, rel=1.0e-12)
+        assert signal(1.0e-9) == pytest.approx(2.0e-9 / fade, rel=1.0e-6)
+        assert signal(0.0) == 0.0
+
+
+@requires_jax
+def test__the_fade_in_jax_matches_numpy_and_has_a_finite_gradient():
+    import jax
+    import jax.numpy as jnp
+
+    signal = lambda weight: _signals_of_a_pixel_losing_its_last_data_point(
+        weight, xp=jnp
+    )[0]
+
+    for weight in (0.0, 1.0e-9, 0.05, 0.1, 0.5):
+        assert signal(weight) == pytest.approx(
+            _signals_of_a_pixel_losing_its_last_data_point(weight)[0], abs=1.0e-12
+        )
+        assert np.isfinite(jax.grad(signal)(weight))
+
+
 @pytest.mark.parametrize("cls", ADAPT_CLASSES)
 def test__it_reaches_the_regularization_matrix_and_is_on_by_default(
     cls, delaunay_mapper_9_3x3
