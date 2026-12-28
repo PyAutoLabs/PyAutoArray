@@ -674,6 +674,25 @@ class Mapper(LinearObj):
         zoom_percent: Optional[float] = None,
         zoom_extent_scale: float = 1.0,
     ) -> Tuple[float, float, float, float]:
+        """
+        The square ``(x_min, x_max, y_min, y_max)`` extent of the source plane shown in a figure.
+
+        If one source pixel alone is bright its extent has no size, so the extent reaches 1.5 times the
+        distance to its nearest neighbour instead, which shows the pixel and those around it.
+
+        Parameters
+        ----------
+        values
+            The value of every source pixel, which the brightest pixels are found from.
+        zoom_to_brightest
+            If `True` (and ``values`` are input) the extent is that of the brightest pixels, else it is
+            that of the whole mesh.
+        zoom_percent
+            The pixels brighter than this fraction of the maximum value are the brightest pixels. The
+            default is ``inversion_percent`` of the ``visualize/general.yaml`` config.
+        zoom_extent_scale
+            Multiplies the size of the extent of the brightest pixels; values above 1 zoom out.
+        """
 
         from autoarray.geometry import geometry_util
 
@@ -700,6 +719,11 @@ class Mapper(LinearObj):
             except ValueError:
                 extent = geometry_util.extent_symmetric_from(
                     extent=self.source_plane_mesh_grid.geometry.extent
+                )
+
+            if extent[0] == extent[1]:
+                return self._extent_around_pixel_from(
+                    centre=(extent[2], extent[0]), zoom_extent_scale=zoom_extent_scale
                 )
 
             if zoom_extent_scale != 1.0:
@@ -736,6 +760,34 @@ class Mapper(LinearObj):
         return geometry_util.extent_symmetric_from(
             extent=self.source_plane_mesh_grid.geometry.extent
         )
+
+    def _extent_around_pixel_from(
+        self, centre: Tuple[float, float], zoom_extent_scale: float = 1.0
+    ) -> Tuple[float, float, float, float]:
+        """
+        A square extent centred on the (y,x) ``centre`` of a source pixel, which reaches 1.5 times the
+        distance to its nearest neighbour multiplied by ``zoom_extent_scale``.
+
+        It is never larger than the extent of the whole mesh, which is also used if there is no neighbour.
+        """
+        from autoarray.geometry import geometry_util
+
+        x_min, x_max, y_min, y_max = geometry_util.extent_symmetric_from(
+            extent=self.source_plane_mesh_grid.geometry.extent
+        )
+
+        distances = np.linalg.norm(
+            np.asarray(self.source_plane_mesh_grid.array) - np.asarray(centre), axis=1
+        )
+        distances = distances[distances > 0.0]
+
+        if len(distances) == 0:
+            return (x_min, x_max, y_min, y_max)
+
+        half = min(1.5 * np.min(distances) * zoom_extent_scale, 0.5 * (x_max - x_min))
+        y, x = centre
+
+        return (x - half, x + half, y - half, y + half)
 
     @property
     def image_plane_data_grid(self):

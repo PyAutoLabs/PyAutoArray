@@ -174,6 +174,35 @@ def test__plot_inversion_reconstruction__zoom_shows_the_brightest_pixel(
         plt.close(fig)
 
 
+@pytest.mark.parametrize("interpolated", [False, True])
+def test__plot_inversion_reconstruction__zoom_to_one_pixel_shows_its_neighbours(
+    interpolated, delaunay_mapper_9_3x3
+):
+    # The extent of one bright pixel has no size, which drew the inside of the pixel alone
+    # and raised an exception for the interpolated view.
+    pixel_values = np.zeros(9)
+    pixel_values[4] = 1.0
+
+    grid = np.asarray(delaunay_mapper_9_3x3.source_plane_mesh_grid.array)
+    y, x = grid[4]
+    nearest = np.sort(np.linalg.norm(grid - grid[4], axis=1))[1]
+
+    fig, ax = plt.subplots()
+    try:
+        aplt.plot_inversion_reconstruction(
+            pixel_values=pixel_values,
+            mapper=delaunay_mapper_9_3x3,
+            zoom_to_brightest=True,
+            interpolated=interpolated,
+            ax=ax,
+        )
+
+        assert ax.get_xlim() == pytest.approx((x - 1.5 * nearest, x + 1.5 * nearest))
+        assert ax.get_ylim() == pytest.approx((y - 1.5 * nearest, y + 1.5 * nearest))
+    finally:
+        plt.close(fig)
+
+
 @pytest.mark.parametrize("origin_imshow", ["upper", "lower"])
 @pytest.mark.parametrize("imshow_origin", ["upper", "lower"], indirect=True)
 def test__plot_array__contours_follow_the_origin_passed_in(imshow_origin, origin_imshow):
