@@ -173,9 +173,14 @@ def test__jax_gradient_matches_finite_differences(options):
         interpolated = jnp.where(used, outputs[4] * values[outputs[2]], 0.0).sum(axis=1)
         return (interpolated**2).sum() + (outputs[5] ** 2).sum()
 
+    # One compiled function gives the values and the gradient. Outside `jax.jit` every operation is
+    # compiled on its own, which took most of the time of this test.
+    value_and_grad = jax.jit(jax.value_and_grad(total_from))
+
     step = 1.0e-6
-    difference = (total_from(step) - total_from(-step)) / (2.0 * step)
-    assert jax.grad(total_from)(0.0) == pytest.approx(float(difference), rel=1.0e-5)
+    upper, lower = value_and_grad(step)[0], value_and_grad(-step)[0]
+    difference = (upper - lower) / (2.0 * step)
+    assert value_and_grad(0.0)[1] == pytest.approx(float(difference), rel=1.0e-5)
 
 
 def test__mesh__the_options_reach_the_regularization(grid_2d_sub_1_7x7):
