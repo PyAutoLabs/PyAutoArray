@@ -15,6 +15,7 @@ from autoarray.inversion.linear_obj.linear_obj import LinearObj
 from autoarray.settings import Settings
 from autoarray.inversion.linear_obj.func_list import AbstractLinearObjFuncList
 from autoarray.inversion.mappers.abstract import Mapper
+from autoarray.operators.convolver import _without_blurring_image_warning
 from autoarray.structures.arrays.uniform_2d import Array2D
 
 from autoarray.inversion.inversion.imaging_numba import inversion_imaging_numba_util
@@ -788,10 +789,12 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
                 mapped = Array2D(values=mapped, mask=self.mask)
 
                 if use_operated_for_linear_func:
-                    mapped = self.psf.convolved_image_from(
-                        image=mapped,
-                        blurring_image=None,
-                    ).array
+                    # The linear objects have no light outside the mask, so there is none to blur in.
+                    with _without_blurring_image_warning():
+                        mapped = self.psf.convolved_image_from(
+                            image=mapped,
+                            blurring_image=None,
+                        ).array
 
                     mapped = Array2D(values=mapped, mask=self.mask)
 

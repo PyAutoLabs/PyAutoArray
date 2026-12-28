@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import importlib.util
 
 from astropy import units
@@ -75,7 +76,8 @@ def test__from_gaussian__small_datasets__kernel_keeps_full_requested_shape(monke
 
     image = aa.Array2D.ones(shape_native=(16, 16), pixel_scales=0.1)
 
-    blurred_image = convolver.convolved_image_from(image=image, blurring_image=None)
+    with pytest.warns(UserWarning, match="No blurring_image provided"):
+        blurred_image = convolver.convolved_image_from(image=image, blurring_image=None)
 
     assert blurred_image.shape_native == (16, 16)
 
@@ -172,9 +174,10 @@ def test__convolve_imaged_from__no_blurring__matches_scipy_convolve2d_with_blurr
 
     convolver = aa.Convolver(kernel=kernel)
 
-    blurred_masked_im_1 = convolver.convolved_image_from(
-        image=masked_image, blurring_image=None
-    )
+    with pytest.warns(UserWarning, match="No blurring_image provided"):
+        blurred_masked_im_1 = convolver.convolved_image_from(
+            image=masked_image, blurring_image=None
+        )
 
     assert blurred_masked_image_via_scipy == pytest.approx(
         blurred_masked_im_1.array, 1e-4
@@ -491,7 +494,10 @@ def test__convolve_over_sample_size__validation():
     convolver = aa.Convolver(kernel=kernel_fine, convolve_over_sample_size=2)
 
     # Binned (image-resolution) input is a distinct, explicit error.
-    with pytest.raises(aa.exc.KernelException):
+    with (
+        pytest.warns(UserWarning, match="No blurring_image provided"),
+        pytest.raises(aa.exc.KernelException),
+    ):
         convolver.convolved_image_from(
             image=np.ones(mask.pixels_in_mask), blurring_image=None, mask=mask
         )
@@ -546,9 +552,10 @@ def test__convolve_over_sample_size__blurring_mask_padding__delta_kernel_identit
     values_sub = rng.random(mask.pixels_in_mask * s**2)
 
     convolver = aa.Convolver(kernel=kernel, state=state, convolve_over_sample_size=s)
-    convolved = convolver.convolved_image_from(
-        image=values_sub, blurring_image=None, mask=mask
-    )
+    with pytest.warns(UserWarning, match="No blurring_image provided"):
+        convolved = convolver.convolved_image_from(
+            image=values_sub, blurring_image=None, mask=mask
+        )
 
     binned = values_sub.reshape(mask.pixels_in_mask, s**2).mean(axis=1)
 
@@ -1151,11 +1158,17 @@ def test__convolved_image_from__jax_fft__tight_frame_matches_linear_convolution(
         for n in trimmed_shape_for_kernel(np.array(mask), kernel_shape, buffer=1)
     )
 
-    convolved = convolver.convolved_image_from(
-        image=image,
-        blurring_image=blurring_image if use_blurring_image else None,
-        xp=jnp,
+    warns = (
+        nullcontext()
+        if use_blurring_image
+        else pytest.warns(UserWarning, match="No blurring_image provided")
     )
+    with warns:
+        convolved = convolver.convolved_image_from(
+            image=image,
+            blurring_image=blurring_image if use_blurring_image else None,
+            xp=jnp,
+        )
 
     images = [image, blurring_image] if use_blurring_image else [image]
 

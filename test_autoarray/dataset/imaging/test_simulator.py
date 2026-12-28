@@ -312,11 +312,16 @@ def test__simulate_and_fit__oversampled_psf__consistent_with_fit_side_convolutio
     )
     padded_grid = aa.Grid2D.from_mask(mask=padded_mask, over_sample_size=s)
 
-    convolved_padded = psf.convolved_image_from(
-        image=gaussian_on(padded_grid.over_sampled),
-        blurring_image=None,
-        mask=padded_mask,
-    )
+    # There is no light outside the padded frame, and its own blurring region is outside it too.
+    with (
+        pytest.warns(UserWarning, match="No blurring_image provided"),
+        pytest.warns(UserWarning, match="Mask padded"),
+    ):
+        convolved_padded = psf.convolved_image_from(
+            image=gaussian_on(padded_grid.over_sampled),
+            blurring_image=None,
+            mask=padded_mask,
+        )
     convolved_padded = aa.Array2D(values=convolved_padded, mask=padded_mask)
 
     simulator = aa.SimulatorImaging(

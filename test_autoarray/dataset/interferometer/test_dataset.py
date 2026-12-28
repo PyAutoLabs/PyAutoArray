@@ -315,7 +315,7 @@ def test__different_interferometer_without_mock_objects__customize_constructor_i
 
 
 def test__apply_sparse_operator__disable_jax_overrides_an_explicit_use_jax(
-    monkeypatch, mask_2d_7x7
+    monkeypatch, mask_2d_7x7, caplog
 ):
     # `PYAUTO_DISABLE_JAX=1` is a harness-level override, not a preference: it is
     # the documented way to force the NumPy path and the smoke profiles set it so
@@ -374,9 +374,11 @@ def test__apply_sparse_operator__disable_jax_overrides_an_explicit_use_jax(
     monkeypatch.setattr(aa.Interferometer, "psf_precision_operator_from", original)
 
     monkeypatch.setenv("PYAUTO_DISABLE_JAX", "1")
+    caplog.clear()
     operator_under_kill_switch = np.asarray(
         dataset().psf_precision_operator_from(use_jax=True)
     )
+    assert "`PYAUTO_DISABLE_JAX=1` is set" in caplog.text
     operator_default_under_kill_switch = np.asarray(
         dataset().psf_precision_operator_from()
     )
