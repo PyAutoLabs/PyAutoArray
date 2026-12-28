@@ -779,7 +779,8 @@ class Mapper(LinearObj):
         distances = np.linalg.norm(
             np.asarray(self.source_plane_mesh_grid.array) - np.asarray(centre), axis=1
         )
-        distances = distances[distances > 0.0]
+        # Pixels at the same position up to rounding error are not neighbours.
+        distances = distances[distances > 1.0e-8 * (x_max - x_min)]
 
         if len(distances) == 0:
             return (x_min, x_max, y_min, y_max)
