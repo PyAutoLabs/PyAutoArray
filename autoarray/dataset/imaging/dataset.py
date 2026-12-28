@@ -1,6 +1,8 @@
 import copy
 import logging
+import sys
 import time
+import warnings
 import numpy as np
 from pathlib import Path
 from typing import Optional, Union
@@ -141,6 +143,77 @@ def _check_companion_sky_frames(data, noise_map, kernel) -> None:
                 f"against the other. Load them all with orientation='native', or all with the default so each is "
                 f"resolved."
             )
+
+
+def _is_changed_by_flip(values: np.ndarray, mask=None) -> bool:
+    """
+    Whether the noise-map (with its `mask`) or PSF kernel (no `mask`) with these native `values` would be different
+    upside down. A constant noise-map and a round PSF are the same (to a relative `1e-6`).
+
+    The unmasked pixels of a noise-map are compared one by one, because a few of them may be scaled to huge values.
+    Those of a PSF are compared to its peak, because its faint wings are only known to rounding.
+    """
+    values = np.asarray(values, dtype="float64")
+    inside = np.ones(values.shape, dtype=bool) if mask is None else ~np.asarray(mask)
+
+    flipped = values[::-1][inside]
+    values = values[inside]
+
+    if values.size == 0:
+        return False
+
+    atol = 1.0e-6 * np.max(np.abs(values)) if mask is None else 0.0
+
+    return not any(
+        np.allclose(values, other, rtol=1.0e-6, atol=atol, equal_nan=True)
+        for other in (values[0], flipped)
+    )
+
+
+# The datasets these libraries make themselves (e.g. a masked copy, or one loaded from a fit) do not repeat the warning.
+_LIBRARIES = ("autoarray", "autogalaxy", "autolens")
+
+
+def _warn_companion_rows(data, noise_map, kernel) -> None:
+    """
+    Warn if the data are in a known sky frame but the rows of the noise-map or PSF kernel were never resolved (a
+    `"native"` load of a file without the `PYROWS` card), so that they may be upside down.
+
+    There is no warning for an array which is the same upside down, or for a dataset which the libraries make.
+    """
+    from autoarray.structures.arrays import orientation as orientation_util
+
+    sky_frame = orientation_util.sky_frame_from(data)
+
+    if sky_frame == orientation_util.SKY_FRAME_UNKNOWN:
+        return
+
+    # The code which called `Imaging.__init__`.
+    caller = str(sys._getframe(2).f_globals.get("__name__"))
+
+    if caller.split(".")[0] in _LIBRARIES:
+        return
+
+    names = [
+        name
+        for name, array, mask in (
+            ("noise-map", noise_map, noise_map.mask),
+            ("PSF", kernel, None),
+        )
+        if array is not None
+        and not orientation_util.rows_native_from(array)
+        and _is_changed_by_flip(values=array.native.array, mask=mask)
+    ]
+
+    if names:
+        was, it = ("was", "it") if len(names) == 1 else ("were", "they")
+
+        warnings.warn(
+            f"The data of the imaging dataset is in sky frame {sky_frame!r}, but its {' and '.join(names)} {was} "
+            f"loaded with orientation='native' from a file whose row order was never resolved, so {it} may be upside "
+            f"down. If the first row of the file is the south, load it with orientation='north_up' instead.",
+            stacklevel=3,
+        )
 
 
 def _mask_in_data_frame_from(mask: Mask2D, data_frame: str) -> Mask2D:
@@ -379,6 +452,11 @@ class Imaging(AbstractDataset):
         self.psf = psf
 
         _check_companion_sky_frames(
+            data=self.data,
+            noise_map=self.noise_map,
+            kernel=None if psf is None else psf.kernel,
+        )
+        _warn_companion_rows(
             data=self.data,
             noise_map=self.noise_map,
             kernel=None if psf is None else psf.kernel,

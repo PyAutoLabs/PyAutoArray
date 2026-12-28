@@ -123,6 +123,13 @@ def solve_nnls(Q, q, solver_tol=None, max_iter=50, init=None):
 # <= 4e-13 for 1-2 extra iterations (16-19 in total), 1e-3 / 1e-4 buy one more digit per iteration.
 DATA_SCALED_TOL_FACTOR = 1.0e-2
 
+# The ``"raw"`` forward solve runs on the system multiplied by the number which makes the largest diagonal entry of
+# its matrix about this. The start and the tolerance of the PDIP are not relative to the solution, so without this the result
+# depended on the units of the data: on 9 captured and 18 simulated MGE systems, all converge to fnnls if the entry is
+# 1e1 to 1e13. The PDIP diverges below, and above it returns its start (with negative values) as converged. It needs
+# the fewest iterations at 1e6 to 1e8, which is also that of imaging data in electrons per second.
+RAW_DIAG_MAX = 1.0e7
+
 
 def data_scaled_solver_tol(q):
     """
@@ -229,11 +236,16 @@ def _raw_forward_polished(Q_pc, q_pc, Q, q, D, solver_tol, max_iter):
     Returns ``(y_out, converged, pdip_iter, (yp, sp, zp), ok, polish_iter)``:
     ``y_out`` the forward value (the polished iterate if ``ok``, else the mapped
     raw iterate), ``converged`` / ``pdip_iter`` the raw forward solve's flag and
-    iteration count, ``(yp, sp, zp)`` the point the backward pass starts from
+    iteration count (of the system in the units of ``RAW_DIAG_MAX``), ``(yp, sp, zp)`` the point the backward pass starts from
     (selected by the same ``ok``), ``ok`` whether the polish was accepted and
     ``polish_iter`` its iteration count.
     """
     import jax.numpy as jnp
+
+    # The nearest power of two, so nothing is rounded.
+    exponent = jnp.round(0.5 * jnp.log2(jnp.max(jnp.diag(Q)) / RAW_DIAG_MAX))
+    scale = jnp.ldexp(jnp.ones((), dtype=Q.dtype), exponent.astype(int))
+    Q, q, D = Q / scale**2, q / scale, D * scale
 
     tol = data_scaled_solver_tol(q) if solver_tol is None else solver_tol
     x, s, z, converged, pdip_iter = solve_nnls(Q, q, solver_tol=tol, max_iter=max_iter)

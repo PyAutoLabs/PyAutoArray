@@ -804,6 +804,8 @@ def test__interferometer_sparse_operator__no_regularization_value_added_to_diag(
     `no_regularization_add_to_curvature_diag_value` stabiliser. The sparse path must apply this
     exactly as the dense (mapping formalism) path does.
     """
+    value = 0.5
+
     mask, rng, dataset, dataset_sparse = _sparse_parity_setup()
 
     mapper = _mapper_from(
@@ -819,12 +821,12 @@ def test__interferometer_sparse_operator__no_regularization_value_added_to_diag(
     )
 
     inversion = aa.Inversion(
-        dataset=dataset_sparse, linear_obj_list=[linear_obj, mapper]
+        dataset=dataset_sparse,
+        linear_obj_list=[linear_obj, mapper],
+        settings=aa.Settings(no_regularization_add_to_curvature_diag_value=value),
     )
 
     assert inversion.no_regularization_index_list == [0, 1]
-
-    value = inversion.settings.no_regularization_add_to_curvature_diag_value
 
     curvature_matrix = np.array(inversion.curvature_matrix)
 

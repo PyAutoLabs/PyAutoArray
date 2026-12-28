@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from autonerves import cached_property
 
 from autoarray.dataset.imaging.dataset import Imaging
+from autoarray.inversion.inversion import inversion_util
 from autoarray.inversion.inversion.dataset_interface import DatasetInterface
 from autoarray.inversion.inversion.imaging.abstract import AbstractInversionImaging
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -352,7 +353,11 @@ class InversionImagingSparseNumba(AbstractInversionImaging):
             curvature_matrix = (
                 inversion_imaging_numba_util.curvature_matrix_with_added_to_diag_from(
                     curvature_matrix=curvature_matrix,
-                    value=self.settings.no_regularization_add_to_curvature_diag_value,
+                    value=inversion_util.no_regularization_diag_value_from(
+                        curvature_matrix=curvature_matrix,
+                        no_regularization_index_list=self.no_regularization_index_list,
+                        settings=self.settings,
+                    ),
                     # An array, because numba is dropping support for list arguments.
                     no_regularization_index_list=np.asarray(
                         self.no_regularization_index_list, dtype=np.int64

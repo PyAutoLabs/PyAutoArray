@@ -564,8 +564,12 @@ def test__one_dataset__joint_floor_does_not_modify_its_inversion():
     """
     With one dataset the combined matrix is the inversion's own cached array until the floor is changed.
     """
+    settings = aa.Settings(
+        use_positive_only_solver=False,
+        no_regularization_add_to_curvature_diag_value=0.1,
+    )
     inversion, _ = _child(
-        "mapping", REGULARIZATIONS["constant"], POSITIVE_NEGATIVE, with_func_list=True
+        "mapping", REGULARIZATIONS["constant"], settings, with_func_list=True
     )
     before = np.array(inversion.curvature_matrix)
 
@@ -580,9 +584,7 @@ def test__one_dataset__joint_floor_does_not_modify_its_inversion():
 
     difference = np.diag(joint.group_inversion_list[0].curvature_matrix - before)
 
-    assert difference[:2] == pytest.approx(
-        0.5 - inversion.settings.no_regularization_add_to_curvature_diag_value
-    )
+    assert difference[:2] == pytest.approx(0.4)
     assert (difference[2:] == 0.0).all()
     assert (inversion.curvature_matrix == before).all()
 
