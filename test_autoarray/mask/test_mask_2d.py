@@ -797,3 +797,26 @@ def test__circular_radius__offset_centre_circular_mask__returns_radius(centre):
     )
 
     assert mask.circular_radius == pytest.approx(0.8, abs=0.1)
+
+
+@pytest.mark.filterwarnings("error:No blurring_image provided")
+def test__unmasked_blurred_array_from__is_the_blurred_centre_of_the_padded_array():
+    """The padding plays the role of the blurring image, so omitting it is not warned about."""
+    psf = aa.Convolver(
+        kernel=aa.Array2D.no_mask(
+            values=[[0.0, 1.0, 0.0], [1.0, 2.0, 1.0], [0.0, 3.0, 0.0]], pixel_scales=1.0
+        )
+    )
+    # One bright pixel in the padding, next to the centre of the top row of the image.
+    values = np.zeros((5, 5))
+    values[0, 2] = 1.0
+    padded_array = aa.Array2D.no_mask(values=values, pixel_scales=1.0)
+
+    blurred = padded_array.mask.unmasked_blurred_array_from(
+        padded_array=padded_array, psf=psf, image_shape=(3, 3)
+    )
+
+    expected = np.zeros((3, 3))
+    expected[0, 1] = 3.0
+
+    assert blurred.native.array == pytest.approx(expected, abs=1.0e-12)

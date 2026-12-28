@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from autoarray import Mask2D
 
+from contextlib import contextmanager
 import numpy as np
 from pathlib import Path
 from typing import Optional, Tuple, Union
@@ -16,6 +17,17 @@ from autoarray.structures.arrays.uniform_2d import Array2D
 from autoarray.structures.grids.uniform_2d import Grid2D
 
 from autoarray import exc
+
+
+@contextmanager
+def _without_blurring_image_warning():
+    """
+    Silence the convolver's "No blurring_image provided" warning, and no other, for a caller which
+    omits the blurring image on purpose. The warning still fires for every other caller.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="No blurring_image provided")
+        yield
 
 
 class ConvolverState:

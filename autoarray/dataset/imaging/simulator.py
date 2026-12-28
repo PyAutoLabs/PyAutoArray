@@ -1,12 +1,14 @@
 import logging
-import warnings
 
 import numpy as np
 from typing import Optional, Union
 
 from autoarray.dataset.imaging.dataset import Imaging
 from autoarray.structures.arrays.uniform_2d import Array2D
-from autoarray.operators.convolver import Convolver
+from autoarray.operators.convolver import (
+    Convolver,
+    _without_blurring_image_warning,
+)
 from autoarray.mask.mask_2d import Mask2D
 
 from autoarray import exc
@@ -240,10 +242,7 @@ class SimulatorImaging:
         # "No blurring_image provided" warning is therefore not actionable here and
         # is silenced, while it still fires for every other convolver caller.
         if not image_is_convolved:
-            with warnings.catch_warnings():
-                warnings.filterwarnings(
-                    "ignore", message="No blurring_image provided"
-                )
+            with _without_blurring_image_warning():
                 if self.use_real_space_convolution:
                     image = self.psf.convolved_image_via_real_space_from(
                         image=image,

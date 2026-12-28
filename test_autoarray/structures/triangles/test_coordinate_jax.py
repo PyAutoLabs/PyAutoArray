@@ -409,44 +409,61 @@ def _fuzz_points(limits, deflect, n_extra):
 
 def _containing_by_route(route, lattice, vertices, points, monkeypatch):
     """
-    `containing_indices` of every point under ``route``, with the vertex table a traced argument
-    (as on the solver path) under ``jit`` + ``vmap``. A fresh closure and ``jax.clear_caches()``
-    force a re-trace, since the route is read at trace time.
+    What ``route`` keeps, with the vertex table a traced argument (as on the solver path) under
+    ``jit`` + ``vmap``, as
+
+    - the mask of the triangles which contain every point, eight triangles to a byte,
+    - the number of them,
+    - the `containing_indices` of an even sample of up to `_FUZZ_CHUNK` of the points.
+
+    The indices are the padded ``where`` of the mask, which costs many times the mask itself, so
+    they are not compared at every point. For the same reason NumPy packs the mask.
+
+    A fresh closure and ``jax.clear_caches()`` force a re-trace, since the route is read at trace
+    time.
     """
     monkeypatch.setattr(triangles_array, "_STEP0_CONTAINMENT", route)
     jax.clear_caches()
 
-    def containing(vertices, point):
+    def mask(vertices, point):
         point = Point(point[0], point[1])
         triangles = lattice.with_vertices(vertices)
-        # The routed mask itself, kept to _FUZZ_WIDE entries: `containing_indices` truncates at
-        # MAX_CONTAINING_SIZE, which a folded (deflected) table can exceed.
         inside = triangles._step0_point_mask(point)
         if inside is None:
             inside = point.mask(triangles.triangles)
-        wide = jnp.where(inside, size=_FUZZ_WIDE, fill_value=-1)[0]
-        return jnp.concatenate(
-            (triangles.containing_indices(point), wide, jnp.sum(inside)[None])
+        return inside
+
+    def containing(vertices, point):
+        return lattice.with_vertices(vertices).containing_indices(
+            Point(point[0], point[1])
         )
 
-    batched = jax.jit(jax.vmap(containing, in_axes=(None, 0)))
     vertices = jnp.asarray(vertices)
 
     n = points.shape[0]
     padded = np.concatenate(
         (points, np.repeat(points[-1:], (-n) % _FUZZ_CHUNK, axis=0))
     )
-    out = [
-        np.asarray(batched(vertices, jnp.asarray(padded[i : i + _FUZZ_CHUNK])))
-        for i in range(0, padded.shape[0], _FUZZ_CHUNK)
-    ]
-    return np.concatenate(out)[:n]
+    batched = jax.jit(jax.vmap(mask, in_axes=(None, 0)))
+    packed, total = [], []
+    for i in range(0, padded.shape[0], _FUZZ_CHUNK):
+        inside = np.asarray(batched(vertices, jnp.asarray(padded[i : i + _FUZZ_CHUNK])))
+        packed.append(np.packbits(inside, axis=1))
+        total.append(np.count_nonzero(inside, axis=1))
+
+    sample = points[:: -(-n // _FUZZ_CHUNK)]
+    indices = jax.jit(jax.vmap(containing, in_axes=(None, 0)))(
+        vertices, jnp.asarray(sample)
+    )
+
+    return (
+        np.concatenate(packed)[:n],
+        np.concatenate(total)[:n],
+        np.asarray(indices),
+    )
 
 
 _FUZZ_REFERENCE = {}
-
-# Width of the routed-mask comparison (see `_containing_by_route`).
-_FUZZ_WIDE = 64
 
 
 def _fuzz_reference(name, limits, deflect, n_extra, monkeypatch):
@@ -490,23 +507,30 @@ def test__step0_route_is_bit_identical_to_gather(
     in the same order, for every vertex (exact ties), edge midpoint, centroid and random point
     of each geometry, with the vertex table traced under ``jit`` + ``vmap``.
     """
-    points, reference = _fuzz_reference(name, limits, deflect, n_extra, monkeypatch)
+    points, (packed, contained, indices) = _fuzz_reference(
+        name, limits, deflect, n_extra, monkeypatch
+    )
     lattice, vertices = _fuzz_setup(limits, deflect)
 
-    result = _containing_by_route(route, lattice, vertices, points, monkeypatch)
-
-    mismatched = np.flatnonzero(np.any(result != reference, axis=1))
-    assert mismatched.size == 0, (
-        f"{route} on {name}: {mismatched.size} of {points.shape[0]} points differ from gather, "
-        f"first at {points[mismatched[0]]}: {result[mismatched[0]]} vs {reference[mismatched[0]]}"
+    route_packed, _, route_indices = _containing_by_route(
+        route, lattice, vertices, points, monkeypatch
     )
 
-    # The fuzz really exercises ties (vertices kept by several triangles) and misses, and the
-    # wide comparison covers every contained triangle.
-    contained = reference[:, -1]
+    mismatched = np.flatnonzero(np.any(route_packed != packed, axis=1))
+    assert mismatched.size == 0, (
+        f"{route} on {name}: {mismatched.size} of {points.shape[0]} points differ from gather, "
+        f"first at {points[mismatched[0]]}: triangles "
+        f"{np.flatnonzero(np.unpackbits(route_packed[mismatched[0]]))} vs "
+        f"{np.flatnonzero(np.unpackbits(packed[mismatched[0]]))}"
+    )
+    assert np.array_equal(route_indices, indices)
+
+    # The fuzz really exercises ties (vertices kept by several triangles) and misses, in the
+    # sample of the points whose indices are compared too.
     assert np.any(contained >= 2)
     assert np.any(contained == 0)
-    assert np.all(contained < _FUZZ_WIDE)
+    assert np.any(indices[:, 1] >= 0)
+    assert np.any(indices[:, 0] == -1)
 
 
 @pytest.mark.parametrize("route", STEP0_ROUTES)

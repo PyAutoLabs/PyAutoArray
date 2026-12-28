@@ -1040,14 +1040,16 @@ def test__several_sources__jax_gradient_of_the_lens_model(positive):
         )
 
     points = jnp.array([0.45, 0.6])
-    _, gradients = jax.jit(jax.vmap(jax.value_and_grad(value_from)))(points)
-    value = jax.jit(value_from)
+    step = 1.0e-4
 
-    for point, gradient in zip(points, gradients):
-        step = 1.0e-4
-        expected = (value(point + step) - value(point - step)) / (2.0 * step)
+    # One compiled function, as compiling the value on its own too takes most of the time.
+    function = jax.jit(jax.vmap(jax.value_and_grad(value_from)))
+    values, gradients = function(jnp.concatenate([points, points + step, points - step]))
+    _, upper, lower = jnp.split(values, 3)
 
-        assert float(gradient) == pytest.approx(float(expected), rel=1.0e-3)
+    assert np.asarray(gradients[:2]) == pytest.approx(
+        np.asarray(upper - lower) / (2.0 * step), rel=1.0e-3
+    )
 
 
 @pytest.mark.parametrize("positive", [False, True])
@@ -1068,12 +1070,13 @@ def test__several_sources__jax_gradient(positive):
         )
 
     point = jnp.array([0.3, -0.5])
-    gradient = np.asarray(jax.jit(jax.grad(value_from))(point))
-    value = jax.jit(value_from)
+    # One compiled function, as compiling the value on its own too takes most of the time.
+    function = jax.jit(jax.value_and_grad(value_from))
+    gradient = np.asarray(function(point)[1])
 
     for index in range(2):
         step = 1.0e-3 * np.eye(2)[index]
-        expected = (value(point + step) - value(point - step)) / 2.0e-3
+        expected = (function(point + step)[0] - function(point - step)[0]) / 2.0e-3
         assert gradient[index] == pytest.approx(float(expected), rel=1.0e-3, abs=1.0e-3)
 
 

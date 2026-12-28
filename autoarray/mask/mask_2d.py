@@ -1005,9 +1005,13 @@ class Mask2D(Mask):
             The blurred and trimmed ``Array2D`` of shape ``image_shape``.
         """
 
-        blurred_image = psf.convolved_image_from(
-            image=padded_array, blurring_image=None
-        )
+        from autoarray.operators.convolver import _without_blurring_image_warning
+
+        # The padding is trimmed below, so it plays the role of the blurring image.
+        with _without_blurring_image_warning():
+            blurred_image = psf.convolved_image_from(
+                image=padded_array, blurring_image=None
+            )
 
         return self.trimmed_array_from(
             padded_array=blurred_image, image_shape=image_shape

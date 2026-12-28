@@ -660,25 +660,27 @@ def test__jax__gradient_and_no_retrace(settings):
     for parameters in np.array([[12.0, -6.0, 5.0, 0.1], [-4.0, 12.0, 0.2, 3.0]]):
         assert np.all(np.isfinite(function(jnp.asarray(parameters))[1]))
 
-    assert len(traces) == 1
-
     step = 1.0e-4
 
-    for parameters, value, gradient in result_list:
-        assert float(value) == pytest.approx(term_from(parameters, xp=np), rel=1.0e-7)
-
+    for parameters, _, gradient in result_list:
+        # The compiled values, which are compared to NumPy below: a NumPy inversion takes far longer.
         differences = [
             (
-                term_from(parameters + step * unit, xp=np)
-                - term_from(parameters - step * unit, xp=np)
+                function(jnp.asarray(parameters + step * unit))[0]
+                - function(jnp.asarray(parameters - step * unit))[0]
             )
             / (2.0 * step)
             for unit in np.eye(4)
         ]
 
         assert np.asarray(gradient) == pytest.approx(
-            differences, rel=1.0e-4, abs=1.0e-4
+            np.asarray(differences), rel=1.0e-4, abs=1.0e-4
         )
+
+    assert len(traces) == 1
+
+    for parameters, value, _ in result_list:
+        assert float(value) == pytest.approx(term_from(parameters, xp=np), rel=1.0e-7)
 
 
 # ===================================================================

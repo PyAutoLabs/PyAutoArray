@@ -358,9 +358,10 @@ def _profile_subtracted_data_from(masked_imaging):
         values=5.0 * np.exp(-(grid[:, 0] ** 2 + grid[:, 1] ** 2) / 0.5),
         mask=masked_imaging.mask,
     )
-    blurred = masked_imaging.psf.convolved_image_from(
-        image=profile, blurring_image=None
-    )
+    with pytest.warns(UserWarning, match="No blurring_image provided"):
+        blurred = masked_imaging.psf.convolved_image_from(
+            image=profile, blurring_image=None
+        )
     return masked_imaging.data - blurred
 
 
@@ -713,6 +714,7 @@ def _mapper_with_invalid_slots_from(mapper):
 
 
 @requires_jax
+@pytest.mark.filterwarnings("error:No blurring_image provided")
 def test__sparse__mapper_with_invalid_stencil_slots__matches_mapping_inversion(
     masked_imaging_7x7, delaunay_mapper_9_3x3
 ):

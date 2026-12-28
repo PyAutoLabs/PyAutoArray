@@ -346,6 +346,7 @@ def test__inversion_imaging__via_linear_obj_func_and_mapper__force_edge_pixels_t
     assert isinstance(inversion, aa.InversionImagingMapping)
 
 
+@pytest.mark.filterwarnings("error:No blurring_image provided")
 def test__inversion_imaging__compare_mapping_and_sparse_operator_values(
     masked_imaging_7x7, delaunay_mapper_9_3x3
 ):
