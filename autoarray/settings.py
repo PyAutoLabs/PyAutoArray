@@ -30,6 +30,7 @@ class Settings:
         certified_tau_rel: Optional[float] = None,
         nnls_preconditioning_no_mapper: Optional[str] = None,
         lazy_sparse_operator: Optional[str] = None,
+        no_regularization_add_to_curvature_diag_fraction: Optional[float] = None,
     ):
         """
         The settings of an Inversion, customizing how a linear set of equations are solved for.
@@ -102,10 +103,10 @@ class Settings:
             If `True`, all coordinates of all pixelization source mesh grids have pixels outside their border
             relocated to their edge.
         no_regularization_add_to_curvature_diag_value
-            If a linear func object does not have a corresponding regularization, this value is added to its
-            diagonal entries of the curvature regularization matrix to ensure the matrix is positive-definite.
-            The packaged configuration defaults to `1.0e-3`; workspaces may override it. The addition is absolute,
-            so its effect depends on the scale of the curvature matrix.
+            A fixed value which is used in place of `no_regularization_add_to_curvature_diag_fraction`. Its effect
+            depends on the units of the data: one which is negligible for data in electrons per second can make a fit
+            to the same data in counts wrong. `None` (default) uses the fraction. It is not read from the
+            configuration.
         nnls_solver_tol
             Convergence tolerance (infinity-norm KKT residual) of the JAX positive-only (NNLS) interior-point
             solve. `None` (default) uses jaxnnls's own tolerance ``min(n * eps * 5e3, 1e-2)`` (~1.7e-9 at
@@ -267,7 +268,7 @@ class Settings:
               ``"jacobi"``.
               On the SLaM `source_lp[1]` MGE model (2 x 20 lens + 20 source Gaussians) Jacobi scaling made 14/48
               near-truth points hit the 50-iteration cap with wrong log-likelihoods (signal-free Gaussian columns,
-              whose diagonal is only `no_regularization_add_to_curvature_diag_value`, become degenerate
+              whose diagonal is only the small value added to every such parameter, become degenerate
               coordinates on which the PDIP dual diverges); the raw solve converges on all of them in 16-19
               iterations (PyAutoArray#571).
             - ``"jacobi"`` -- the Jacobi-preconditioned solve, as for mapper inversions.
@@ -287,6 +288,11 @@ class Settings:
               inside a multiprocessing worker. When the config is ``"off"``, `PYAUTO_SETUP=auto` turns it
               on, unless this argument is given explicitly (see
               `autoarray.dataset.lazy_operator.lazy_sparse_operator_enabled`).
+        no_regularization_add_to_curvature_diag_fraction
+            If a linear func object does not have a corresponding regularization (e.g. a multi-Gaussian expansion), a
+            small value is added to its diagonal entries of the curvature matrix to ensure the matrix is
+            positive-definite. It is this fraction of the largest of these entries, so a fit does not depend on the
+            units of the data. `None` (default) reads the packaged value (`1.0e-11`).
         """
         self.use_mixed_precision = use_mixed_precision
         self.nnls_solver_tol = nnls_solver_tol
@@ -296,8 +302,11 @@ class Settings:
         self._use_positive_only_solver = use_positive_only_solver
         self._use_edge_zeroed_pixels = use_edge_zeroed_pixels
         self._use_border_relocator = use_border_relocator
-        self._no_regularization_add_to_curvature_diag_value = (
+        self.no_regularization_add_to_curvature_diag_value = (
             no_regularization_add_to_curvature_diag_value
+        )
+        self._no_regularization_add_to_curvature_diag_fraction = (
+            no_regularization_add_to_curvature_diag_fraction
         )
         self._log_det_method = log_det_method
         self._regularization_term_method = regularization_term_method
@@ -362,13 +371,16 @@ class Settings:
         return self._use_border_relocator
 
     @property
-    def no_regularization_add_to_curvature_diag_value(self):
-        if self._no_regularization_add_to_curvature_diag_value is None:
-            return conf.instance["general"]["inversion"][
-                "no_regularization_add_to_curvature_diag_value"
-            ]
+    def no_regularization_add_to_curvature_diag_fraction(self) -> float:
+        if self._no_regularization_add_to_curvature_diag_fraction is None:
+            try:
+                return conf.instance["general"]["inversion"][
+                    "no_regularization_add_to_curvature_diag_fraction"
+                ]
+            except KeyError:
+                return 1.0e-11
 
-        return self._no_regularization_add_to_curvature_diag_value
+        return self._no_regularization_add_to_curvature_diag_fraction
 
     @property
     def nnls_warm_start_memo(self) -> bool:

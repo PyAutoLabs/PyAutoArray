@@ -36,6 +36,56 @@ def curvature_matrix_diag_via_psf_weighted_noise_from(
     return xp.dot(mapping_matrix.T, xp.dot(psf_weighted_noise, mapping_matrix))
 
 
+# The value added if the data have no information on any parameter without regularization, so that all of
+# their diagonal entries are zero and there is no scale to take a fraction of. Any positive value makes the
+# solution zero. A tiny one does not matter to the other datasets of a joint inversion.
+NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA = 1.0e-30
+
+
+def no_regularization_diag_value_from(
+    curvature_matrix: np.ndarray,
+    no_regularization_index_list: List,
+    settings: "Settings",
+    xp=np,
+):
+    """
+    The value which is added to the diagonal of the `curvature_matrix` for the parameters without regularization
+    (e.g. the intensities of the Gaussians of a multi-Gaussian expansion), so that it can be inverted if they are
+    degenerate.
+
+    It is the fraction `Settings.no_regularization_add_to_curvature_diag_fraction` of the largest diagonal entry of
+    those parameters. The curvature matrix scales as one over the noise squared, so a fixed value would be negligible
+    for data in one unit and dominate the data in another. With a fraction, a fit does not depend on the units of its
+    data.
+
+    A fixed value is only used if it is given as `Settings(no_regularization_add_to_curvature_diag_value=...)`.
+
+    Parameters
+    ----------
+    curvature_matrix
+        The curvature matrix, before anything is added to its diagonal.
+    no_regularization_index_list
+        The indices of the parameters without regularization, of which there must be at least one.
+    settings
+        The settings which have the fraction or the fixed value.
+    xp
+        The array module to use (`numpy` by default; pass `jax.numpy` for JAX support).
+    """
+    if settings.no_regularization_add_to_curvature_diag_value is not None:
+        return settings.no_regularization_add_to_curvature_diag_value
+
+    index = np.asarray(no_regularization_index_list)
+
+    value = settings.no_regularization_add_to_curvature_diag_fraction * xp.max(
+        curvature_matrix[index, index]
+    )
+
+    if xp is np:
+        return float(value) or NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA
+
+    return xp.where(value == 0.0, NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA, value)
+
+
 def curvature_matrix_with_added_to_diag_from(
     curvature_matrix: np.ndarray,
     value: float,
@@ -50,10 +100,7 @@ def curvature_matrix_with_added_to_diag_from(
     makes it positive definite, such that the inversion is performed without raising an error.
 
     This function adds the caller-supplied `value` to the diagonal entries selected by
-    `no_regularization_index_list`. The normal inversion path reads this value from
-    `Settings.no_regularization_add_to_curvature_diag_value`; the packaged configuration defaults to
-    `1.0e-3`, and workspaces may override it. The addition is absolute, so its effect depends on the scale of
-    the curvature matrix.
+    `no_regularization_index_list`. An inversion gets the value from `no_regularization_diag_value_from`.
 
     Parameters
     ----------
@@ -140,7 +187,12 @@ def curvature_matrix_via_mapping_matrix_from(
     ):
         curvature_matrix = curvature_matrix_with_added_to_diag_from(
             curvature_matrix=curvature_matrix,
-            value=settings.no_regularization_add_to_curvature_diag_value,
+            value=no_regularization_diag_value_from(
+                curvature_matrix=curvature_matrix,
+                no_regularization_index_list=no_regularization_index_list,
+                settings=settings,
+                xp=xp,
+            ),
             no_regularization_index_list=no_regularization_index_list,
             xp=xp,
         )
@@ -374,7 +426,7 @@ def reconstruction_positive_only_from(
         gradient is the Jacobi-space relaxed-KKT pass as in ``"jacobi"`` -- see
         :func:`autoarray.util.jax_nnls.solve_nnls_primal_raw_forward`. Jacobi scaling makes the signal-free
         columns of linear-object-only (MGE) inversions, whose diagonal is only the
-        ``no_regularization_add_to_curvature_diag_value`` floor, degenerate coordinates on which the PDIP dual
+        ``no_regularization_diag_value_from`` floor, degenerate coordinates on which the PDIP dual
         diverges; the caller (`AbstractInversion.reconstruction`) therefore passes ``"raw"`` for inversions with
         no `Mapper` -- see `AbstractInversion.positive_only_preconditioning_used`. Ignored on the NumPy path.
 

@@ -2167,7 +2167,7 @@ class AbstractInversion:
 
         - `cho_factor` raises `LinAlgError` when the matrix is not positive-definite. `np.linalg.inv` raises only
           on an exactly singular matrix, so an indefinite `curvature_reg_matrix` -- which the inversion does
-          encounter, hence `Settings.no_regularization_add_to_curvature_diag_value` -- previously returned a
+          encounter, hence `Settings.no_regularization_add_to_curvature_diag_fraction` -- previously returned a
           plausible-looking covariance with no error and no warning. A covariance is only defined for a
           positive-definite matrix, so failing here is correct and is handled by the callers in
           `inversion/plot/inversion_plots.py`.

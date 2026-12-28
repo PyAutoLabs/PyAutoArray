@@ -4,6 +4,7 @@ from typing import List, Optional, Tuple
 from autonerves import cached_property
 
 from autoarray import exc
+from autoarray.inversion.inversion import inversion_util
 from autoarray.inversion.inversion.abstract import AbstractInversion
 from autoarray.inversion.linear_obj.func_list import AbstractLinearObjFuncList
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -313,6 +314,25 @@ def param_index_list_from(
     ]
 
 
+def _is_above_added_value(diag: np.ndarray, settings: Settings) -> np.ndarray:
+    """
+    Whether the data contribute to the diagonal entries of the parameters without regularization of a curvature matrix,
+    as opposed to only the value of `inversion_util.no_regularization_diag_value_from` which was added to them all.
+    """
+    value = settings.no_regularization_add_to_curvature_diag_value
+
+    if value is not None:
+        return diag - value != 0.0
+
+    # The value is a fraction of the largest entry before the addition.
+    fraction = settings.no_regularization_add_to_curvature_diag_fraction
+    value = np.max(diag) * fraction / (1.0 + fraction)
+
+    return (np.max(diag) > inversion_util.NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA) & (
+        diag > value * (1.0 + 1.0e-12)
+    )
+
+
 def _check_keys_constrained(
     group_spec,
     inversion_list: List[AbstractInversion],
@@ -333,11 +353,16 @@ def _check_keys_constrained(
         inversion = inversion_list[inversion_index]
 
         diag = np.array(np.diag(inversion.curvature_matrix))
-        diag[
-            inversion.no_regularization_index_list
-        ] -= inversion.settings.no_regularization_add_to_curvature_diag_value
+        is_constrained = diag != 0.0
 
-        constrained[np.asarray(param_index)] |= diag != 0.0
+        index = inversion.no_regularization_index_list
+
+        if len(index) > 0:
+            is_constrained[index] = _is_above_added_value(
+                diag=diag[index], settings=inversion.settings
+            )
+
+        constrained[np.asarray(param_index)] |= is_constrained
 
     start = 0
 
@@ -375,8 +400,10 @@ def group_inversion_summed_from(
     regularization coefficient by the number of datasets.
 
     Every inversion adds a small value to the diagonal of its curvature matrix for parameters without regularization
-    (`Settings.no_regularization_add_to_curvature_diag_value`). It is a property of the solve, not of the data, so the
-    combined matrix carries it once, as a single inversion of all the data would, rather than once per dataset.
+    (`inversion_util.no_regularization_diag_value_from`). It is a fraction of the diagonal of that dataset, so the
+    values are summed like the matrices are, and those of a dataset with small values are not set by another in other
+    units. If the settings have a fixed value instead, the combined matrix carries it once, as a single inversion of
+    all the data would, rather than once per dataset.
 
     Parameters
     ----------
@@ -416,7 +443,7 @@ def group_inversion_summed_from(
     curvature_matrix = None
     data_vector = None
 
-    # The floor the sum below accumulates on each parameter, in units of the parameter's diagonal entry.
+    # The fixed values the sum below accumulates on each parameter, in units of the parameter's diagonal entry.
     floor_dict = {}
 
     for inversion_index, param_index in zip(
@@ -427,7 +454,8 @@ def group_inversion_summed_from(
         # A NumPy-only inversion (e.g. numba) may be a child of a JAX joint inversion.
         curvature_matrix_i = xp.asarray(inversion.curvature_matrix)
         data_vector_i = xp.asarray(inversion.data_vector)
-        floor = inversion.settings.no_regularization_add_to_curvature_diag_value
+        # Zero if the inversion added a fraction, which stays.
+        floor = inversion.settings.no_regularization_add_to_curvature_diag_value or 0.0
 
         if flux_scale_list is not None:
             flux_scale = flux_scale_list[inversion_index]
@@ -477,9 +505,13 @@ def group_inversion_summed_from(
     floor = settings.no_regularization_add_to_curvature_diag_value
 
     # A parameter in one dataset with no flux scale already has the floor exactly once, so nothing is added.
-    if floor_dict and (
-        flux_scale_list is not None
-        or any(floor_list != [floor] for floor_list in floor_dict.values())
+    if (
+        floor is not None
+        and floor_dict
+        and (
+            flux_scale_list is not None
+            or any(floor_list != [floor] for floor_list in floor_dict.values())
+        )
     ):
         index = np.asarray(list(floor_dict))
         excess = xp.asarray([floor - sum(values) for values in floor_dict.values()])
