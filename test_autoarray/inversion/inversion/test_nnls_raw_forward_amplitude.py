@@ -310,6 +310,7 @@ def test__raw_forward_gradient_is_finite_and_non_zero(jnp, name):
         assert np.any(gq != 0.0)
 
 
+@requires_jax
 @pytest.mark.parametrize("scale", [1.0e-6, 1.0e-4, 1.0e4, 1.0e6])
 @pytest.mark.parametrize("name", NAMES)
 def test__raw_forward_does_not_depend_on_the_units_of_the_data(jnp, name, scale):
