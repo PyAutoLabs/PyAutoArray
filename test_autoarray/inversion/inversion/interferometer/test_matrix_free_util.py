@@ -814,7 +814,11 @@ def test__matrix_free_util__imports_and_runs_with_jax_blocked():
             ).interpolator_from(
                 source_plane_data_grid=grid, source_plane_mesh_grid=image_mesh_grid
             ),
-            regularization=aa.reg.Constant(coefficient=1.0),
+            # Positive definite. The matrix of `Constant` is singular to rounding, so its log
+            # determinant is finite on some processors and -inf on others.
+            regularization=aa.reg.ConstantZeroth(
+                coefficient_neighbor=1.0, coefficient_zeroth=1.0
+            ),
         )
 
         inversion = aa.Inversion(

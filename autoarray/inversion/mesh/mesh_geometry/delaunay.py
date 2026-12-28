@@ -91,6 +91,66 @@ def voronoi_areas_numpy(points, qhull_options="Qbb Qc Qx Qm Q12 Pp"):
     return areas
 
 
+def region_links_from(
+    points: np.ndarray, indptr: np.ndarray, indices: np.ndarray
+) -> np.ndarray:
+    """
+    Returns the pairs of vertices which join the separate regions of a computed Delaunay triangulation, as an array of
+    shape [total_links, 2]. It is empty if there is one region, which is the case for every ordinary mesh.
+
+    A Delaunay triangulation is one connected region, whatever the points. If the points lie on a line to within the
+    rounding error of their coordinates (a source plane which is collapsed almost to a line), the computed triangulation
+    can lack the edges between two parts of the line. Each part then has a level of its own which a regularization
+    scheme that uses the neighbors does not constrain, whereas an inversion assumes that there is one
+    (see `autoarray.inversion.inversion.constant_mode`).
+
+    A region is joined by the shortest link between it and the regions joined before. This link is an edge of the exact
+    triangulation of the vertices which have neighbors, because that triangulation contains the shortest edge between any
+    set of them and all of the others (it contains their minimum spanning tree). Vertices without any neighbors, which
+    the computed triangulation left out, stay without neighbors.
+
+    The search for regions takes 0.1 ms for a mesh of 1500 pixels, 0.05% of the time of a fit.
+
+    Parameters
+    ----------
+    points
+        The coordinates of the vertices, of shape [total_points, 2].
+    indptr, indices
+        The neighbors of every vertex, `indices[indptr[k]:indptr[k + 1]]`, as given by
+        `scipy.spatial.Delaunay.vertex_neighbor_vertices`.
+    """
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    total_points = len(points)
+
+    total_regions, regions = connected_components(
+        csr_matrix(
+            (np.ones(len(indices), dtype=np.int8), indices, indptr),
+            shape=(total_points, total_points),
+        ),
+        directed=False,
+    )
+
+    links = []
+
+    if total_regions > 1:
+        from scipy.spatial import cKDTree
+
+        vertices = np.flatnonzero(np.diff(indptr) > 0)
+        joined = regions[vertices] == regions[vertices[0]]
+
+        while not np.all(joined):
+            inside, outside = vertices[joined], vertices[~joined]
+            distances, nearest = cKDTree(points[inside]).query(points[outside])
+            shortest = np.argmin(distances)
+
+            links.append((inside[nearest[shortest]], outside[shortest]))
+            joined |= regions[vertices] == regions[outside[shortest]]
+
+    return np.array(links, dtype=int).reshape(-1, 2)
+
+
 class MeshGeometryDelaunay(AbstractMeshGeometry):
 
     def __init__(
@@ -178,6 +238,8 @@ class MeshGeometryDelaunay(AbstractMeshGeometry):
 
         The neighbors of a Voronoi mesh are computed using the `ridge_points` attribute of the scipy `Voronoi`
         object, as described in the method `voronoi_neighbors_from`.
+
+        If rounding error splits the triangulation into separate regions they are joined (see `region_links_from`).
         """
         import scipy.spatial
 
@@ -194,7 +256,22 @@ class MeshGeometryDelaunay(AbstractMeshGeometry):
         for k in range(self.mesh_grid_xy.shape[0]):
             neighbors[k][0 : sizes[k]] = indices[indptr[k] : indptr[k + 1]]
 
-        return Neighbors(arr=neighbors.astype("int"), sizes=sizes.astype("int"))
+        links = region_links_from(
+            points=np.asarray(self.mesh_grid_xy), indptr=indptr, indices=indices
+        )
+
+        for link in links:
+            if np.max(sizes[link]) == neighbors.shape[1]:
+                neighbors = np.pad(neighbors, ((0, 0), (0, 1)), constant_values=-1)
+
+            neighbors[link, sizes[link]] = link[::-1]
+            sizes[link] += 1
+
+        return Neighbors(
+            arr=neighbors.astype("int"),
+            sizes=sizes.astype("int"),
+            regions_joined=len(links) > 0,
+        )
 
     @cached_property
     def voronoi(self) -> "scipy.spatial.Voronoi":

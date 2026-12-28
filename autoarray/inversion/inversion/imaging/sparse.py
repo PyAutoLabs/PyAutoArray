@@ -403,10 +403,16 @@ class InversionImagingSparse(AbstractInversionImaging):
                     mapper_0=mapper_i, mapper_1=mapper_j
                 )
 
-                curvature_matrix[
-                    mapper_param_range_i[0] : mapper_param_range_i[1],
-                    mapper_param_range_j[0] : mapper_param_range_j[1],
-                ] = off_diag
+                if self._xp is np:
+                    curvature_matrix[
+                        mapper_param_range_i[0] : mapper_param_range_i[1],
+                        mapper_param_range_j[0] : mapper_param_range_j[1],
+                    ] = off_diag
+                else:
+                    curvature_matrix = curvature_matrix.at[
+                        mapper_param_range_i[0] : mapper_param_range_i[1],
+                        mapper_param_range_j[0] : mapper_param_range_j[1],
+                    ].set(off_diag)
 
         return curvature_matrix
 

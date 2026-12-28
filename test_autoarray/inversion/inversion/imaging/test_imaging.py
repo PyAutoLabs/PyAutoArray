@@ -554,6 +554,107 @@ def test__sparse__profile_subtracted_data__matches_mapping_inversion__jax_jit(
         )
 
 
+@requires_jax
+@pytest.mark.parametrize("total_mappers", [1, 2])
+@pytest.mark.parametrize("with_linear_func", [False, True])
+def test__sparse__several_mappers__matches_mapping_inversion__jax(
+    masked_imaging_7x7,
+    delaunay_mapper_9_3x3,
+    rectangular_mapper_7x7_3x3,
+    total_mappers,
+    with_linear_func,
+):
+    """
+    One and two mappers, with and without a linear function list, give the terms of the dense inversion with JAX,
+    eagerly and under `jax.jit`.
+    """
+    import jax
+
+    jax.config.update("jax_enable_x64", True)
+
+    import jax.numpy as jnp
+
+    settings = aa.Settings(use_positive_only_solver=False)
+    mask = masked_imaging_7x7.mask
+    sparse_operator = masked_imaging_7x7.apply_sparse_operator().sparse_operator
+
+    matrix = np.random.default_rng(seed=1).normal(size=(mask.pixels_in_mask, 2))
+
+    def terms_from(data_values, xp, sparse_operator):
+        linear_obj_list = [
+            type(mapper)(
+                interpolator=mapper.interpolator,
+                regularization=aa.reg.Constant(coefficient=coefficient),
+                image_plane_mesh_grid=mapper.image_plane_mesh_grid,
+                xp=xp,
+            )
+            for mapper, coefficient in (
+                (delaunay_mapper_9_3x3, 1.0),
+                (rectangular_mapper_7x7_3x3, 2.0),
+            )[:total_mappers]
+        ]
+        if with_linear_func:
+            linear_obj_list.append(
+                aa.m.MockLinearObjFuncList(
+                    parameters=2,
+                    mapping_matrix=matrix,
+                    operated_mapping_matrix_override=matrix,
+                )
+            )
+        inversion = aa.Inversion(
+            dataset=aa.DatasetInterface(
+                data=aa.Array2D(values=data_values, mask=mask),
+                noise_map=masked_imaging_7x7.noise_map,
+                grids=masked_imaging_7x7.grids,
+                psf=masked_imaging_7x7.psf,
+                sparse_operator=sparse_operator,
+            ),
+            linear_obj_list=linear_obj_list,
+            settings=settings,
+            xp=xp,
+        )
+        if sparse_operator is not None:
+            assert isinstance(inversion, InversionImagingSparse)
+
+        model_data = sum(
+            model_data.array
+            for model_data in inversion.mapped_reconstructed_operated_data_dict.values()
+        )
+        chi_squared = (
+            ((data_values - model_data) / masked_imaging_7x7.noise_map.array) ** 2
+        ).sum()
+
+        return (
+            inversion.curvature_matrix,
+            inversion.data_vector,
+            chi_squared,
+            inversion.regularization_term
+            + inversion.log_det_curvature_reg_matrix_term
+            - inversion.log_det_regularization_matrix_term,
+        )
+
+    data_values = np.array(masked_imaging_7x7.data.array)
+    data_values += np.linspace(0.0, 1.0, data_values.size)
+
+    expected = terms_from(data_values, xp=np, sparse_operator=None)
+
+    def sparse_terms_from(data_values):
+        return terms_from(data_values, xp=jnp, sparse_operator=sparse_operator)
+
+    for terms in (
+        sparse_terms_from(jnp.asarray(data_values)),
+        jax.jit(sparse_terms_from)(jnp.asarray(data_values)),
+    ):
+        for value, reference in zip(terms, expected):
+            reference = np.asarray(reference)
+            np.testing.assert_allclose(
+                np.asarray(value),
+                reference,
+                rtol=1.0e-6,
+                atol=1.0e-10 * np.abs(reference).max(),
+            )
+
+
 def _mapper_with_invalid_slots_from(mapper):
     """
     Returns a copy of `mapper` whose stencil table carries every kind of entry

@@ -3,6 +3,68 @@ import pytest
 
 import autoarray as aa
 
+from autoarray.inversion.mesh.mesh_geometry.delaunay import region_links_from
+
+
+def _links_from(points, edges):
+    neighbors = [
+        [j for edge in edges for i, j in (edge, edge[::-1]) if i == k]
+        for k in range(len(points))
+    ]
+
+    return region_links_from(
+        points=np.array(points),
+        indptr=np.cumsum([0] + [len(n) for n in neighbors]),
+        indices=np.array(sum(neighbors, []), dtype=int),
+    ).tolist()
+
+
+def test__region_links_from():
+    points = [[0.0, 0.0], [0.0, 1.0], [0.0, 2.0], [0.0, 3.5], [0.0, 4.0], [0.0, -9.0]]
+
+    # One region, with and without a vertex which the triangulation left out.
+    assert _links_from(points[:3], [(0, 1), (1, 2)]) == []
+    assert _links_from(points[:4], [(0, 1), (1, 2)]) == []
+
+    # Two regions are joined by their nearest vertices, and three with two links.
+    assert _links_from(points, [(0, 1), (1, 2), (3, 4)]) == [[2, 3]]
+    assert _links_from(points + [[0.0, 9.0], [0.0, 8.0]], [(6, 7), (0, 1), (3, 4)]) == [
+        [1, 3],
+        [4, 7],
+    ]
+
+
+def test__neighbors__separate_regions_are_joined(grid_2d_sub_1_7x7, monkeypatch):
+    import scipy.spatial
+
+    class DelaunaySplit(scipy.spatial.Delaunay):
+        # Vertices 0, 1 and 2, and vertices 3 and 4.
+        vertex_neighbor_vertices = (
+            np.array([0, 2, 4, 6, 7, 8]),
+            np.array([1, 2, 0, 2, 0, 1, 4, 3]),
+        )
+
+    monkeypatch.setattr(scipy.spatial, "Delaunay", DelaunaySplit)
+
+    mesh_geometry = aa.MeshGeometryDelaunay(
+        mesh=aa.mesh.Delaunay(pixels=5),
+        mesh_grid=aa.Grid2DIrregular(
+            values=[[0.0, 0.0], [1.0, 0.0], [0.5, 1.0], [0.5, 2.0], [0.0, 3.0]]
+        ),
+        data_grid=grid_2d_sub_1_7x7,
+    )
+
+    neighbors = mesh_geometry.neighbors
+
+    assert neighbors.sizes.tolist() == [2, 2, 3, 2, 1]
+    assert neighbors.tolist() == [
+        [1, 2, -1],
+        [0, 2, -1],
+        [0, 1, 3],
+        [4, 2, -1],
+        [3, -1, -1],
+    ]
+
 
 def test__neighbors(grid_2d_sub_1_7x7):
 
