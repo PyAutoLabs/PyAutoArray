@@ -1,6 +1,6 @@
 """
-`Adapt(smooth_counts=True)`: the signal of a mesh pixel is averaged with a divisor which does not jump when a data
-point crosses into another mesh pixel.
+`smooth_counts`, on by default for every scheme which adapts to the signal of the mesh pixels: that signal is averaged
+with a divisor which does not jump when a data point crosses into another mesh pixel.
 """
 
 import importlib.util
@@ -24,6 +24,8 @@ ADAPT_CLASSES = [
     aa.reg.AdaptSplitPower,
     aa.reg.AdaptSplitZeroth,
     aa.reg.AdaptSplitZerothPower,
+    aa.reg.MaternAdaptKernel,
+    aa.reg.MaternAdaptPowerKernel,
 ]
 
 
@@ -113,18 +115,22 @@ def test__an_untouched_mesh_pixel_has_no_signal(monkeypatch):
 
 
 @pytest.mark.parametrize("cls", ADAPT_CLASSES)
-def test__the_option_reaches_the_regularization_matrix(cls, delaunay_mapper_9_3x3):
-    default = cls(inner_coefficient=1.0, outer_coefficient=3.0)
-    off = cls(inner_coefficient=1.0, outer_coefficient=3.0, smooth_counts=False)
-    on = cls(inner_coefficient=1.0, outer_coefficient=3.0, smooth_counts=True)
+def test__it_reaches_the_regularization_matrix_and_is_on_by_default(
+    cls, delaunay_mapper_9_3x3
+):
+    kwargs = dict(inner_coefficient=1.0, outer_coefficient=3.0)
 
-    matrix = [
+    default, on, off = [
         reg.regularization_matrix_from(linear_obj=delaunay_mapper_9_3x3)
-        for reg in (default, off, on)
+        for reg in (
+            cls(**kwargs),
+            cls(**kwargs, smooth_counts=True),
+            cls(**kwargs, smooth_counts=False),
+        )
     ]
 
-    assert (matrix[0] == matrix[1]).all()
-    assert np.abs(matrix[2] - matrix[0]).max() > 1e-3
+    assert (default == on).all()
+    assert np.abs(on - off).max() > 1e-3
 
 
 def test__the_zeroth_order_term_uses_it_too(delaunay_mapper_9_3x3):
@@ -141,25 +147,32 @@ def test__the_zeroth_order_term_uses_it_too(delaunay_mapper_9_3x3):
     )
 
 
-@pytest.mark.parametrize("cls", ADAPT_CLASSES)
-def test__a_scheme_which_does_not_use_it_looks_the_same_to_autofit(cls):
-    """PyAutoFit hashes the positional arguments of a constructor, and those attributes of an instance."""
-    assert "smooth_counts" not in inspect.getfullargspec(cls).args
-
-    off = cls()
-    assert not hasattr(off, "smooth_counts")
-    assert not hasattr(off, "__identifier_fields__")
-    assert not off.uses_smooth_counts
-
-    on = cls(smooth_counts=True)
-    assert on.uses_smooth_counts
-    assert on.__identifier_fields__[-1] == "smooth_counts"
-    assert all(hasattr(on, name) for name in on.__identifier_fields__)
-    assert pickle.loads(pickle.dumps(on)).uses_smooth_counts
+def test__brightness_zeroth_uses_it_by_default(delaunay_mapper_9_3x3):
+    default, on, off = [
+        reg.regularization_weights_from(linear_obj=delaunay_mapper_9_3x3)
+        for reg in (
+            aa.reg.BrightnessZeroth(),
+            aa.reg.BrightnessZeroth(smooth_counts=True),
+            aa.reg.BrightnessZeroth(smooth_counts=False),
+        )
+    ]
+    assert (default == on).all()
+    assert np.abs(on - off).max() > 1e-3
 
 
-def test__it_can_be_set_after_the_constructor():
-    """`af.Model(al.reg.Adapt, smooth_counts=True)` makes the instance first and sets the attribute afterwards."""
-    reg = aa.reg.Adapt()
-    reg.smooth_counts = True
-    assert reg.uses_smooth_counts
+@pytest.mark.parametrize("cls", ADAPT_CLASSES + [aa.reg.BrightnessZeroth])
+def test__it_is_in_the_identifier_of_a_search(cls):
+    """
+    PyAutoFit hashes the positional arguments of a constructor. A fit which was made before this was the default must
+    not resume with it on, so it has to be one of them.
+    """
+    assert "smooth_counts" in inspect.getfullargspec(cls).args
+
+
+@pytest.mark.parametrize("cls", ADAPT_CLASSES + [aa.reg.BrightnessZeroth])
+def test__an_object_pickled_by_an_earlier_version_counts_as_it_did(cls):
+    reg = cls()
+    assert pickle.loads(pickle.dumps(reg)).smooth_counts
+
+    del reg.__dict__["smooth_counts"]
+    assert not pickle.loads(pickle.dumps(reg)).smooth_counts

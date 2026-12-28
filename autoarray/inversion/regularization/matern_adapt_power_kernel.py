@@ -20,6 +20,7 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
         jitter: Optional[float] = None,
         jitter_relative: bool = True,
         power: float = 1.0,
+        smooth_counts: bool = True,
     ):
         """
         Regularization which uses a Matern smoothing kernel with regularization weights that adapt to the
@@ -79,6 +80,9 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
             matrix at the power ``2 * power``. The default ``1.0`` is the ``Constant`` convention; ``2.0`` is the
             legacy ``MaternAdaptKernel`` convention. This is a convention switch, not a model parameter -- the
             shipped prior config fixes it as a ``Constant`` prior so a search never samples it.
+        smooth_counts
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``). ``True``
+            by default.
         """
         super().__init__(
             scale=scale,
@@ -88,6 +92,7 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
             signal_scale=signal_scale,
             jitter=jitter,
             jitter_relative=jitter_relative,
+            smooth_counts=smooth_counts,
         )
 
         self.power = power
@@ -109,7 +114,9 @@ class MaternAdaptPowerKernel(MaternAdaptKernel):
         The regularization weights.
         """
         pixel_signals = linear_obj.pixel_signals_from(
-            signal_scale=self.signal_scale, xp=xp
+            signal_scale=self.signal_scale,
+            xp=xp,
+            smooth_counts=self.smooth_counts,
         )
 
         return adapt_regularization_weights_from(

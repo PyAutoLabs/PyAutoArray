@@ -132,6 +132,16 @@ def test__inversion_imaging__via_mapper(
     )
 
 
+def _with_varying_adapt_data(mapper):
+    """The mapper, with an adapt image which is not uniform: every pixel has the same signal if it is."""
+    mapper = copy.copy(mapper)
+    mapper.interpolator = copy.copy(mapper.interpolator)
+    mapper.interpolator.adapt_data = aa.Array2D.no_mask(
+        values=np.linspace(0.1, 1.0, 9), shape_native=(3, 3), pixel_scales=0.1
+    )
+    return mapper
+
+
 def test__inversion_imaging__via_regularizations(
     masked_imaging_7x7_no_blur,
     delaunay_mapper_9_3x3,
@@ -157,7 +167,7 @@ def test__inversion_imaging__via_regularizations(
         np.ones(9), 1.0e-4
     )
 
-    mapper = copy.copy(delaunay_mapper_9_3x3)
+    mapper = _with_varying_adapt_data(delaunay_mapper_9_3x3)
     mapper.regularization = regularization_adaptive_brightness
 
     inversion = aa.Inversion(
@@ -166,7 +176,10 @@ def test__inversion_imaging__via_regularizations(
     )
 
     assert inversion.log_det_curvature_reg_matrix_term == pytest.approx(
-        47.410169, 1.0e-4
+        50.530372, 1.0e-4
+    )
+    assert inversion.log_det_curvature_reg_matrix_term == pytest.approx(
+        np.linalg.slogdet(inversion.curvature_reg_matrix)[1], 1.0e-8
     )
     assert inversion.mapped_reconstructed_operated_data == pytest.approx(
         np.ones(9), 1.0e-4
