@@ -19,6 +19,9 @@ from autoarray.inversion.regularization.abstract import regularization_mesh_grid
 
 
 class MaternAdaptKernel(MaternKernel):
+    # An object which was pickled by an earlier version has no `smooth_counts` of its own, and uses this value.
+    smooth_counts = False
+
     def __init__(
         self,
         scale: float = 1.0,
@@ -28,6 +31,7 @@ class MaternAdaptKernel(MaternKernel):
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
         jitter_relative: bool = True,
+        smooth_counts: bool = True,
     ):
         """
         Regularization which uses a Matern smoothing kernel to regularize the solution with regularization weights
@@ -101,7 +105,9 @@ class MaternAdaptKernel(MaternKernel):
             scheme scales as ``coefficient^-4``, so a fixed ``1e-8`` exceeds it at large
             coefficients, where the coefficient then has almost no effect, and is lost in
             rounding at small ones, where the Cholesky can fail. See :func:`apply_jitter`.
-
+        smooth_counts
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``). ``True``
+            by default.
         """
         super().__init__(
             coefficient=0.0,
@@ -115,6 +121,7 @@ class MaternAdaptKernel(MaternKernel):
         validate_coefficient(coefficient=outer_coefficient, name="outer_coefficient")
         self.outer_coefficient = outer_coefficient
         self.signal_scale = signal_scale
+        self.smooth_counts = smooth_counts
 
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -136,7 +143,9 @@ class MaternAdaptKernel(MaternKernel):
         The regularization weights.
         """
         pixel_signals = linear_obj.pixel_signals_from(
-            signal_scale=self.signal_scale, xp=xp
+            signal_scale=self.signal_scale,
+            xp=xp,
+            smooth_counts=self.smooth_counts,
         )
 
         return adapt_regularization_weights_from(

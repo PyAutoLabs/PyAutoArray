@@ -357,7 +357,7 @@ def test__threshold__terms_are_continuous_across_it(monkeypatch):
     """The two NumPy routes agree at the coefficient where one takes over from the other."""
     from autoarray.inversion.inversion import abstract
 
-    inversion = _inversion(aa.reg.AdaptSplit(300.0, 150.0, 0.4))
+    inversion = _inversion(aa.reg.AdaptSplit(150.0, 75.0, 0.4))
     fraction = constant_mode.rounding_fractions_from(
         regularization_matrix=inversion.regularization_matrix,
         constraints=np.array([np.sum(inversion.curvature_matrix)]),
@@ -370,7 +370,7 @@ def test__threshold__terms_are_continuous_across_it(monkeypatch):
         monkeypatch.setattr(
             abstract, "CONSTANT_MODE_ROUNDING_FRACTION_MAX", factor * fraction
         )
-        inversion = _inversion(aa.reg.AdaptSplit(300.0, 150.0, 0.4))
+        inversion = _inversion(aa.reg.AdaptSplit(150.0, 75.0, 0.4))
         terms_list.append(_terms(inversion))
 
         assert inversion.constant_mode_separated is (factor < 1.0)
@@ -995,7 +995,7 @@ def test__several_sources__offset_is_the_same_for_every_lens_model(name, positiv
                     _terms(
                         _lens_sources_inversion(
                             name,
-                            1.0e-6,
+                            1.0e-5,
                             einstein_radius=einstein_radius,
                             mesh="delaunay",
                             outside=8,

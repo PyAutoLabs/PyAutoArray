@@ -6,6 +6,8 @@ most by a 1e-8 diagonal jitter. The evidence therefore normalises them with the 
 non-zero eigenvalues), and ``AbstractRegularization.has_constant_null_mode`` says which schemes those are.
 """
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -13,10 +15,22 @@ import autoarray as aa
 from autoarray import fixtures
 
 
+def _with_varying_adapt_data(mapper):
+    """The mapper, with an adapt image which is not uniform: every pixel has the same signal if it is."""
+    mapper = copy.copy(mapper)
+    mapper.interpolator = copy.copy(mapper.interpolator)
+    mapper.interpolator.adapt_data = aa.Array2D.no_mask(
+        values=np.linspace(0.1, 1.0, 9), shape_native=(3, 3), pixel_scales=0.1
+    )
+    return mapper
+
+
 def _mappers():
     return {
-        "delaunay": fixtures.make_delaunay_mapper_9_3x3(),
-        "rectangular": fixtures.make_rectangular_mapper_7x7_3x3(),
+        "delaunay": _with_varying_adapt_data(fixtures.make_delaunay_mapper_9_3x3()),
+        "rectangular": _with_varying_adapt_data(
+            fixtures.make_rectangular_mapper_7x7_3x3()
+        ),
     }
 
 

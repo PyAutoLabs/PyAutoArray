@@ -71,7 +71,7 @@ class BrightnessZeroth(AbstractRegularization):
         self,
         coefficient: float = 1.0,
         signal_scale: float = 1.0,
-        smooth_counts: bool = False,
+        smooth_counts: bool = True,
     ):
         """
         An adaptive regularization scheme which applies zeroth order regularization to pixels with low expected
@@ -106,7 +106,8 @@ class BrightnessZeroth(AbstractRegularization):
             A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
             low signal regions.
         smooth_counts
-            Whether the signal of a mesh pixel is averaged with a count that changes smoothly (see ``Adapt``).
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``). ``True``
+            by default.
         """
 
         super().__init__()

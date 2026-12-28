@@ -19,8 +19,7 @@ class AdaptSplitPower(AdaptSplit):
         signal_scale: float = 1.0,
         power: float = 1.0,
         jitter: Optional[float] = None,
-        *,
-        smooth_counts: bool = False,
+        smooth_counts: bool = True,
     ):
         """
         Regularization which uses the derivatives at a cross of four points around each pixel centre and values
@@ -79,7 +78,8 @@ class AdaptSplitPower(AdaptSplit):
             versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
             evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
         smooth_counts
-            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``).
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``). ``True``
+            by default.
         """
         super().__init__(
             inner_coefficient=inner_coefficient,
@@ -110,7 +110,7 @@ class AdaptSplitPower(AdaptSplit):
         pixel_signals = linear_obj.pixel_signals_from(
             signal_scale=self.signal_scale,
             xp=xp,
-            smooth_counts=self.uses_smooth_counts,
+            smooth_counts=self.smooth_counts,
         )
 
         return adapt_regularization_weights_from(
