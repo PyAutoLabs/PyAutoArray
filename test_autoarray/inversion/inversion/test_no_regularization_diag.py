@@ -228,6 +228,31 @@ def test__value_is_positive_if_the_data_have_no_information(backend):
     assert float(value) > 0.0
 
 
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__solution_is_zero_if_the_data_have_no_information(backend):
+    xp = _xp(backend)
+
+    def solution_from(data_vector):
+        return inversion_util.reconstruction_positive_only_from(
+            data_vector=data_vector,
+            curvature_reg_matrix=xp.eye(3)
+            * inversion_util.NO_REGULARIZATION_DIAG_VALUE_WITHOUT_DATA,
+            preconditioning="raw",
+            xp=xp,
+        )
+
+    assert np.all(np.asarray(solution_from(xp.zeros(3))) == 0.0)
+
+    if backend == "jax":
+        import jax
+
+        gradient = jax.grad(lambda q: xp.sum(solution_from(q)))(xp.zeros(3))
+        assert np.all(np.isfinite(gradient))
+
+        # A failed fit is not hidden.
+        assert not np.any(np.isfinite(solution_from(xp.full(3, np.nan))))
+
+
 def test__only_parameters_without_regularization_are_changed():
     inversion = _inversion("mapping", 1.0, with_mapper=True)
 

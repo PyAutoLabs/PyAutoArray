@@ -536,7 +536,8 @@ def reconstruction_positive_only_from(
                 max_iter=max_iter,
             )
             _record_pdip(converged, iterations)
-            return y * D
+            # The PDIP solution is not exactly zero, and `D` is very large if the data have no information.
+            return xp.where(xp.all(data_vector == 0.0), 0.0, y * D)
 
         if use_jacobi:
             # Ill-conditioned Q makes jaxnnls's relaxed-KKT backward pass
