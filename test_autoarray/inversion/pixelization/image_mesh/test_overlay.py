@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import autoarray as aa
 
@@ -503,6 +504,25 @@ def test__image_plane_mesh_grid_from__offset_mask__origin_shift_corrects():
             ]
         )
     ).all()
+
+
+@pytest.mark.parametrize("origin", [(0.3, 0.0), (1.0, -2.0), (50.0, 50.0)])
+def test__image_plane_mesh_grid_from__mask_origin_moves_the_points_with_the_mask(
+    origin,
+):
+    overlay = aa.image_mesh.Overlay(shape=(10, 10))
+
+    def mesh_grid_from(origin):
+        mask = aa.Mask2D.circular(
+            shape_native=(40, 40), pixel_scales=0.1, radius=1.5, origin=origin
+        )
+        return np.array(overlay.image_plane_mesh_grid_from(mask=mask))
+
+    centred = mesh_grid_from(origin=(0.0, 0.0))
+    moved = mesh_grid_from(origin=origin)
+
+    assert centred.shape == (80, 2)
+    assert moved == pytest.approx(centred + np.array(origin), abs=1.0e-8)
 
 
 def test__small_datasets__overlay_shape_is_capped_per_axis(monkeypatch):

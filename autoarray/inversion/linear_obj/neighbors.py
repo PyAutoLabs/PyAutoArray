@@ -2,7 +2,9 @@ import numpy as np
 
 
 class Neighbors(np.ndarray):
-    def __new__(cls, arr: np.ndarray, sizes: np.ndarray):
+    regions_joined = False
+
+    def __new__(cls, arr: np.ndarray, sizes: np.ndarray, regions_joined: bool = False):
         """
         Class packaging ndarrays describing the neighbors of every pixel in a mesh (e.g. `RectangularRTUAdaptDensity`).
 
@@ -35,8 +37,12 @@ class Neighbors(np.ndarray):
             An array which maps every pixelization pixel to the indexes of its neighbors.
         sizes
             An array containing the number of neighbors of every pixelization pixel.
+        regions_joined
+            Whether the mesh was computed as separate regions, which were joined by adding neighbors (see
+            `autoarray.inversion.mesh.mesh_geometry.delaunay.region_links_from`). This is False for ordinary meshes.
         """
         obj = arr.view(cls)
         obj.sizes = sizes
+        obj.regions_joined = regions_joined
 
         return obj
