@@ -19,6 +19,8 @@ class AdaptSplit(Adapt):
         outer_coefficient: float = 1.0,
         signal_scale: float = 1.0,
         jitter: Optional[float] = None,
+        *,
+        smooth_counts: bool = False,
     ):
         """
         Regularization which uses the derivatives at a cross of four points around each pixel centre and values
@@ -103,6 +105,8 @@ class AdaptSplit(Adapt):
             unless a coefficient is exactly zero, where the matrix would be singular without it (see ``jitter_from``). Earlier
             versions always added ``1.0e-8``, which exceeds the smoothness terms at small coefficients and made the
             evidence too high there; pass ``jitter=1.0e-8`` to reproduce them.
+        smooth_counts
+            Whether the signal of a mesh pixel is averaged with a divisor which changes smoothly (see ``Adapt``).
         """
 
         super().__init__(
@@ -110,6 +114,7 @@ class AdaptSplit(Adapt):
             outer_coefficient=outer_coefficient,
             signal_scale=signal_scale,
             jitter=jitter,
+            smooth_counts=smooth_counts,
         )
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:

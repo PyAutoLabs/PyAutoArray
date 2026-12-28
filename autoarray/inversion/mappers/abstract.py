@@ -495,7 +495,9 @@ class Mapper(LinearObj):
 
         return rows, cols, vals
 
-    def pixel_signals_from(self, signal_scale: float, xp=np) -> np.ndarray:
+    def pixel_signals_from(
+        self, signal_scale: float, xp=np, smooth_counts: bool = False
+    ) -> np.ndarray:
         """
         Returns the signal in each pixelization pixel, where this signal is an estimate of the expected signal
         each pixelization pixel contains given the data pixels it maps too.
@@ -507,6 +509,9 @@ class Mapper(LinearObj):
         signal_scale
             A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
             low signal regions.
+        smooth_counts
+            Whether the signals are divided by the summed interpolation weights instead of the number of mapped data
+            points (see `mapper_util.adaptive_pixel_signals_from()`).
 
         Raises
         ------
@@ -542,6 +547,7 @@ class Mapper(LinearObj):
             adapt_data=adapt_data,
             exclude_zero_weight_mappings=self.interpolator.exclude_zero_weight_mappings,
             zero_weight_tolerance=self.interpolator.zero_weight_tolerance,
+            smooth_counts=smooth_counts,
             xp=xp,
         )
 

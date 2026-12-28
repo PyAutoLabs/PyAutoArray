@@ -34,9 +34,11 @@ class MockMapper(Mapper):
         self._parameters = parameters
         self._pixel_signals = pixel_signals
 
-    def pixel_signals_from(self, signal_scale, xp=np):
+    def pixel_signals_from(self, signal_scale, xp=np, smooth_counts=False):
         if self._pixel_signals is None:
-            return super().pixel_signals_from(signal_scale=signal_scale)
+            return super().pixel_signals_from(
+                signal_scale=signal_scale, smooth_counts=smooth_counts
+            )
         return self._pixel_signals
 
     @property
