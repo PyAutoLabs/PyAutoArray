@@ -731,6 +731,23 @@ def test__kernel_table__number_of_places_follows_from_the_bandwidth():
     assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=np.nan) == 0
 
 
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+def test__kernel_table__points_at_the_edges_map_to_exactly_0_and_1(backend):
+    xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+
+    # Without exact edges, about half of these points would map to 1e-16 or 1 - 1e-16.
+    for seed in range(10):
+        points = np.random.default_rng(seed).normal(size=(2000, 2))
+        transform, _ = rectangular.create_transforms(
+            xp.asarray(points), mesh_pixels=16, xp=xp
+        )
+        unit = np.asarray(transform(xp.asarray(points)))
+
+        assert rectangular._kernel_table_blocks_from(2000, 16, 1.0) > 0
+        assert (unit[points.argmin(axis=0), [0, 1]] == 0.0).all()
+        assert (unit[points.argmax(axis=0), [0, 1]] == 1.0).all()
+
+
 def test__kernel_table__nan_and_infinite_queries(monkeypatch):
     points, w, n, bandwidth = _table_case("typical")
     q = _table_queries(points, total=5000)

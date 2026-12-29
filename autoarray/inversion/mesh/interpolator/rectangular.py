@@ -594,7 +594,7 @@ def create_transforms(
             else _kernel_cdf_via_table_from
         )
 
-        return via_table_from(
+        F_q = via_table_from(
             q=q,
             points=points,
             w=w,
@@ -605,6 +605,10 @@ def create_transforms(
             block_size=KERNEL_TABLE_BLOCK,
             xp=xp,
         )
+
+        # The table rounds differently from the sum which gives `F_lo` and `F_hi`, so the edges are given those values.
+        # A point at the edge then maps to exactly 0 or 1, and not to a neighbouring cell of the mesh.
+        return xp.where(q <= lo, F_lo, xp.where(q >= hi, F_hi, F_q))
 
     def transform(q):
         F_q = (F_raw_at_queries(q) - F_lo[None, :]) / denom[None, :]
