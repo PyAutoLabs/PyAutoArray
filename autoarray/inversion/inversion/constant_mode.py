@@ -53,7 +53,7 @@ A block is described by `(offset, params)`: the index of its first parameter and
 their sizes are Python integers and the levels are only used as indexes, so all functions may be called inside `jax.jit`.
 """
 
-from typing import NamedTuple, Tuple
+from typing import List, NamedTuple, Tuple
 
 import numpy as np
 
@@ -523,32 +523,43 @@ def rounding_fractions_from(
     )
 
 
-def solution_with_fixed_from(
+def _solution_scaled_from(matrix: np.ndarray, vector: np.ndarray, xp=np) -> np.ndarray:
+    """
+    The solution of a positive-definite system, which is factorized with a unit diagonal.
+    """
+    scale = 1.0 / xp.sqrt(xp.diagonal(matrix))
+    matrix = matrix * scale[:, None] * scale[None, :]
+
+    if xp is np:
+        from scipy.linalg import cho_factor, cho_solve
+
+        return scale * cho_solve(
+            cho_factor(matrix, lower=True, check_finite=False),
+            vector * scale,
+            check_finite=False,
+        )
+
+    from jax.scipy.linalg import cho_factor, cho_solve
+
+    return scale * cho_solve(cho_factor(matrix, lower=True), vector * scale)
+
+
+def _free_variables_from(
     curvature_matrix: np.ndarray,
     regularization_matrix: np.ndarray,
     data_vector: np.ndarray,
-    row_sums: np.ndarray,
+    row_sums_free: np.ndarray,
     blocks: Blocks,
     fixed: np.ndarray,
     xp=np,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[np.ndarray, List[int], np.ndarray]:
     """
-    Solves `(F + H) s = D` with the parameters of the boolean mask `fixed` held at zero, with the constant mode of every
-    block separated, and returns the solution, the gradient `D - (F + H) s` and the tolerance below which the gradient
-    counts as zero.
+    The solve of `solution_with_fixed_from`: the variables `u`, and the parameter which carries the level of every block
+    and the value of that level.
 
-    Fixed parameters keep their rows, replaced by those of the identity, so the shapes are static under `jax.jit`. The
-    level of a block is carried by the parameter `data_level_index_from` chooses of those which are not fixed. Links to
-    fixed pixels do penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries
-    of `H` in the fixed columns.
-
-    The gradient of a fixed parameter is positive if the solution would improve by making that parameter positive. Its
-    tolerance is relative to the terms which were summed. It must not be relative to the diagonal of `H`: the gradient
-    of a pixel in a block which is wrongly fixed as a whole contains the data only, and is negligible next to `H`.
+    `row_sums_free` holds the row sums of the `H` of the free parameters alone.
     """
     free = xp.where(fixed, 0.0, 1.0)
-
-    row_sums_free = (row_sums - xp.matmul(regularization_matrix, 1.0 - free)) * free
 
     curvature_matrix_free = curvature_matrix * free[:, None] * free[None, :]
 
@@ -595,28 +606,115 @@ def solution_with_fixed_from(
     matrix = matrix * free[:, None] * free[None, :] + xp.diag(1.0 - free)
     vector = vector * free
 
-    scale = 1.0 / xp.sqrt(xp.diagonal(matrix))
-    matrix = matrix * scale[:, None] * scale[None, :]
+    variables = _solution_scaled_from(matrix, vector, xp=xp)
 
-    if xp is np:
-        from scipy.linalg import cho_factor, cho_solve
+    return (
+        variables,
+        level_index_list,
+        _block_levels_from(variables, level_variables, xp=xp),
+    )
 
-        variables = scale * cho_solve(
-            cho_factor(matrix, lower=True, check_finite=False),
-            vector * scale,
-            check_finite=False,
-        )
+
+def _free_variables_reduced_from(
+    curvature_matrix: np.ndarray,
+    regularization_matrix: np.ndarray,
+    data_vector: np.ndarray,
+    row_sums_free: np.ndarray,
+    blocks: Blocks,
+    fixed: np.ndarray,
+) -> Tuple[np.ndarray, List[int], np.ndarray]:
+    """
+    `_free_variables_from` on the NumPy path, where shapes may depend on values: the fixed parameters are removed from the
+    matrices first. In a positive-only solution they are often most of them, so this is several times faster.
+    """
+    ids = np.flatnonzero(~fixed)
+
+    variables = np.zeros(fixed.shape[0])
+    level_index_list = [offset for offset, _ in blocks]
+    level_list = np.zeros(len(blocks))
+
+    # The place of every block among the free parameters. A block which is fixed as a whole has none.
+    blocks_free = {}
+
+    for i, (offset, params) in enumerate(blocks):
+        start, end = np.searchsorted(ids, (offset, offset + params))
+
+        if end > start:
+            blocks_free[i] = (int(start), int(end - start))
+
+    if ids.size == 0:
+        return variables, level_index_list, level_list
+
+    rows_columns = np.ix_(ids, ids)
+
+    if len(blocks_free) == 0:
+        # Only parameters without a constant mode are free.
+        matrix = curvature_matrix[rows_columns] + regularization_matrix[rows_columns]
+        variables[ids] = _solution_scaled_from(matrix, data_vector[ids])
+
+        return variables, level_index_list, level_list
+
+    variables[ids], index_list, values = _free_variables_from(
+        curvature_matrix=curvature_matrix[rows_columns],
+        regularization_matrix=regularization_matrix[rows_columns],
+        data_vector=data_vector[ids],
+        row_sums_free=row_sums_free[ids],
+        blocks=tuple(blocks_free.values()),
+        fixed=np.zeros(ids.size, dtype=bool),
+    )
+
+    for i, index, value in zip(blocks_free, index_list, values):
+        level_index_list[i] = ids[index]
+        level_list[i] = value
+
+    return variables, level_index_list, level_list
+
+
+def solution_with_fixed_from(
+    curvature_matrix: np.ndarray,
+    regularization_matrix: np.ndarray,
+    data_vector: np.ndarray,
+    row_sums: np.ndarray,
+    blocks: Blocks,
+    fixed: np.ndarray,
+    xp=np,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Solves `(F + H) s = D` with the parameters of the boolean mask `fixed` held at zero, with the constant mode of every
+    block separated, and returns the solution, the gradient `D - (F + H) s` and the tolerance below which the gradient
+    counts as zero.
+
+    Fixed parameters keep their rows, replaced by those of the identity, so the shapes are static under `jax.jit`. The
+    NumPy path removes them instead, which gives the same solution faster (`_free_variables_reduced_from`). The level of a block is carried by the parameter `data_level_index_from` chooses of those which are not fixed. Links to
+    fixed pixels do penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries
+    of `H` in the fixed columns.
+
+    The gradient of a fixed parameter is positive if the solution would improve by making that parameter positive. Its
+    tolerance is relative to the terms which were summed. It must not be relative to the diagonal of `H`: the gradient
+    of a pixel in a block which is wrongly fixed as a whole contains the data only, and is negligible next to `H`.
+    """
+    free = xp.where(fixed, 0.0, 1.0)
+
+    row_sums_free = (row_sums - xp.matmul(regularization_matrix, 1.0 - free)) * free
+
+    kwargs = {
+        "curvature_matrix": curvature_matrix,
+        "regularization_matrix": regularization_matrix,
+        "data_vector": data_vector,
+        "row_sums_free": row_sums_free,
+        "blocks": blocks,
+        "fixed": fixed,
+    }
+
+    if xp is np and np.any(fixed):
+        variables, level_index_list, level_list = _free_variables_reduced_from(**kwargs)
     else:
-        from jax.scipy.linalg import cho_factor, cho_solve
-
-        variables = scale * cho_solve(cho_factor(matrix, lower=True), vector * scale)
+        variables, level_index_list, level_list = _free_variables_from(**kwargs, xp=xp)
 
     # `H` acts on the differences from the level, in which a fixed pixel is minus the level, and on the level itself
     # through the row sums. The solution is only formed from the two for the terms of the data.
     differences = xp.array(variables)
     levels = xp.zeros(variables.shape[0])
-
-    level_list = _block_levels_from(variables, level_variables, xp=xp)
 
     for (offset, params), level_index, level in zip(
         blocks, level_index_list, level_list
@@ -656,9 +754,10 @@ The largest number of exact solves `positive_only_refined_from` makes to correct
 
 def _fixed_update_from(
     inputs: Tuple, blocks: Blocks, fixed: np.ndarray, xp=np
-) -> Tuple[np.ndarray, bool]:
+) -> Tuple[np.ndarray, bool, np.ndarray]:
     """
-    One pass of `positive_only_refined_from`: the updated mask of the parameters held at zero and whether it changed.
+    One pass of `positive_only_refined_from`: the updated mask of the parameters held at zero, whether it changed, and the
+    solution for the mask before the update.
     """
     solution, gradient, tolerance = solution_with_fixed_from(
         *inputs, blocks=blocks, fixed=fixed, xp=xp
@@ -667,7 +766,7 @@ def _fixed_update_from(
     negative = ~fixed & (solution < -_tolerance_from(solution, blocks=blocks, xp=xp))
     release = fixed & (gradient > tolerance) & ~xp.any(negative)
 
-    return (fixed | negative) & ~release, xp.any(negative | release)
+    return (fixed | negative) & ~release, xp.any(negative | release), solution
 
 
 @lazy_jit(static_argnames=("blocks", "passes_max"))
@@ -683,7 +782,7 @@ def _fixed_from_while_loop(inputs: Tuple, blocks: Blocks, fixed, passes_max: int
 
     def body(carry):
         fixed, _, passes = carry
-        fixed, changed = _fixed_update_from(
+        fixed, changed, _ = _fixed_update_from(
             inputs=inputs, blocks=blocks, fixed=fixed, xp=jnp
         )
         return fixed, changed, passes + 1
@@ -720,12 +819,13 @@ def positive_only_refined_from(
 
     if xp is np:
         for _ in range(ACTIVE_SET_PASSES_MAX):
-            fixed_new, changed = _fixed_update_from(
+            fixed_new, changed, solution = _fixed_update_from(
                 inputs=inputs, blocks=blocks, fixed=fixed
             )
 
             if not changed:
-                break
+                # The solve below would repeat this one.
+                return np.where(solution < 0.0, 0.0, solution)
 
             fixed = fixed_new
     else:

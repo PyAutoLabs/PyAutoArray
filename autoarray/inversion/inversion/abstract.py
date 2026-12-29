@@ -34,6 +34,16 @@ The error this leaves in `log det(F + H)` is of the size of the fraction itself.
 first, which on the NumPy path costs a dense Cholesky factorization that the positive-only solver otherwise avoids.
 """
 
+POSITIVE_ONLY_START_ROUNDING_FRACTION_MAX = 1.0e-3
+"""
+As `CONSTANT_MODE_ROUNDING_FRACTION_MAX`, for the matrix the positive-only solver is given if its solution is refined
+exactly afterwards (`AbstractInversion._reconstruction_positive_only_from`). Above it `H` is made smaller.
+
+Only which parameters are zero is used of that solution, so the rounding error may be larger. A smaller `H` gives other
+zeros, each of which costs the refinement a factorization. With two sources of 324 pixels at a coefficient of 30, 1e-7
+costs 16 of them, and any value from 1e-3 to 1e-1 one.
+"""
+
 
 class AbstractInversion:
     def __init__(
@@ -1122,9 +1132,9 @@ class AbstractInversion:
 
         - If the solution which allows negative values has none, it is also the positive-only solution and is returned.
         - Otherwise, if the rounding error of `H` is too large for the solver to be given `F + H`, it is given `F` plus
-          a multiple of every block of `H` small enough to be safe. At such coefficients a smaller `H` still gives an almost constant
-          source, and thus the same parameters at zero, which is all that is used of this solution: the values are then
-          solved for exactly by `constant_mode.positive_only_refined_from`.
+          a multiple of every block of `H` which is small enough for the solver (`POSITIVE_ONLY_START_ROUNDING_FRACTION_MAX`).
+          Only which parameters are zero is used of this solution: that set is then corrected, and the values solved for
+          exactly, by `constant_mode.positive_only_refined_from`. The NumPy path always does the latter.
         """
         if ids_to_keep is None:
             data_vector = self.data_vector
@@ -1209,8 +1219,7 @@ class AbstractInversion:
         )
         refine = ~xp.all(fractions <= CONSTANT_MODE_ROUNDING_FRACTION_MAX)
 
-        # A tenth of the threshold, so that the solver's matrix is comfortably on the safe side of it.
-        fraction_max = 0.1 * CONSTANT_MODE_ROUNDING_FRACTION_MAX
+        fraction_max = POSITIVE_ONLY_START_ROUNDING_FRACTION_MAX
         factors = xp.where(
             fractions > fraction_max,
             fraction_max / xp.where(fractions > fraction_max, fractions, 1.0),
@@ -1226,14 +1235,22 @@ class AbstractInversion:
             else:
                 scale = scale.at[ids].set(xp.sqrt(factors[i]))
 
-        # The small diagonal holds weakly regularized pixels without data, which the smaller `H` may no longer do.
-        matrix_safe = (
-            curvature_matrix
-            + regularization_matrix * scale[:, None] * scale[None, :]
-            + 1.0e-10 * xp.max(xp.diagonal(curvature_matrix)) * xp.eye(scale.shape[0])
-        )
         matrix = curvature_reg_matrix
         vector = data_vector
+
+        # The NumPy path always refines the solution, so it only needs the smaller `H` above the larger threshold.
+        if xp is np:
+            refine = bool(np.any(fractions > fraction_max))
+
+        if xp is not np or refine:
+            # The small diagonal holds weakly regularized pixels without data, which the smaller `H` may no longer do.
+            matrix_safe = (
+                curvature_matrix
+                + regularization_matrix * scale[:, None] * scale[None, :]
+                + 1.0e-10
+                * xp.max(xp.diagonal(curvature_matrix))
+                * xp.eye(scale.shape[0])
+            )
 
         if xp is np:
             if refine:
