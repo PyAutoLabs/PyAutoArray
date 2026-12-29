@@ -35,15 +35,21 @@ Properties of the kernel CDF, by construction:
   path, where the empirical rank CDF is exactly piecewise-constant);
 - duplicate-safe: coincident traced points simply stack their weights.
 
-The kernel forward transform is evaluated exactly at the query points
-(keeping the C-infinity guarantee) and rescaled so the data bounding box
-maps onto the unit square exactly, clamping to [0, 1] outside the data
-range.  The inverse — only needed at fixed unit-square grid values (mesh
+The kernel forward transform is rescaled so the data bounding box maps onto
+the unit square exactly, clamping to [0, 1] outside the data range. With few
+query points the kernel sum is taken at each of them. That is O(M_sub x N_data)
+erf evaluations, which dominated the likelihood at production scale. With many
+query points it is taken at evenly spaced places instead, at least ten per
+bandwidth, and interpolated with a polynomial through its value and first three
+derivatives at the two places around a query (``_kernel_cdf_table_from``). For
+any distribution of points this is within 1.4e-14 of the sum, which is the size
+of the sum's own rounding error, and it is three times continuously
+differentiable in the queries.
+
+The inverse — only needed at fixed unit-square grid values (mesh
 pixel centres/edges) — is a linear-interp lookup on a small fixed table of
 ``n_knots`` knots spanning the data range; because the inverse queries are
-constants, gradients flow smoothly through the table values. The exact
-kernel sum is the O(M_sub x N_data) erf evaluation that dominates the CPU
-likelihood at production scale — the reason the rank CDF is the CPU default.
+constants, gradients flow smoothly through the table values.
 
 Both transforms warp the same lattice; the 4-pixel bilinear interpolation of
 ``adaptive_rectangular_mappings_weights_via_interpolation_from`` is shared.
@@ -133,6 +139,18 @@ KERNEL_CDF_DEFAULT_KNOTS: int = 64
 # are identical to float precision: the sum over points is unchanged, blocks
 # only tile the query axis.
 KERNEL_FORWARD_BLOCK: int = 512
+
+# The table which replaces the kernel sum at every query when there are many (see `_kernel_cdf_table_from`). The
+# interpolation error is at most `max|phi^(7)| / (8! 2^8) r^8 = 1.4e-6 r^8`, where `r` is the spacing of the places
+# in bandwidths, because the weights sum to 1. Ten places per bandwidth give 1.4e-14, whatever the points are.
+KERNEL_TABLE_PLACES_PER_BANDWIDTH: int = 10
+
+# Places per block of the table's evaluation, which bounds the memory as `KERNEL_FORWARD_BLOCK` does.
+KERNEL_TABLE_BLOCK: int = 64
+
+# The table is used if there are at least this many queries per place. On a CPU core a place costs as much as 3 queries
+# with JAX, and as much as 12 with NumPy, where the sum at a query leaves out the points which are far away.
+KERNEL_TABLE_QUERIES_PER_PLACE: int = 10
 
 _SQRT2 = np.sqrt(2.0)
 
@@ -342,6 +360,131 @@ def _kernel_cdf_blocked(q, points, w, h, block_size):
     return out.reshape(n_blocks * block_size, 2)[:M]
 
 
+def _kernel_table_blocks_from(total_queries: int, mesh_pixels: int, bandwidth) -> int:
+    """
+    The number of blocks of ``KERNEL_TABLE_BLOCK`` places in the table of the kernel sum, or 0 if the sum is taken at
+    every query.
+
+    The number of places per axis follows from the bandwidth, which is ``bandwidth / mesh_pixels`` of the span of the
+    points. A narrow kernel needs many places, so with few queries the exact sum is cheaper and is used. The shapes of
+    the table must be known when JAX traces, so the exact sum is also used if the bandwidth is not a known number.
+    """
+    try:
+        bandwidth = float(bandwidth)
+    except TypeError:  # a JAX tracer
+        return 0
+
+    # The places of a table for a bandwidth of 1.
+    places = KERNEL_TABLE_PLACES_PER_BANDWIDTH * mesh_pixels
+
+    # Not written as a division, so that a bandwidth of zero or NaN gives the exact sum.
+    if not total_queries * bandwidth >= KERNEL_TABLE_QUERIES_PER_PLACE * places:
+        return 0
+
+    # Both ends of the table are places, so a table has one more place than it has intervals.
+    return math.ceil(places / bandwidth) // KERNEL_TABLE_BLOCK + 1
+
+
+def _kernel_cdf_table_from(points, w, h, lo, hi, total_blocks, block_size, xp=np):
+    """
+    The first four Taylor coefficients of the un-normalised kernel CDF of ``create_transforms``, at
+    ``total_blocks * block_size`` evenly spaced places from ``lo`` to ``hi`` on each axis.
+
+    The coefficients are the value and the first three derivatives, each divided by its factorial, for a distance which
+    is measured in spacings of the places. The derivatives of ``Phi(t)`` are ``phi``, ``-t phi`` and ``(t^2 - 1) phi``,
+    so all three need only one ``exp`` more than the value.
+
+    Returns
+    -------
+    The (places, 4, 2) array of the coefficients of every place, for the two axes.
+    """
+    total_places = total_blocks * block_size
+    step = (hi - lo) / (total_places - 1)
+    r = step / h
+
+    def block_from(index):
+        places = lo + index[:, None] * step
+        t = (places[:, None, :] - points[None, :, :]) / h
+        w_pdf = w[None, :, None] * xp.exp(-0.5 * t**2) / (_SQRT2 * np.sqrt(np.pi))
+
+        return xp.stack(
+            [
+                xp.sum(w[None, :, None] * _norm_cdf(t, xp), axis=1),
+                xp.sum(w_pdf, axis=1) * r,
+                xp.sum(-t * w_pdf, axis=1) * r**2 / 2.0,
+                xp.sum((t**2 - 1.0) * w_pdf, axis=1) * r**3 / 6.0,
+            ],
+            axis=1,
+        )
+
+    blocks = xp.arange(total_places).reshape(total_blocks, block_size)
+
+    if xp is np:
+        return np.concatenate([block_from(index) for index in blocks])
+
+    import jax
+
+    # The reverse pass computes a block again instead of storing its (block_size, N, 2) arrays.
+    table = jax.lax.map(jax.checkpoint(block_from), blocks)
+
+    return table.reshape(total_places, 4, 2)
+
+
+def _kernel_cdf_via_table_from(
+    q, points, w, h, lo, hi, total_blocks, block_size, xp=np
+):
+    """
+    The un-normalised kernel CDF of ``create_transforms`` at the (M, 2) coordinates ``q``, from a table of it (see
+    ``_kernel_cdf_table_from``).
+
+    Between two places it is the polynomial of degree 7 with the value and the first three derivatives of the sum at
+    both. The error is given at ``KERNEL_TABLE_PLACES_PER_BANDWIDTH``. Coordinates outside ``[lo, hi]`` are moved to
+    the edge, where the transform is 0 or 1.
+    """
+    table = _kernel_cdf_table_from(
+        points=points,
+        w=w,
+        h=h,
+        lo=lo,
+        hi=hi,
+        total_blocks=total_blocks,
+        block_size=block_size,
+        xp=xp,
+    )
+    total_places = total_blocks * block_size
+
+    x = (xp.clip(q, lo, hi) - lo) / (hi - lo) * (total_places - 1)
+    # A NaN coordinate gives a NaN through `x`, whichever place it is given here.
+    lower = xp.clip(xp.floor(xp.nan_to_num(x)), 0, total_places - 2).astype(int)
+    x = x - lower
+    y = 1.0 - x
+
+    axes = xp.arange(2)[None, :]
+    v0, a0, b0, c0 = (table[lower, i, axes] for i in range(4))
+    v1, a1, b1, c1 = (table[lower + 1, i, axes] for i in range(4))
+
+    from_lower = (
+        y**4
+        * x
+        * (a0 * (1.0 + x * (4.0 + x * 10.0)) + x * (b0 * (1.0 + 4.0 * x) + x * c0))
+    )
+    from_upper = (
+        x**4
+        * y
+        * (y * (b1 * (1.0 + 4.0 * y) - y * c1) - a1 * (1.0 + y * (4.0 + y * 10.0)))
+    )
+    rise = x**4 * (1.0 + y * (4.0 + y * (10.0 + y * 20.0)))
+
+    # Written with the difference of the two values, so that a gap between the points, where they are equal, is flat.
+    return v0 + (v1 - v0) * rise + from_lower + from_upper
+
+
+# The same function compiled once per input shape, for an eager call on the JAX path.
+_kernel_cdf_via_table_jitted_from = lazy_jit(
+    static_argnames=("total_blocks", "block_size", "xp")
+)(_kernel_cdf_via_table_from)
+
+
 def create_transforms(
     traced_points,
     mesh_pixels: int,
@@ -437,8 +580,34 @@ def create_transforms(
 
     F_knots = (F_knots_raw - F_lo[None, :]) / denom[None, :]
 
+    def F_raw_at_queries(q):
+        total_blocks = _kernel_table_blocks_from(
+            total_queries=q.shape[0], mesh_pixels=mesh_pixels, bandwidth=bandwidth
+        )
+
+        if total_blocks == 0:
+            return F_raw(q)
+
+        via_table_from = (
+            _kernel_cdf_via_table_jitted_from
+            if xp.__name__.startswith("jax")
+            else _kernel_cdf_via_table_from
+        )
+
+        return via_table_from(
+            q=q,
+            points=points,
+            w=w,
+            h=h,
+            lo=lo,
+            hi=hi,
+            total_blocks=total_blocks,
+            block_size=KERNEL_TABLE_BLOCK,
+            xp=xp,
+        )
+
     def transform(q):
-        F_q = (F_raw(q) - F_lo[None, :]) / denom[None, :]
+        F_q = (F_raw_at_queries(q) - F_lo[None, :]) / denom[None, :]
         return xp.clip(F_q, 0.0, 1.0)
 
     if xp.__name__.startswith("jax"):

@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 import autoarray as aa
+from autoarray.inversion.mesh.interpolator import rectangular
 from autoarray.inversion.mesh.interpolator.rectangular import (
     KERNEL_CDF_DEFAULT_KNOTS,
     KERNEL_FORWARD_BLOCK,
@@ -597,6 +598,162 @@ def test__forward_transform__windowed_numba_matches_dense_reference(weighted):
 
 
 # ---------------------------------------------------------------------------
+# The table which replaces the kernel sum at every query when there are many
+# ---------------------------------------------------------------------------
+
+
+def _table_case(name):
+    """
+    The (N, 2) points, weights, mesh pixels and bandwidth of a case which is hard for a table, or a typical one.
+    """
+    rng = np.random.default_rng(3)
+    normal = rng.standard_normal((400, 2))
+    uniform_weights = np.full(400, 1.0 / 400)
+
+    if name == "typical":
+        return normal, rng.uniform(0.1, 1.0, size=400), 30, 1.0
+    if name == "all_weight_on_one_point":
+        weights = np.full(400, 1.0e-12)
+        weights[7] = 1.0
+        return normal, weights, 30, 1.0
+    if name == "all_weight_on_the_edge":
+        weights = np.full(400, 1.0e-12)
+        weights[np.argmin(normal[:, 0])] = 1.0
+        return normal, weights, 30, 1.0
+    if name == "caustic_and_outliers":
+        points = 1.0e-9 * normal
+        points[0], points[1] = [-50.0, -3.0], [2.0, 70.0]
+        return points, uniform_weights, 30, 1.0
+    if name == "two_clumps_with_a_gap":
+        return np.sign(normal) * (1.0 + 1.0e-3 * normal**2), uniform_weights, 30, 1.0
+    if name == "narrow_kernel":
+        return normal, uniform_weights, 30, 0.1
+    if name == "wide_kernel":
+        return normal, uniform_weights, 30, 300.0
+    if name == "three_points":
+        return np.array([[0.0, 0.0], [1.0, 3.0], [0.2, 3.0]]), np.ones(3), 4, 1.0
+
+
+TABLE_CASES = [
+    "typical",
+    "all_weight_on_one_point",
+    "all_weight_on_the_edge",
+    "caustic_and_outliers",
+    "two_clumps_with_a_gap",
+    "narrow_kernel",
+    "wide_kernel",
+    "three_points",
+]
+
+
+def _table_queries(points, total=40000):
+    """Queries which cover the span of the points and a little beyond, sorted on both axes, and the points."""
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    even = np.linspace(lo - 0.01 * (hi - lo), hi + 0.01 * (hi - lo), total)
+
+    return np.sort(np.concatenate([even, points]), axis=0)
+
+
+def _transform_with_and_without_table(monkeypatch, points, w, n, bandwidth, q, xp=np):
+    """The forward transform with the table, which must be the one used, and with the kernel sum at every query."""
+    assert (
+        rectangular._kernel_table_blocks_from(
+            total_queries=q.shape[0], mesh_pixels=n, bandwidth=bandwidth
+        )
+        > 0
+    )
+
+    def transform(points, w, q):
+        return create_transforms(
+            points, mesh_pixels=n, mesh_weight_map=w, bandwidth=bandwidth, xp=xp
+        )[0](q)
+
+    table = transform(points, w, q)
+    with monkeypatch.context() as context:
+        context.setattr(rectangular, "_kernel_table_blocks_from", lambda **kwargs: 0)
+        exact = transform(points, w, q)
+
+    return table, exact
+
+
+@pytest.mark.parametrize("case", TABLE_CASES)
+def test__kernel_table__is_the_kernel_sum_and_monotonic(case, monkeypatch):
+    points, w, n, bandwidth = _table_case(case)
+    q = _table_queries(points)
+
+    table, exact = _transform_with_and_without_table(
+        monkeypatch, points, w, n, bandwidth, q
+    )
+
+    # A kernel much wider than the span divides both by a small number, and so their rounding errors.
+    rounding = 1.0e-13 * max(1.0, bandwidth / n)
+
+    np.testing.assert_allclose(table, exact, rtol=0.0, atol=rounding)
+    assert np.diff(table, axis=0).min() > -rounding
+    assert table[0] == pytest.approx([0.0, 0.0], abs=rounding)
+    assert table[-1] == pytest.approx([1.0, 1.0], abs=rounding)
+
+
+def test__kernel_table__error_bound_is_reached_at_a_coarser_spacing(monkeypatch):
+    """
+    With all the weight on one point the error of the table is the bound the number of places is chosen by, so with
+    three places per bandwidth it is at most `1.4e-6 / 3^8` and not far below it.
+    """
+    points, w, n, bandwidth = _table_case("all_weight_on_one_point")
+
+    monkeypatch.setattr(rectangular, "KERNEL_TABLE_PLACES_PER_BANDWIDTH", 3)
+    monkeypatch.setattr(rectangular, "KERNEL_TABLE_BLOCK", 1)
+    table, exact = _transform_with_and_without_table(
+        monkeypatch, points, w, n, bandwidth, _table_queries(points)
+    )
+
+    error = np.abs(table - exact).max()
+    assert 0.5 * 1.374e-6 / 3**8 < error < 1.374e-6 / 3**8
+
+
+def test__kernel_table__number_of_places_follows_from_the_bandwidth():
+    def places_from(**kwargs):
+        return (
+            rectangular._kernel_table_blocks_from(**kwargs)
+            * rectangular.KERNEL_TABLE_BLOCK
+        )
+
+    # At least 10 intervals per bandwidth.
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=1.0) == 320
+    assert places_from(total_queries=10**5, mesh_pixels=32, bandwidth=1.0) == 384
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.1) == 3008
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=1.0e3) == 64
+
+    # Few queries, a kernel so narrow that the table is no cheaper, and a bandwidth which is not a usable number.
+    assert places_from(total_queries=2999, mesh_pixels=30, bandwidth=1.0) == 0
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.01) == 0
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.0) == 0
+    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=np.nan) == 0
+
+
+def test__kernel_table__nan_and_infinite_queries(monkeypatch):
+    points, w, n, bandwidth = _table_case("typical")
+    q = _table_queries(points, total=5000)
+    q[20, 1], q[30, 1] = np.inf, -np.inf
+
+    table, exact = _transform_with_and_without_table(
+        monkeypatch, points, w, n, bandwidth, q
+    )
+
+    np.testing.assert_allclose(table, exact, rtol=0.0, atol=1.0e-13)
+
+    # A coordinate which is NaN stays NaN and changes no other. The sum of the NumPy path at a NaN gives 1.
+    q[10, 0] = np.nan
+    with_nan = create_transforms(
+        points, mesh_pixels=n, mesh_weight_map=w, bandwidth=bandwidth
+    )[0](q)
+
+    assert np.isnan(with_nan[10, 0])
+    with_nan[10, 0] = table[10, 0]
+    np.testing.assert_array_equal(with_nan, table)
+
+
+# ---------------------------------------------------------------------------
 # Tied coordinates in the weighted rank-CDF transform (PyAutoArray#552)
 #
 # On an unlensed image grid every column and every row of the traced points is
@@ -828,3 +985,149 @@ def test__rank__mappings__ties_split_by_rounding__numpy_matches_jax(weighted):
     assert dense_mapping_from(_split_ties(points, seed=2), jnp) == pytest.approx(
         dense_mapping_from(_split_ties(points, seed=3), np), abs=1.0e-10
     )
+
+
+# ---------------------------------------------------------------------------
+# The table of the kernel sum on the JAX path
+# ---------------------------------------------------------------------------
+
+
+@requires_jax
+@pytest.mark.parametrize("case", TABLE_CASES)
+def test__kernel_table__numpy_matches_jax(case):
+    import jax
+    import jax.numpy as jnp
+
+    points, w, n, bandwidth = _table_case(case)
+    q = _table_queries(points, total=10**4)
+
+    def transform(points, w, q, xp):
+        return create_transforms(
+            points, mesh_pixels=n, mesh_weight_map=w, bandwidth=bandwidth, xp=xp
+        )[0](q)
+
+    expected = transform(points, w, q, np)
+    args = [jnp.asarray(array) for array in (points, w, q)]
+    atol = 1.0e-13 * max(1.0, bandwidth / n)
+
+    for function in (transform, jax.jit(transform, static_argnames="xp")):
+        np.testing.assert_allclose(
+            np.asarray(function(*args, xp=jnp)), expected, rtol=0.0, atol=atol
+        )
+
+
+def _gradients_with_and_without_table(monkeypatch, value_from, args):
+    """The gradient of ``value_from(*args)`` with the table and with the kernel sum at every query."""
+    import jax
+
+    gradient = jax.grad(value_from, argnums=tuple(range(len(args))))
+
+    table = gradient(*args)
+    with monkeypatch.context() as context:
+        context.setattr(rectangular, "_kernel_table_blocks_from", lambda **kwargs: 0)
+        exact = gradient(*args)
+
+    return table, exact
+
+
+@requires_jax
+@pytest.mark.parametrize(
+    "case",
+    ["typical", "all_weight_on_one_point", "caustic_and_outliers", "narrow_kernel"],
+)
+def test__kernel_table__gradient_is_that_of_the_kernel_sum(case, monkeypatch):
+    """
+    The gradient of a smooth function of the transform, with respect to the points, the weights and the queries.
+
+    The queries are those which map inside the unit square. At its edges the transform has a kink, and where it is
+    within rounding of an edge the rounding decides on which side a query is, with and without the table.
+    """
+    import jax.numpy as jnp
+
+    points, w, n, bandwidth = _table_case(case)
+    monkeypatch.setattr(rectangular, "KERNEL_TABLE_QUERIES_PER_PLACE", 0)
+
+    def transform(points, w, q, xp):
+        return create_transforms(
+            points, mesh_pixels=n, mesh_weight_map=w, bandwidth=bandwidth, xp=xp
+        )[0](q)
+
+    q = _table_queries(points, total=10**4)
+    mapped = transform(points, w, q, np)
+    inside = [
+        axis[(unit > 1.0e-6) & (unit < 1.0 - 1.0e-6)]
+        for axis, unit in zip(q.T, mapped.T)
+    ]
+    q = np.stack(
+        [axis[np.linspace(0, len(axis) - 1, 1500).astype(int)] for axis in inside],
+        axis=1,
+    )
+
+    phases = jnp.asarray(np.random.default_rng(0).uniform(0, 6, size=q.shape))
+
+    table, exact = _gradients_with_and_without_table(
+        monkeypatch,
+        lambda *args: jnp.mean(jnp.sin(5.0 * transform(*args, xp=jnp) + phases)),
+        [jnp.asarray(array) for array in (points, w, q)],
+    )
+
+    for i in range(3):
+        scale = float(jnp.abs(exact[i]).max())
+        assert scale > 0.0
+        np.testing.assert_allclose(table[i], exact[i], rtol=0.0, atol=1.0e-9 * scale)
+
+
+@requires_jax
+def test__kernel_table__gradient_where_the_queries_are_the_points(monkeypatch):
+    """Without over-sampling the queries are the points, so that some are exactly at the edges of the transform."""
+    import jax.numpy as jnp
+
+    points = np.random.default_rng(5).standard_normal((4000, 2))
+    phases = jnp.asarray(np.random.default_rng(0).uniform(0, 6, size=points.shape))
+
+    assert rectangular._kernel_table_blocks_from(
+        total_queries=len(points), mesh_pixels=30, bandwidth=1.0
+    )
+
+    def value_from(points):
+        mapped = create_transforms(points, mesh_pixels=30, xp=jnp)[0](points)
+        return jnp.mean(jnp.sin(5.0 * mapped + phases))
+
+    (table,), (exact,) = _gradients_with_and_without_table(
+        monkeypatch, value_from, [jnp.asarray(points)]
+    )
+
+    np.testing.assert_allclose(
+        table, exact, rtol=0.0, atol=1.0e-9 * float(jnp.abs(exact).max())
+    )
+
+
+@requires_jax
+def test__kernel_table__gradient_matches_finite_differences():
+    """The queries, the points, and with them the span, all move."""
+    import jax
+    import jax.numpy as jnp
+
+    points, w, n, bandwidth = _table_case("typical")
+    # Inside the span of the points, because the transform has a kink at its edges.
+    q = np.linspace(0.98 * points.min(axis=0), 0.98 * points.max(axis=0), 5000)
+    rng = np.random.default_rng(1)
+    phases = jnp.asarray(rng.uniform(0, 6, size=q.shape))
+    move_points, move_q = rng.standard_normal(points.shape), rng.standard_normal(
+        q.shape
+    )
+
+    def value(step):
+        mapped = create_transforms(
+            jnp.asarray(points + step * move_points),
+            mesh_pixels=n,
+            mesh_weight_map=jnp.asarray(w),
+            bandwidth=bandwidth,
+            xp=jnp,
+        )[0](jnp.asarray(q + step * move_q))
+        return jnp.mean(jnp.sin(5.0 * mapped + phases))
+
+    step = 1.0e-5
+    difference = (value(step) - value(-step)) / (2.0 * step)
+
+    assert float(jax.grad(value)(0.0)) == pytest.approx(float(difference), rel=1.0e-6)
