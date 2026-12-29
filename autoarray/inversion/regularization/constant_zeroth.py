@@ -102,8 +102,10 @@ class ConstantZeroth(AbstractRegularization):
             ``coefficient_zeroth`` is exactly zero, where the matrix would be singular without it (see ``jitter_from``).
             Earlier versions always added ``1.0e-8``, which acts as a zeroth-order term with a coefficient of
             ``1.0e-4`` and made the evidence wrong below about ``1.0e-3``; pass ``jitter=1.0e-8`` to reproduce them.
-            If both coefficients are tiny (``1.0e-6``, for data of order one) rounding error can make the linear system
-            of a ``Basis`` singular, and the fit then fails instead of giving wrong intensities.
+            For a ``Basis``, whose components overlap, rounding error then dominates in two corners of the default prior:
+            if both coefficients are below about ``1.0e-5`` (for data of order one), or if the neighbor coefficient is
+            more than about ``1.0e9`` times ``coefficient_zeroth``. Most such fits fail, so a search resamples them. The
+            others can have inaccurate intensities and evidences, far below the best evidence.
         """
         super().__init__()
 

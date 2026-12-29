@@ -137,8 +137,8 @@ def image_and_grid_from(
 
     With ``frame_independent=False`` (the original behaviour, kept so existing results do not change) the image is
     interpolated with ``scipy.interpolate.griddata(method="linear")`` over a square ``(n, n)`` grid built from the
-    first dimension, the pixel scales and the origin of the native image. A Delaunay triangulation of a regular lattice is degenerate (each square can
-    be split along either diagonal), so values between pixel centres, and through the Hilbert draw every later
+    first dimension, the pixel scales and the origin of the native image. A Delaunay triangulation of a regular
+    lattice is degenerate (each square can be split along either diagonal), so values between pixel centres, and through the Hilbert draw every later
     mesh point, depend on the size of the frame around the mask (padding a lens's frame by 10-20 pixels moved
     points by up to ~9 pixels); a non-square native image raises.
 
