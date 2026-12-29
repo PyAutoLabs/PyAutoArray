@@ -1,6 +1,6 @@
 from __future__ import annotations
 import numpy as np
-from typing import TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from autoarray.inversion.linear_obj.linear_obj import LinearObj
@@ -15,6 +15,7 @@ def constant_zeroth_regularization_matrix_from(
     neighbors: np.ndarray,
     neighbors_sizes,
     xp=np,
+    jitter: float = 1.0e-8,
 ) -> np.ndarray:
     """
     From the pixel-neighbors array, setup the regularization matrix using the instance regularization scheme.
@@ -32,6 +33,8 @@ def constant_zeroth_regularization_matrix_from(
     neighbors_sizes
         An array of length (total_pixels) which gives the number of neighbors of every pixel in the
         Delaunay grid.
+    jitter
+        The value added to every diagonal entry of the matrix.
 
     Returns
     -------
@@ -51,7 +54,7 @@ def constant_zeroth_regularization_matrix_from(
     # Entries of `-1` in `neighbors` (indicating no neighbor) are replaced with an out-of-bounds index.
     # This ensures that JAX can efficiently drop these entries during matrix updates.
     neighbors = xp.where(neighbors == -1, OUT_OF_BOUND_IDX, neighbors)
-    diag_vals = 1e-8 + regularization_coefficient * neighbors_sizes
+    diag_vals = jitter + regularization_coefficient * neighbors_sizes
 
     if xp.__name__.startswith("jax"):
         const = (
@@ -74,7 +77,34 @@ def constant_zeroth_regularization_matrix_from(
 
 
 class ConstantZeroth(AbstractRegularization):
-    def __init__(self, coefficient_neighbor=1.0, coefficient_zeroth=1.0):
+    def __init__(
+        self,
+        coefficient_neighbor=1.0,
+        coefficient_zeroth=1.0,
+        jitter: Optional[float] = None,
+    ):
+        """
+        Regularization which smooths each pixel with its neighbors, like ``Constant``, and also has a zeroth-order term
+        which pulls every value towards zero.
+
+        The zeroth-order term fixes the level of the solution, so the regularization matrix is positive definite. It can
+        therefore also regularize linear objects whose level the data do not determine, for example a ``Basis`` of
+        Gaussians, whose neighbors are the previous and the next Gaussian.
+
+        Parameters
+        ----------
+        coefficient_neighbor
+            The coefficient of the smoothing of each pixel with its neighbors.
+        coefficient_zeroth
+            The coefficient of the zeroth-order term, whose square is added to the diagonal of the regularization matrix.
+        jitter
+            A value added to every diagonal entry of the regularization matrix. ``None`` (default) adds nothing unless
+            ``coefficient_zeroth`` is exactly zero, where the matrix would be singular without it (see ``jitter_from``).
+            Earlier versions always added ``1.0e-8``, which acts as a zeroth-order term with a coefficient of
+            ``1.0e-4`` and made the evidence wrong below about ``1.0e-3``; pass ``jitter=1.0e-8`` to reproduce them.
+            If both coefficients are tiny (``1.0e-6``, for data of order one) rounding error can make the linear system
+            of a ``Basis`` singular, and the fit then fails instead of giving wrong intensities.
+        """
         super().__init__()
 
         validate_coefficient(
@@ -83,6 +113,24 @@ class ConstantZeroth(AbstractRegularization):
         self.coefficient_neighbor = coefficient_neighbor
         validate_coefficient(coefficient=coefficient_zeroth, name="coefficient_zeroth")
         self.coefficient_zeroth = coefficient_zeroth
+        self.jitter = jitter
+
+    def jitter_from(self, linear_obj: LinearObj, xp=np) -> float:
+        """
+        Returns the value added to every diagonal entry of the regularization matrix: `jitter`, or if it is `None` zero,
+        unless the zeroth-order term is zero and only the `1.0e-8` makes the matrix positive definite.
+
+        A pixel with no neighbors needs no value of its own (see `_jitter_without_neighbors_from`), because it also has
+        the zeroth-order term.
+
+        An object which was pickled by an earlier version has no `jitter`, and keeps the `1.0e-8` it was fitted with.
+        """
+        jitter = getattr(self, "jitter", 1.0e-8)
+
+        if jitter is not None:
+            return jitter
+
+        return self._jitter_if(self.coefficient_zeroth**2.0 == 0.0, xp=xp)
 
     def regularization_weights_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -111,10 +159,13 @@ class ConstantZeroth(AbstractRegularization):
 
     def regularization_row_sums_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
-        Returns the exact sum of every row of the regularization matrix: the `1e-8` jitter plus the zeroth-order term,
-        because the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
+        Returns the exact sum of every row of the regularization matrix: the jitter plus the zeroth-order term, because
+        the smoothness term sums to zero (see `AbstractRegularization.regularization_row_sums_from`).
         """
-        return (1e-8 + self.coefficient_zeroth**2.0) * xp.ones(int(linear_obj.params))
+        return (
+            self.jitter_from(linear_obj=linear_obj, xp=xp)
+            + self.coefficient_zeroth**2.0
+        ) * xp.ones(int(linear_obj.params))
 
     def regularization_matrix_from(self, linear_obj: LinearObj, xp=np) -> np.ndarray:
         """
@@ -135,4 +186,5 @@ class ConstantZeroth(AbstractRegularization):
             neighbors=linear_obj.neighbors,
             neighbors_sizes=linear_obj.neighbors.sizes,
             xp=xp,
+            jitter=self.jitter_from(linear_obj=linear_obj, xp=xp),
         )
