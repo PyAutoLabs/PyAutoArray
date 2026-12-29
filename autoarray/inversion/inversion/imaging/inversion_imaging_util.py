@@ -4,6 +4,7 @@ import numpy as np
 from typing import Optional, List, Tuple
 
 from autoarray.inversion.inversion.sparse_curvature_util import curvature_blocks_from
+from autoarray.operators import fft_jax
 
 
 def psf_weighted_data_neighbour_indexes_from(
@@ -436,8 +437,8 @@ def _imaging_operator_applied_from(
 
     # forward blur
     Fpad = jnp.pad(Fimg, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
-    Fhat = jnp.fft.rfft2(Fpad, s=(Fy, Fx))
-    blurred_pad = jnp.fft.irfft2(Fhat * Khat_r[None, :, :], s=(Fy, Fx))
+    Fhat = fft_jax.rfft2(Fpad, s=(Fy, Fx))
+    blurred_pad = fft_jax.irfft2(Fhat * Khat_r[None, :, :], s=(Fy, Fx))
 
     cy, cx = Ky // 2, Kx // 2
     blurred = blurred_pad[:, cy : cy + y_shape, cx : cx + x_shape]
@@ -446,8 +447,8 @@ def _imaging_operator_applied_from(
 
     # backprojection
     Wpad = jnp.pad(weighted, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
-    What = jnp.fft.rfft2(Wpad, s=(Fy, Fx))
-    back_pad = jnp.fft.irfft2(What * Khat_flip_r[None, :, :], s=(Fy, Fx))
+    What = fft_jax.rfft2(Wpad, s=(Fy, Fx))
+    back_pad = fft_jax.irfft2(What * Khat_flip_r[None, :, :], s=(Fy, Fx))
     back = back_pad[:, cy : cy + y_shape, cx : cx + x_shape]
 
     return back.reshape((B, M)).T  # (M, B)
@@ -858,8 +859,8 @@ class ImagingSparseOperator:
 
         # --- rfft conv (same as your helper) ---
         images_pad = jnp.pad(images, ((0, 0), (0, Fy - y_shape), (0, Fx - x_shape)))
-        Fhat = jnp.fft.rfft2(images_pad, s=(Fy, Fx))
-        out_pad = jnp.fft.irfft2(Fhat * self.Khat_flip_r[None, :, :], s=(Fy, Fx))
+        Fhat = fft_jax.rfft2(images_pad, s=(Fy, Fx))
+        out_pad = fft_jax.irfft2(Fhat * self.Khat_flip_r[None, :, :], s=(Fy, Fx))
 
         cy, cx = Ky // 2, Kx // 2
         back_native = out_pad[

@@ -17,6 +17,7 @@ from autoarray.structures.arrays.uniform_2d import Array2D
 from autoarray.structures.grids.uniform_2d import Grid2D
 
 from autoarray import exc
+from autoarray.operators import fft_jax
 
 
 @contextmanager
@@ -694,9 +695,9 @@ class Convolver:
                 jnp.asarray(blurring_values, dtype=dtype)
             )
 
-        fft_native = xp.fft.rfft2(native, s=state.fft_shape, axes=(0, 1))
+        fft_native = fft_jax.rfft2(native, s=state.fft_shape, axes=(0, 1))
 
-        blurred_full = xp.fft.irfft2(
+        blurred_full = fft_jax.irfft2(
             fft_kernel * fft_native, s=state.fft_shape, axes=(0, 1)
         )
 
@@ -1198,7 +1199,7 @@ class Convolver:
         )
 
         # FFT the combined image
-        fft_image_native = xp.fft.rfft2(
+        fft_image_native = fft_jax.rfft2(
             image_both_native, s=state.fft_shape, axes=(0, 1)
         )
 
@@ -1208,7 +1209,7 @@ class Convolver:
         fft_kernel = state.fft_kernel_c64 if use_mixed_precision else state.fft_kernel
 
         # Multiply by PSF in Fourier space and invert
-        blurred_image_full = xp.fft.irfft2(
+        blurred_image_full = fft_jax.irfft2(
             fft_kernel * fft_image_native, s=state.fft_shape, axes=(0, 1)
         )
 
@@ -1356,11 +1357,11 @@ class Convolver:
         # -------------------------------------------------------------------------
         # FFT convolution
         # -------------------------------------------------------------------------
-        fft_mapping_matrix_native = xp.fft.rfft2(
+        fft_mapping_matrix_native = fft_jax.rfft2(
             mapping_matrix_native, s=state.fft_shape, axes=(0, 1)
         )
 
-        blurred_mapping_matrix_full = xp.fft.irfft2(
+        blurred_mapping_matrix_full = fft_jax.irfft2(
             state.fft_kernel_mapping * fft_mapping_matrix_native,
             s=state.fft_shape,
             axes=(0, 1),
