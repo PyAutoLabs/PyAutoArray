@@ -685,9 +685,10 @@ def solution_with_fixed_from(
     counts as zero.
 
     Fixed parameters keep their rows, replaced by those of the identity, so the shapes are static under `jax.jit`. The
-    NumPy path removes them instead, which gives the same solution faster (`_free_variables_reduced_from`). The level of a block is carried by the parameter `data_level_index_from` chooses of those which are not fixed. Links to
-    fixed pixels do penalize the level, so the row sums of the remaining pixels are the analytic ones minus the entries
-    of `H` in the fixed columns.
+    NumPy path removes them instead, which gives the same solution faster (`_free_variables_reduced_from`). The level
+    of a block is carried by the parameter `data_level_index_from` chooses of those which are not fixed. Links to
+    fixed pixels do penalize the level, so the row sums of the remaining pixels are the analytic ones minus the
+    entries of `H` in the fixed columns.
 
     The gradient of a fixed parameter is positive if the solution would improve by making that parameter positive. Its
     tolerance is relative to the terms which were summed. It must not be relative to the diagonal of `H`: the gradient
