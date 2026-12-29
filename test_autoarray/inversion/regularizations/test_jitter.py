@@ -292,6 +292,56 @@ def _evidence_terms(inversion):
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("name", NAMES)
+def test__pixels_without_neighbors__data_outside_of_the_mesh(name, backend):
+    """
+    Data outside of the mesh map to the nearest vertex on its edge. If two vertexes coincide there, rounding error decides
+    which of them the triangulation leaves out. The data must map to the other one, whichever it is, because nothing links
+    the one left out to the rest of the source.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, 1.0, zeroth_coefficient=0.1)
+    # The nine data points are around the mesh, whose corners are the vertexes 0, 4, 20 and 24.
+    lattice = 0.4 * _lattice()
+    corners = [0, 4, 20, 24]
+
+    def terms_from(coincident, ulps=0):
+        # A vertex moved by the smallest amount is the one which is left out, or is not.
+        moved = lattice.copy()
+        moved[coincident] += ulps * np.spacing(np.abs(moved[coincident]))
+        mesh_grid = np.concatenate([moved, lattice[coincident]])
+
+        inversion = _inversion(regularization, xp=xp, positive=True, lattice=mesh_grid)
+        mapping_matrix = np.asarray(inversion.linear_obj_list[0].mapping_matrix)
+
+        return (
+            float(_evidence_terms(inversion)),
+            np.asarray(inversion.mapped_reconstructed_data),
+            [
+                mapping_matrix[:, vertex] + mapping_matrix[:, 25 + i]
+                for i, vertex in enumerate(coincident)
+            ],
+        )
+
+    terms, model_data, mapped = terms_from(coincident=corners)
+    assert all(np.max(values) > 0.1 for values in mapped)
+
+    for ulps in (-1, 1):
+        terms_moved, model_data_moved, _ = terms_from(coincident=corners, ulps=ulps)
+
+        assert terms_moved == pytest.approx(terms, abs=1.0e-6)
+        assert model_data_moved == pytest.approx(model_data, abs=1.0e-6)
+
+    # The split schemes also give a vertex which is left out a cross of points around it, so only the others give the terms
+    # of a mesh without these vertexes.
+    if name in NEIGHBOR_NAMES:
+        expected, expected_model_data, _ = terms_from(coincident=[])
+
+        assert terms == pytest.approx(expected, abs=1.0e-6)
+        assert model_data == pytest.approx(expected_model_data, abs=1.0e-6)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
 @pytest.mark.parametrize("scale", [1.0, 1.0e-7])
 @pytest.mark.parametrize("sources", [2, 3])
 @pytest.mark.parametrize("name", NEIGHBOR_NAMES)
