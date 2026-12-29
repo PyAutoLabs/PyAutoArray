@@ -9,6 +9,7 @@ from autoarray.inversion.mesh.interpolator.delaunay import (
     jax_delaunay,
     pixel_weights_delaunay_from,
     pix_indexes_delaunay_walk_from,
+    pix_indexes_for_sub_slim_index_delaunay_from,
     scipy_delaunay,
     scipy_delaunay_matern,
     scipy_delaunay_tri_only,
@@ -222,6 +223,35 @@ def test__nearest_vertex_seed__matches_kdtree_query():
     ties = np.isclose(d[:, 0], d[:, 1], rtol=0.0, atol=1e-12)
 
     assert (seed[~ties] == nearest[~ties, 0]).all()
+
+
+def test__queries_outside_hull__do_not_map_to_a_vertex_left_out_of_the_triangulation():
+    """Of two vertices at the same position qhull keeps one, by rounding error.
+    A query outside the hull which is nearest to both maps to the one it kept."""
+    rng = np.random.default_rng(13)
+    points = _blob_ring_mesh(60, rng)
+    hull = np.unique(Delaunay(points).convex_hull)
+    points = np.concatenate([points[hull], points])
+    points[: len(hull) // 2] = np.nextafter(points[: len(hull) // 2], np.inf)
+
+    query = 3.0 * points[: len(hull)]
+
+    left_out = np.setdiff1d(np.arange(len(points)), Delaunay(points).simplices)
+    assert len(left_out) == len(hull)
+
+    mappings = _locate(query, points)
+
+    assert (mappings[:, 1] == -1).all()
+    assert not np.isin(mappings[:, 0], left_out).any()
+    assert (
+        mappings
+        == pix_indexes_for_sub_slim_index_delaunay_from(
+            data_grid=query,
+            simplex_index_for_sub_slim_index=np.full(len(query), -1),
+            pix_indexes_for_simplex_index=Delaunay(points).simplices,
+            delaunay_points=points,
+        )
+    ).all()
 
 
 def test__walk_from_seed__reaches_find_simplex_answer_from_a_far_seed():

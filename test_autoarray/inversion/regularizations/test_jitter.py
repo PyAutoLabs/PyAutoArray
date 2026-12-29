@@ -23,6 +23,7 @@ PIXELS = 25
 NAMES = [
     "Constant",
     "ConstantSplit",
+    "ConstantZeroth",
     "Adapt",
     "AdaptPower",
     "AdaptSplit",
@@ -41,6 +42,13 @@ def _xp_from(backend):
 
 
 def _regularization_from(name, coefficient, zeroth_coefficient=1.0e-6, **kwargs):
+    if name == "ConstantZeroth":
+        return aa.reg.ConstantZeroth(
+            coefficient_neighbor=coefficient,
+            coefficient_zeroth=zeroth_coefficient,
+            **kwargs,
+        )
+
     if name.startswith("Constant"):
         return getattr(aa.reg, name)(coefficient=coefficient, **kwargs)
 
@@ -142,7 +150,9 @@ def test__log_det_regularization_matrix__is_that_without_jitter(
 
     row_sums = np.zeros(PIXELS)
 
-    if "Zeroth" in name:
+    if name == "ConstantZeroth":
+        row_sums += 1.0e-6**2.0
+    elif "Zeroth" in name:
         row_sums = (
             np.asarray(
                 aa.reg.BrightnessZeroth(
@@ -181,14 +191,15 @@ def test__jitter__is_added_to_the_diagonal_and_the_row_sums(name):
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
 @pytest.mark.parametrize(
     "name, coefficient, zeroth_coefficient",
-    [(name, 0.0, 1.0) for name in NAMES]
-    + [("AdaptSplitZeroth", 1.0, 0.0), ("AdaptSplitZerothPower", 1.0, 0.0)],
+    [(name, 0.0, 1.0) for name in NAMES if name != "ConstantZeroth"]
+    + [(name, 1.0, 0.0) for name in NAMES if "Zeroth" in name],
 )
 def test__zero_coefficient__keeps_the_jitter_of_earlier_versions(
     name, coefficient, zeroth_coefficient, backend
 ):
     """
-    The regularization matrix is singular without a jitter if a coefficient is zero.
+    The regularization matrix is singular without a jitter if a coefficient is zero, except for `ConstantZeroth`, where only
+    that of the zeroth-order term has to be positive.
     """
     xp = _xp_from(backend)
 
@@ -278,6 +289,56 @@ def _evidence_terms(inversion):
         + inversion.log_det_curvature_reg_matrix_term
         - inversion.log_det_regularization_matrix_term
     )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("name", NAMES)
+def test__pixels_without_neighbors__data_outside_of_the_mesh(name, backend):
+    """
+    Data outside of the mesh map to the nearest vertex on its edge. If two vertexes coincide there, rounding error decides
+    which of them the triangulation leaves out. The data must map to the other one, whichever it is, because nothing links
+    the one left out to the rest of the source.
+    """
+    xp = _xp_from(backend)
+    regularization = _regularization_from(name, 1.0, zeroth_coefficient=0.1)
+    # The nine data points are around the mesh, whose corners are the vertexes 0, 4, 20 and 24.
+    lattice = 0.4 * _lattice()
+    corners = [0, 4, 20, 24]
+
+    def terms_from(coincident, ulps=0):
+        # A vertex moved by the smallest amount is the one which is left out, or is not.
+        moved = lattice.copy()
+        moved[coincident] += ulps * np.spacing(np.abs(moved[coincident]))
+        mesh_grid = np.concatenate([moved, lattice[coincident]])
+
+        inversion = _inversion(regularization, xp=xp, positive=True, lattice=mesh_grid)
+        mapping_matrix = np.asarray(inversion.linear_obj_list[0].mapping_matrix)
+
+        return (
+            float(_evidence_terms(inversion)),
+            np.asarray(inversion.mapped_reconstructed_data),
+            [
+                mapping_matrix[:, vertex] + mapping_matrix[:, 25 + i]
+                for i, vertex in enumerate(coincident)
+            ],
+        )
+
+    terms, model_data, mapped = terms_from(coincident=corners)
+    assert all(np.max(values) > 0.1 for values in mapped)
+
+    for ulps in (-1, 1):
+        terms_moved, model_data_moved, _ = terms_from(coincident=corners, ulps=ulps)
+
+        assert terms_moved == pytest.approx(terms, abs=1.0e-6)
+        assert model_data_moved == pytest.approx(model_data, abs=1.0e-6)
+
+    # The split schemes also give a vertex which is left out a cross of points around it, so only the others give the terms
+    # of a mesh without these vertexes.
+    if name in NEIGHBOR_NAMES:
+        expected, expected_model_data, _ = terms_from(coincident=[])
+
+        assert terms == pytest.approx(expected, abs=1.0e-6)
+        assert model_data == pytest.approx(expected_model_data, abs=1.0e-6)
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
@@ -385,10 +446,10 @@ def _cut_triangulation(monkeypatch, groups):
     monkeypatch.setattr(scipy.spatial, "Delaunay", DelaunayCut)
 
 
-def _exact_evidence_terms(inversion):
+def _exact_evidence_terms(inversion, null_mode=True):
     """
-    `_evidence_terms` with 60 digits, from `F`, `D`, the entries of `H` outside of its diagonal and its row sums. `log det H`
-    is the pseudo-determinant with one null mode.
+    `_evidence_terms` with 60 digits, from `F`, `D`, the entries of `H` outside of its diagonal and its row sums. For a null
+    mode `log det H` is the pseudo-determinant.
     """
     row_sums = np.asarray(inversion.regularization_row_sums)
     size = len(row_sums)
@@ -426,11 +487,16 @@ def _exact_evidence_terms(inversion):
             s[i] * h[i][j] * s[j] for i in range(size) for j in range(size)
         )
 
-        null_vector = np.flatnonzero(row_sums == np.min(row_sums))
-        kept = [i for i in range(size) if i != null_vector[0]]
+        kept = list(range(size))
+
+        if null_mode:
+            null_vector = np.flatnonzero(row_sums == np.min(row_sums))
+            kept.remove(null_vector[0])
 
         _, log_det_regularization = eliminated([[h[i][j] for j in kept] for i in kept])
-        log_det_regularization += Decimal(len(null_vector)).ln()
+
+        if null_mode:
+            log_det_regularization += Decimal(len(null_vector)).ln()
 
         return float(
             regularization_term + log_det_curvature_reg - log_det_regularization
@@ -465,6 +531,89 @@ def test__separate_regions__evidence_is_that_of_exact_arithmetic(
     assert float(_evidence_terms(inversion)) == pytest.approx(
         _exact_evidence_terms(inversion), abs=1.0e-5
     )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("sources", [1, 2])
+@pytest.mark.parametrize("coefficient_zeroth", [1.0e-6, 1.0e-4, 1.0e-2])
+@pytest.mark.parametrize("coefficient", [1.0, 1.0e6])
+def test__constant_zeroth__evidence_is_that_of_exact_arithmetic(
+    coefficient, coefficient_zeroth, sources, backend
+):
+    """
+    With the `1e-8` of earlier versions the row sums, and with them these terms, were those of another zeroth-order term.
+    """
+    inversion = _inversion(
+        aa.reg.ConstantZeroth(coefficient, coefficient_zeroth),
+        xp=_xp_from(backend),
+        sources=sources,
+    )
+
+    assert np.asarray(inversion.regularization_row_sums) == pytest.approx(
+        coefficient_zeroth**2.0, rel=1.0e-12
+    )
+    assert float(_evidence_terms(inversion)) == pytest.approx(
+        _exact_evidence_terms(inversion, null_mode=False), abs=1.0e-6
+    )
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("positive", [False, True])
+@pytest.mark.parametrize("mapper", [False, True])
+@pytest.mark.parametrize("coefficient_zeroth", [0.0, 1.0e-4, 1.0e-2])
+def test__constant_zeroth__gaussians_do_not_need_the_jitter(
+    coefficient_zeroth, mapper, positive, backend
+):
+    """
+    A multi-Gaussian expansion has intensities which the data hardly constrain. They are the same without the `1e-8` of
+    earlier versions, which a fit with bad intensities might not show in its evidence.
+    """
+    xp = _xp_from(backend)
+    source = _inversion(aa.reg.Constant(coefficient=1.0), xp=xp)
+
+    radii_squared = np.sum(np.array(source.dataset.grids.lp) ** 2.0, axis=1)
+    mapping_matrix = np.exp(
+        -0.5 * radii_squared[:, None] / np.geomspace(0.3, 3.0, 8) ** 2.0
+    )
+    dataset = DatasetInterface(
+        data=aa.Array2D(
+            values=mapping_matrix @ np.linspace(3.0, 1.0, 8), mask=source.dataset.mask
+        ),
+        noise_map=0.1 * source.dataset.noise_map,
+        grids=source.dataset.grids,
+        psf=source.dataset.psf,
+    )
+
+    def inversion_from(jitter):
+        gaussians = aa.m.MockLinearObjFuncList(
+            parameters=8,
+            grid=dataset.grids.lp,
+            mapping_matrix=mapping_matrix,
+            regularization=aa.reg.ConstantZeroth(
+                1.0, coefficient_zeroth, jitter=jitter
+            ),
+        )
+        return aa.Inversion(
+            dataset=dataset,
+            linear_obj_list=[gaussians] + (source.linear_obj_list if mapper else []),
+            settings=aa.Settings(
+                use_positive_only_solver=positive, use_edge_zeroed_pixels=False
+            ),
+            xp=xp,
+        )
+
+    inversion, inversion_jitter = (inversion_from(jitter) for jitter in (None, 1.0e-8))
+
+    intensities = np.asarray(inversion.reconstruction)[:8]
+
+    assert np.max(np.abs(intensities)) > 0.1
+    assert intensities == pytest.approx(
+        np.asarray(inversion_jitter.reconstruction)[:8], rel=1.0e-6, abs=1.0e-7
+    )
+    assert np.asarray(inversion.mapped_reconstructed_data) == pytest.approx(
+        np.asarray(inversion_jitter.mapped_reconstructed_data), rel=1.0e-6
+    )
+    assert np.isfinite(float(_evidence_terms(inversion)))
 
 
 @pytest.mark.parametrize("name", NEIGHBOR_NAMES)

@@ -81,3 +81,39 @@ def test__image_plane_mesh_grid_from__mask_origin_moves_the_points_with_the_mask
     moved = mesh_grid_from(origin=(1.0, -2.0))
 
     assert moved == pytest.approx(centred + np.array([1.0, -2.0]), abs=1.0e-6)
+
+
+@pytest.mark.parametrize("frame_independent", [False, True])
+@pytest.mark.parametrize("shape, pixel_scales", [(80, 0.05), (20, 0.2)])
+def test__image_plane_mesh_grid_from__adapt_image_with_other_pixel_scales_than_the_mask(
+    shape, pixel_scales, frame_independent
+):
+    mask = aa.Mask2D.circular(shape_native=(40, 40), pixel_scales=0.1, radius=1.5)
+
+    def mesh_grid_from(shape, pixel_scales):
+        grid = np.array(
+            aa.Grid2D.uniform(
+                shape_native=(shape, shape), pixel_scales=pixel_scales
+            ).native
+        )
+        radii_squared = (grid[:, :, 0] - 0.6) ** 2 + (grid[:, :, 1] + 0.4) ** 2
+
+        image_mesh = aa.image_mesh.Hilbert(
+            pixels=200, weight_power=1.0, frame_independent=frame_independent
+        )
+        return np.array(
+            image_mesh.image_plane_mesh_grid_from(
+                mask=mask,
+                adapt_data=aa.Array2D.no_mask(
+                    values=np.exp(-radii_squared / 0.05), pixel_scales=pixel_scales
+                ),
+            )
+        )
+
+    mesh_grid = mesh_grid_from(shape=shape, pixel_scales=pixel_scales)
+
+    # The points are where the image is bright, and spread as those of an image with the pixel scale of the mask.
+    assert np.mean(mesh_grid, axis=0) == pytest.approx(np.array([0.6, -0.4]), abs=0.03)
+    assert np.std(mesh_grid, axis=0) == pytest.approx(
+        np.std(mesh_grid_from(shape=40, pixel_scales=0.1), axis=0), abs=0.03
+    )
