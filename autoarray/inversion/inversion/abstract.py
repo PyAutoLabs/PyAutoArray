@@ -271,7 +271,19 @@ class AbstractInversion:
 
             mapper_indices += range(param_range[0], param_range[1])
 
-        return np.array(mapper_indices)
+        return np.array(mapper_indices, dtype=int)
+
+    @property
+    def regularized_indices(self) -> np.ndarray:
+        """
+        The indices of the parameters of every linear object with a regularization, which are those the regularization
+        terms of the evidence are computed from.
+
+        These are not only pixelizations: a `Basis` of linear light profiles (e.g. an MGE) may have a regularization too.
+        """
+        return np.setdiff1d(
+            np.arange(self.total_params), self.no_regularization_index_list
+        ).astype(int)
 
     @property
     def mask(self) -> Array2D:
@@ -377,11 +389,11 @@ class AbstractInversion:
         if self.all_linear_obj_have_regularization:
             return self.regularization_matrix
 
-        # Restrict to the mapper parameters. This is NOT edge zeroing -- `mapper_indices` drops the linear
+        # Restrict to the regularized parameters. This is NOT edge zeroing -- `regularized_indices` drops the linear
         # objects that carry no regularization (light profiles and the like), which is a different index set
         # from `zeroed_ids_to_keep` and applies for a different reason. The two were conflated by an earlier
         # version of this comment.
-        ids_to_keep = self.mapper_indices
+        ids_to_keep = self.regularized_indices
 
         # Zero rows and columns in the matrix we want to ignore
         return self.regularization_matrix[ids_to_keep][:, ids_to_keep]
@@ -465,11 +477,11 @@ class AbstractInversion:
         if self.all_linear_obj_have_regularization:
             return self.curvature_reg_matrix
 
-        # Restrict to the mapper parameters. This is NOT edge zeroing -- `mapper_indices` drops the linear
+        # Restrict to the regularized parameters. This is NOT edge zeroing -- `regularized_indices` drops the linear
         # objects that carry no regularization (light profiles and the like), which is a different index set
         # from `zeroed_ids_to_keep` and applies for a different reason. The two were conflated by an earlier
         # version of this comment.
-        ids_to_keep = self.mapper_indices
+        ids_to_keep = self.regularized_indices
 
         # Zero rows and columns in the matrix we want to ignore
         return self.curvature_reg_matrix[ids_to_keep][:, ids_to_keep]
@@ -1463,11 +1475,11 @@ class AbstractInversion:
         if self.all_linear_obj_have_regularization:
             return self.reconstruction
 
-        # Restrict to the mapper parameters. This is NOT edge zeroing -- `mapper_indices` drops the linear
+        # Restrict to the regularized parameters. This is NOT edge zeroing -- `regularized_indices` drops the linear
         # objects that carry no regularization (light profiles and the like), which is a different index set
         # from `zeroed_ids_to_keep` and applies for a different reason. The two were conflated by an earlier
         # version of this comment.
-        ids_to_keep = self.mapper_indices
+        ids_to_keep = self.regularized_indices
 
         # Zero rows and columns in the matrix we want to ignore
         return self.reconstruction[ids_to_keep]
@@ -1800,7 +1812,7 @@ class AbstractInversion:
         - ``Settings.use_positive_only_solver`` (nothing else builds a factor, and this also keeps the
           positive-negative route from evaluating the reconstruction it would not otherwise need);
         - every linear object is regularized, so ``curvature_reg_matrix_reduced`` is the whole
-          ``curvature_reg_matrix`` the solve was handed rather than a ``mapper_indices`` subset of it;
+          ``curvature_reg_matrix`` the solve was handed rather than a ``regularized_indices`` subset of it;
         - a factor is present with a non-empty passive block, and its matrix shape matches;
         - the solve covered the whole reduced system. Note this is "no subset **or** the identity subset", not
           "no subset": with ``use_edge_zeroed_pixels`` on but no edge pixels to zero, ``solve_ids_to_keep``
@@ -1890,7 +1902,7 @@ class AbstractInversion:
                         passive_set=(
                             passive_set if ids is None else np.asarray(ids)[passive_set]
                         ),
-                        ids=self.mapper_indices,
+                        ids=self.regularized_indices,
                     )
 
                     if log_det is not None:
@@ -1932,7 +1944,7 @@ class AbstractInversion:
 
             return self._log_det_symmetric_from(self._constant_mode_matrix)
 
-        ids_to_keep = self.mapper_indices
+        ids_to_keep = self.regularized_indices
 
         return self._log_det_symmetric_from(
             self._constant_mode_matrix[ids_to_keep][:, ids_to_keep]
@@ -2037,7 +2049,8 @@ class AbstractInversion:
             )
 
             if not self.all_linear_obj_have_regularization:
-                matrix = matrix[self.mapper_indices][:, self.mapper_indices]
+                ids = self.regularized_indices
+                matrix = matrix[ids][:, ids]
         else:
             matrix = self.regularization_matrix_reduced
 
@@ -2083,14 +2096,15 @@ class AbstractInversion:
         `regularization_matrix_reduced` coordinates.
 
         `regularization_matrix_reduced` is the block diagonal of every linear object's regularization matrix when
-        every linear object is regularized, and otherwise the restriction of that to the mapper parameters
-        (`mapper_indices`). In both cases each regularized block is contiguous, so its first index is the running
+        every linear object is regularized, and otherwise the restriction of that to the regularized parameters
+        (`regularized_indices`). In both cases each regularized block is contiguous, so its first index is the running
         sum of the sizes of the blocks before it.
         """
-        if self.all_linear_obj_have_regularization:
-            linear_obj_list = self.linear_obj_list
-        else:
-            linear_obj_list = self.cls_list_from(cls=Mapper)
+        linear_obj_list = [
+            linear_obj
+            for linear_obj in self.linear_obj_list
+            if linear_obj.regularization is not None
+        ]
 
         if not any(
             getattr(linear_obj.regularization, "has_constant_null_mode", False)
