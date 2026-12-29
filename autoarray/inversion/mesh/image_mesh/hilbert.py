@@ -137,7 +137,7 @@ def image_and_grid_from(
 
     With ``frame_independent=False`` (the original behaviour, kept so existing results do not change) the image is
     interpolated with ``scipy.interpolate.griddata(method="linear")`` over a square ``(n, n)`` grid built from the
-    first dimension and the origin of the native image. A Delaunay triangulation of a regular lattice is degenerate (each square can
+    first dimension, the pixel scales and the origin of the native image. A Delaunay triangulation of a regular lattice is degenerate (each square can
     be split along either diagonal), so values between pixel centres, and through the Hilbert draw every later
     mesh point, depend on the size of the frame around the mask (padding a lens's frame by 10-20 pixels moved
     points by up to ~9 pixels); a non-square native image raises.
@@ -159,7 +159,8 @@ def image_and_grid_from(
 
     from scipy.interpolate import griddata
 
-    # For multi wavelength fits the input image may be a different resolution than the mask.
+    # For multi wavelength fits the input image may be a different resolution than the mask, so its own shape and pixel
+    # scales are used.
 
     try:
         shape_nnn = np.shape(image.native)[0]
@@ -168,7 +169,7 @@ def image_and_grid_from(
 
     grid = Grid2D.uniform(
         shape_native=(shape_nnn, shape_nnn),
-        pixel_scales=pixel_scales,
+        pixel_scales=getattr(image, "pixel_scales", None) or pixel_scales,
         origin=getattr(image, "origin", (0.0, 0.0)),
     )
 
