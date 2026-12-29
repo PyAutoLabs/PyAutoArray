@@ -92,6 +92,6 @@ def test__regularization_matrix_from__class_api_returns_without_raising():
     regularization_matrix = reg.regularization_matrix_from(linear_obj=mapper)
 
     assert regularization_matrix.shape == (9, 9)
-    # Constant leg diagonal (8.0000001 for coefficient 2, see test_constant.py)
-    # plus the zeroth term coefficient_zeroth**2 = 9.
-    assert regularization_matrix[0, 0] == pytest.approx(17.0000001, 1.0e-4)
+    # The diagonal of `Constant` (8 for a coefficient of 2) plus the zeroth term
+    # coefficient_zeroth**2 = 9.
+    assert regularization_matrix[0, 0] == pytest.approx(17.0, 1.0e-12)

@@ -260,7 +260,9 @@ def _jax_delaunay_tables(points):
     )
 
 
-def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE_CHUNK):
+def _nearest_vertex_seed_from(
+    query_points, points, vertex_simplex=None, xp=np, chunk=DELAUNAY_LOCATE_CHUNK
+):
     """Nearest mesh vertex of every query point — the visibility walk's start.
 
     Returns a ``(Q,)`` int32 array of vertex indices (a brute-force distance
@@ -268,6 +270,13 @@ def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE
     ``DELAUNAY_TIE_TOLERANCE``, the one with the lowest index is returned. This
     is the tie-breaking rule of both backends: ``nearest_vertex_kdtree_from``
     uses this function for its ties.
+
+    A vertex which is not in the triangulation, because it coincides with
+    another, is never returned if ``vertex_simplex`` (:func:`walk_tables_from`)
+    is given. Rounding error decides which of the two qhull leaves out, so it
+    is not the same on both backends. A query outside the hull maps to the
+    vertex returned here, and one which was left out has no neighbors to
+    regularize it, so that choice would change the evidence.
 
     The ``(Q, N)`` squared-distance intermediate is the only large temporary
     in point location, so on the JAX path the queries are processed in
@@ -277,6 +286,10 @@ def _nearest_vertex_seed_from(query_points, points, xp=np, chunk=DELAUNAY_LOCATE
     ``Q`` is padded up to a multiple of the chunk with rows at 1e9 (far
     outside any mesh); their seeds are sliced away.
     """
+
+    if vertex_simplex is not None:
+        # Moved to infinity here, which has no cost in the loop over the queries.
+        points = xp.where((vertex_simplex >= 0)[:, None], points, xp.inf)
 
     def argmin_chunk(q_chunk):
         d2 = ((q_chunk[:, None, :] - points[None, :, :]) ** 2).sum(-1)
@@ -349,7 +362,9 @@ def simplex_indexes_from(tri, query_points):
 
     current, inside, _ = _walk_from_seed(
         query_points=query_points[located],
-        seed=_nearest_vertex_seed_from(query_points[located], tri.points),
+        seed=_nearest_vertex_seed_from(
+            query_points[located], tri.points, vertex_simplex=vertex_simplex
+        ),
         points=tri.points,
         simplices_padded=tri.simplices,
         simplex_neighbors=simplex_neighbors,
@@ -474,7 +489,9 @@ def _seed_and_walk_jax(
     """
     import jax.numpy as jnp
 
-    seed = _nearest_vertex_seed_from(query_points, points, xp=jnp, chunk=chunk)
+    seed = _nearest_vertex_seed_from(
+        query_points, points, vertex_simplex=vertex_simplex, xp=jnp, chunk=chunk
+    )
     cur, done, _ = _walk_from_seed(
         query_points=query_points,
         seed=seed,
@@ -548,7 +565,9 @@ def pix_indexes_delaunay_walk_from(
 
     else:
 
-        seed = _nearest_vertex_seed_from(query_points, points, xp=xp)
+        seed = _nearest_vertex_seed_from(
+            query_points, points, vertex_simplex=vertex_simplex, xp=xp
+        )
 
         cur, done, _ = _walk_from_seed(
             query_points=query_points,
@@ -721,9 +740,17 @@ def pix_indexes_for_sub_slim_index_delaunay_from(
     # Case 2: Outside → KDTree NN
     # ---------------------------
     if outside_mask.any():
-        out[outside_mask, 0] = nearest_vertex_kdtree_from(
-            query_points=data_grid[outside_mask], points=delaunay_points
-        )
+        # Only a vertex of the triangulation, as in `_nearest_vertex_seed_from`.
+        in_triangulation = np.zeros(len(delaunay_points), dtype=bool)
+        in_triangulation[pix_indexes_for_simplex_index] = True
+        vertexes = np.flatnonzero(in_triangulation)
+
+        out[outside_mask, 0] = vertexes[
+            nearest_vertex_kdtree_from(
+                query_points=data_grid[outside_mask],
+                points=np.asarray(delaunay_points)[vertexes],
+            )
+        ]
 
     out = out.astype(np.int32)
 
