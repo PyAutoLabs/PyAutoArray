@@ -97,11 +97,11 @@ class RectangularRTUAdaptDensity(AbstractMesh):
         The RTU meshes are the recommended advanced option: on GPU, for JAX
         gradient-based samplers, and on the interferometer sparse path (where
         they are the only adaptive rectangular meshes with usable gradients).
-        Their kernel-CDF evaluation is an O(M_sub x N_data) erf sum that
-        dominates the CPU likelihood at production scale, so for CPU-only
-        fitting the `RectangularBilinearAdaptDensity` /
+        Their kernel CDF is interpolated from a table when there are many
+        sub-pixels, so that it no longer dominates the CPU likelihood. For
+        CPU-only fitting the `RectangularBilinearAdaptDensity` /
         `RectangularBilinearAdaptImage` meshes (empirical rank-CDF transform,
-        no hyperparameters) are the faster default.
+        no hyperparameters) are still the default and somewhat faster.
 
         Adaptive behaviour
         ------------------
