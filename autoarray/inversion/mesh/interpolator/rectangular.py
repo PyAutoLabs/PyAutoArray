@@ -149,8 +149,10 @@ KERNEL_TABLE_PLACES_PER_BANDWIDTH: int = 10
 KERNEL_TABLE_BLOCK: int = 64
 
 # The table is used if there are at least this many queries per place. On a CPU core a place costs as much as 3 queries
-# with JAX, and as much as 12 with NumPy, where the sum at a query leaves out the points which are far away.
+# with JAX. With NumPy it costs as much as 12 for a bandwidth of 1 and 32 for one of 0.1, because there the sum at a
+# query leaves out the points which are far away.
 KERNEL_TABLE_QUERIES_PER_PLACE: int = 10
+KERNEL_TABLE_QUERIES_PER_PLACE_NUMPY: int = 40
 
 _SQRT2 = np.sqrt(2.0)
 
@@ -360,7 +362,9 @@ def _kernel_cdf_blocked(q, points, w, h, block_size):
     return out.reshape(n_blocks * block_size, 2)[:M]
 
 
-def _kernel_table_blocks_from(total_queries: int, mesh_pixels: int, bandwidth) -> int:
+def _kernel_table_blocks_from(
+    total_queries: int, mesh_pixels: int, bandwidth, xp=np
+) -> int:
     """
     The number of blocks of ``KERNEL_TABLE_BLOCK`` places in the table of the kernel sum, or 0 if the sum is taken at
     every query.
@@ -377,8 +381,14 @@ def _kernel_table_blocks_from(total_queries: int, mesh_pixels: int, bandwidth) -
     # The places of a table for a bandwidth of 1.
     places = KERNEL_TABLE_PLACES_PER_BANDWIDTH * mesh_pixels
 
+    queries_per_place = (
+        KERNEL_TABLE_QUERIES_PER_PLACE_NUMPY
+        if xp is np
+        else KERNEL_TABLE_QUERIES_PER_PLACE
+    )
+
     # Not written as a division, so that a bandwidth of zero or NaN gives the exact sum.
-    if not total_queries * bandwidth >= KERNEL_TABLE_QUERIES_PER_PLACE * places:
+    if not total_queries * bandwidth >= queries_per_place * places:
         return 0
 
     # Both ends of the table are places, so a table has one more place than it has intervals.
@@ -582,7 +592,10 @@ def create_transforms(
 
     def F_raw_at_queries(q):
         total_blocks = _kernel_table_blocks_from(
-            total_queries=q.shape[0], mesh_pixels=mesh_pixels, bandwidth=bandwidth
+            total_queries=q.shape[0],
+            mesh_pixels=mesh_pixels,
+            bandwidth=bandwidth,
+            xp=xp,
         )
 
         if total_blocks == 0:

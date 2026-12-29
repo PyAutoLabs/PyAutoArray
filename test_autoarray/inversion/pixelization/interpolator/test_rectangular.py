@@ -656,9 +656,15 @@ def _table_queries(points, total=40000):
 
 def _transform_with_and_without_table(monkeypatch, points, w, n, bandwidth, q, xp=np):
     """The forward transform with the table, which must be the one used, and with the kernel sum at every query."""
+    # NumPy uses the table only for more queries, which would make these tests slower.
+    monkeypatch.setattr(
+        rectangular,
+        "KERNEL_TABLE_QUERIES_PER_PLACE_NUMPY",
+        rectangular.KERNEL_TABLE_QUERIES_PER_PLACE,
+    )
     assert (
         rectangular._kernel_table_blocks_from(
-            total_queries=q.shape[0], mesh_pixels=n, bandwidth=bandwidth
+            total_queries=q.shape[0], mesh_pixels=n, bandwidth=bandwidth, xp=xp
         )
         > 0
     )
@@ -719,21 +725,27 @@ def test__kernel_table__number_of_places_follows_from_the_bandwidth():
         )
 
     # At least 10 intervals per bandwidth.
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=1.0) == 320
-    assert places_from(total_queries=10**5, mesh_pixels=32, bandwidth=1.0) == 384
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.1) == 3008
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=1.0e3) == 64
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=1.0) == 320
+    assert places_from(total_queries=10**6, mesh_pixels=32, bandwidth=1.0) == 384
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=0.1) == 3008
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=1.0e3) == 64
 
     # Few queries, a kernel so narrow that the table is no cheaper, and a bandwidth which is not a usable number.
-    assert places_from(total_queries=2999, mesh_pixels=30, bandwidth=1.0) == 0
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.01) == 0
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=0.0) == 0
-    assert places_from(total_queries=10**5, mesh_pixels=30, bandwidth=np.nan) == 0
+    # A query costs less with NumPy, so that needs four times as many.
+    jax = object()  # Every other `xp` than NumPy is JAX, which may not be installed.
+    for xp, fewest in ((jax, 3000), (np, 12000)):
+        kwargs = dict(mesh_pixels=30, bandwidth=1.0, xp=xp)
+        assert places_from(total_queries=fewest, **kwargs) == 320
+        assert places_from(total_queries=fewest - 1, **kwargs) == 0
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=0.001) == 0
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=0.0) == 0
+    assert places_from(total_queries=10**6, mesh_pixels=30, bandwidth=np.nan) == 0
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
-def test__kernel_table__points_at_the_edges_map_to_exactly_0_and_1(backend):
+def test__kernel_table__points_at_the_edges_map_to_exactly_0_and_1(backend, monkeypatch):
     xp = np if backend == "numpy" else pytest.importorskip("jax.numpy")
+    monkeypatch.setattr(rectangular, "KERNEL_TABLE_QUERIES_PER_PLACE_NUMPY", 10)
 
     # Without exact edges, about half of these points would map to 1e-16 or 1 - 1e-16.
     for seed in range(10):
@@ -743,7 +755,7 @@ def test__kernel_table__points_at_the_edges_map_to_exactly_0_and_1(backend):
         )
         unit = np.asarray(transform(xp.asarray(points)))
 
-        assert rectangular._kernel_table_blocks_from(2000, 16, 1.0) > 0
+        assert rectangular._kernel_table_blocks_from(2000, 16, 1.0, xp=xp) > 0
         assert (unit[points.argmin(axis=0), [0, 1]] == 0.0).all()
         assert (unit[points.argmax(axis=0), [0, 1]] == 1.0).all()
 
@@ -1103,7 +1115,7 @@ def test__kernel_table__gradient_where_the_queries_are_the_points(monkeypatch):
     phases = jnp.asarray(np.random.default_rng(0).uniform(0, 6, size=points.shape))
 
     assert rectangular._kernel_table_blocks_from(
-        total_queries=len(points), mesh_pixels=30, bandwidth=1.0
+        total_queries=len(points), mesh_pixels=30, bandwidth=1.0, xp=jnp
     )
 
     def value_from(points):
