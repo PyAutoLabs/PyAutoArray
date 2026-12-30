@@ -746,7 +746,7 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
             matrix = self._system.matrix
         else:
-            ids = self.mapper_indices
+            ids = self.regularized_indices
             matrix = self._system.matrix[ids][:, ids]
 
         return self._log_det_symmetric_from(matrix) - self._system.log_det_shift

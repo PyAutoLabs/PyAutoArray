@@ -562,6 +562,84 @@ def test__two_mappers__numpy_and_jax_agree(offset, coefficient, other):
     assert terms_list[0] == pytest.approx(terms_list[1], rel=1.0e-6, abs=1.0e-6)
 
 
+@pytest.mark.parametrize("offset", [0.0, 0.3])
+def test__two_mappers__positive_only_solution_is_refined_with_one_solve(
+    offset, monkeypatch
+):
+    """
+    The refinement starts from the right zeros, so the first solve confirms them. A start from an `H` which is made too
+    small, or a last solve which repeats the one before it, needs more.
+    """
+    solves = []
+    solution_with_fixed_from = constant_mode.solution_with_fixed_from
+
+    def counted(*args, **kwargs):
+        solves.append(1)
+        return solution_with_fixed_from(*args, **kwargs)
+
+    monkeypatch.setattr(constant_mode, "solution_with_fixed_from", counted)
+
+    inversion = aa.Inversion(
+        dataset=_dataset(offset=offset),
+        linear_obj_list=[
+            _mapper(aa.reg.AdaptSplit(coefficient, 0.5 * coefficient, 0.4))
+            for coefficient in (1.0, 0.5)
+        ],
+        settings=aa.Settings(
+            use_positive_only_solver=True, use_edge_zeroed_pixels=False
+        ),
+    )
+
+    assert (inversion.reconstruction == 0.0).any()
+    assert len(solves) == 1
+
+
+@pytest.mark.parametrize(
+    "fixed_ids",
+    [[], [0, 3, 8, 21], list(range(2, 27)), list(range(2, 52)), list(range(52))],
+)
+def test__solution_with_fixed_from__fixed_parameters_removed(fixed_ids):
+    """
+    The NumPy path removes the fixed parameters from the matrix, the JAX path keeps their rows. The cases include a block,
+    all blocks and every parameter fixed.
+    """
+    jnp = pytest.importorskip("jax.numpy")
+
+    inversion = aa.Inversion(
+        dataset=_dataset(),
+        linear_obj_list=[
+            _func_list(),
+            _mapper(aa.reg.Constant(2.0)),
+            _mapper(aa.reg.ConstantZeroth(3.0, 0.7)),
+        ],
+        settings=aa.Settings(use_positive_only_solver=False),
+    )
+    fixed = np.zeros(52, dtype=bool)
+    fixed[fixed_ids] = True
+
+    arrays = (
+        inversion.curvature_matrix_levels_held,
+        inversion.regularization_matrix,
+        inversion.data_vector,
+        inversion.regularization_row_sums,
+    )
+
+    result, expected = (
+        constant_mode.solution_with_fixed_from(
+            *(xp.asarray(array) for array in arrays),
+            blocks=inversion.constant_mode_blocks,
+            fixed=xp.asarray(fixed),
+            xp=xp,
+        )
+        for xp in (np, jnp)
+    )
+
+    assert (result[0][fixed] == 0.0).all()
+    assert result[0] == pytest.approx(np.asarray(expected[0]), rel=1.0e-8, abs=1.0e-9)
+    assert result[1] == pytest.approx(np.asarray(expected[1]), abs=1.0e-8)
+    assert result[2] == pytest.approx(np.asarray(expected[2]), rel=1.0e-8)
+
+
 @pytest.mark.parametrize("backend", ["numpy", "jax"])
 @pytest.mark.parametrize("coefficient", [1.0, 1.0e4])
 @pytest.mark.parametrize("pinned", [False, True])
