@@ -47,6 +47,12 @@ The size of `Z`, as a fraction of all parameters, above which `positive_only_fro
 matrices are then small, is as fast.
 """
 
+DUAL_ZEROS_MAX = 0.4
+"""
+The fraction of parameters which are zero in the previous solution above which `reconstruction_positive_only_from` uses the
+active-set solver, seeded with that solution, without trying this one.
+"""
+
 DUAL_RESIDUAL_MAX = 1.0e-7
 """
 The largest residual of the solution which is accepted, relative to the largest value of the data vector.
@@ -158,12 +164,16 @@ def positive_only_from_factor(
     forces = np.zeros(0)
     size = 0
 
-    for _ in range(ROUNDS_MAX):
+    for i in range(ROUNDS_MAX):
         rounding = 1.0e-13 * np.max(np.abs(solution))
         negative = np.flatnonzero((solution < -rounding) & ~candidate)
 
         if negative.size == 0:
             break
+
+        # The first two batches have an effect on most of the other negative values. Of those left, most will be in `Z`.
+        if i >= 2 and size + negative.size > capacity:
+            return None
 
         if negative.size > DUAL_BATCH:
             order = np.argpartition(solution[negative] * scale[negative], DUAL_BATCH)

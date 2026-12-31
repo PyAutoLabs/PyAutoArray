@@ -603,11 +603,14 @@ def reconstruction_positive_only_from(
         return x
 
     # `solver` is deliberately ignored on the NumPy path: a NumPy port of the certified active-set scheme
-    # measured 3-7 % slower than fnnls and lost to its warm-start memo (PyAutoArray#566). A solve the memo does not
-    # seed uses `nnls_dual`, and one it does uses fnnls, which then takes about as long.
+    # measured 3-7 % slower than fnnls and lost to its warm-start memo (PyAutoArray#566). `nnls_dual` runs first,
+    # and fnnls where it does not apply.
     try:
         from autoarray.util.fnnls import fnnls_cholesky, initial_passive_set_from
-        from autoarray.util.nnls_dual import positive_only_from_matrix
+        from autoarray.util.nnls_dual import (
+            DUAL_ZEROS_MAX,
+            positive_only_from_matrix,
+        )
         from autoarray.inversion.inversion import nnls_memo
 
         use_memo = (
@@ -629,6 +632,25 @@ def reconstruction_positive_only_from(
 
         entry = nnls_memo.passive_set_get(key=key, n=n) if use_memo else None
 
+        # One factorization instead of several, unless many parameters are zero (see `nnls_dual`), which the previous
+        # solve tells. It is faster than a solve seeded by the memo even if the two models are similar.
+        dual = None
+
+        if entry is None or n - entry.passive_set.size <= DUAL_ZEROS_MAX * n:
+            dual = positive_only_from_matrix(
+                matrix=curvature_reg_matrix, data_vector=data_vector, factor=factor
+            )
+
+        if dual is not None:
+            if use_memo:
+                nnls_memo.passive_set_put(
+                    key=key,
+                    passive_set=np.flatnonzero(~dual.fixed),
+                    dense_error_fraction=np.mean(dual.fixed_start != dual.fixed),
+                )
+
+            return dual.solution
+
         # A key whose seeds keep falling back is backed off (see `nnls_memo`):
         # this solve starts dense, but still refreshes the entry below. Only a
         # solve that would otherwise have been seeded consumes a skip.
@@ -644,21 +666,6 @@ def reconstruction_positive_only_from(
         stats["warm_start_backoff"] = backoff
 
         def solve_from(guess):
-            if guess is None:
-                # One factorization instead of several, unless many parameters are zero (see `nnls_dual`).
-                dual = positive_only_from_matrix(
-                    matrix=curvature_reg_matrix,
-                    data_vector=data_vector,
-                    factor=factor,
-                )
-
-                if dual is not None:
-                    stats["passive_set"] = np.flatnonzero(~dual.fixed)
-                    stats["warm_start_errors"] = int(
-                        np.count_nonzero(dual.fixed_start != dual.fixed)
-                    )
-                    return dual.solution
-
             start = initial_passive_set_from(
                 curvature_reg_matrix, data_vector, guess=guess
             )

@@ -159,20 +159,48 @@ def test__reconstruction_positive_only_from__same_solution_whichever_solver_runs
     assert len(calls) == 1
     assert dual == pytest.approx(active_set, rel=1.0e-8)
 
-    # The passive set of either is remembered, and a solve which it seeds does not try the dual.
-    monkeypatch.undo()
+
+def test__reconstruction_positive_only_from__previous_solution_with_many_zeros_skips_the_dual(
+    monkeypatch,
+):
+    calls = []
+    original = nnls_dual.positive_only_from_matrix
+
+    def counted(**kwargs):
+        calls.append(1)
+        return original(**kwargs)
+
+    monkeypatch.setattr(nnls_dual, "positive_only_from_matrix", counted)
+
+    def solve(level):
+        matrix, data_vector = _system(seed=4, level=level)
+
+        return inversion_util.reconstruction_positive_only_from(
+            data_vector=data_vector,
+            curvature_reg_matrix=matrix,
+            settings=Settings(nnls_warm_start_memo=True),
+            fingerprint=("test",),
+        )
+
     nnls_memo.memo_clear()
-    settings = Settings(nnls_warm_start_memo=True)
 
-    first = solve(settings=settings, fingerprint=("test",))
+    # Few zeros, so the dual runs whether or not there is a previous solution.
+    solve(level=1.0)
+    solve(level=1.0)
+    assert len(calls) == 2
 
-    monkeypatch.setattr(
-        nnls_dual,
-        "positive_only_from_matrix",
-        lambda **kwargs: pytest.fail("the solve was seeded"),
-    )
+    # Most are zero: it is tried and declines, until the memo holds a solution like this one.
+    first = solve(level=0.0)
+    assert np.mean(first == 0.0) > nnls_dual.DUAL_ZEROS_MAX
+    solve(level=0.0)
+    calls.clear()
+    assert solve(level=0.0) == pytest.approx(first, rel=1.0e-8)
+    assert len(calls) == 0
 
-    assert solve(settings=settings, fingerprint=("test",)) == pytest.approx(
-        first, rel=1.0e-8
-    )
+    # Few again: the next solve does not try it either, and those after it do.
+    solve(level=1.0)
+    assert len(calls) == 0
+    solve(level=1.0)
+    assert len(calls) == 1
+
     nnls_memo.memo_clear()
