@@ -804,7 +804,8 @@ class InversionJointGroupCoupled(InversionJointGroup):
         The search uses the matrix `F + H + C`, whose rounding error at large coefficients can stop it from certifying or,
         if no parameter is zero, make its solution inexact, which is then replaced by the exact one. The values are then
         solved for by `_corrected_from`, as those of the other solvers are, and only that solve passes a gradient. Without zeros
-        its relative error is 1e-11 at a colour coefficient of 1e8 and 1e-6 at 1e12, where that of `"pdip"` is exact.
+        the relative error of the gradient is 1e-11 at a colour coefficient of 1e8, up to 1e-5 at 1e12 and up to 5% at 1e16,
+        where that of `"pdip"` is exact.
         """
         import copy
 
@@ -867,14 +868,14 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
         no_zeros = certified & jnp.all(solution[ids] > 0.0)
 
-        solution = run_unless(
+        solution, exact = run_unless(
             done=~no_zeros,
             function=exact_from,
-            value=solution,
+            value=(solution, no_zeros),
             inputs=inputs,
         )
 
-        from_search = ~no_zeros
+        from_search = ~exact
 
         if self.settings.certified_fallback == "pdip":
             from_search = from_search & certified
@@ -918,19 +919,18 @@ class InversionJointGroupCoupled(InversionJointGroup):
         return self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
 
     @property
-    def _solution_exact(self) -> np.ndarray:
+    def _solution_exact(self) -> Tuple[np.ndarray, bool]:
         """
-        The positive-only solution if the one which allows negative values has none, exact at any coefficient.
+        The solution which allows negative values with these set to zero, and whether it has none beyond rounding error. It
+        is then the positive-only solution, exact at any coefficient.
         """
         return constant_mode.non_negative_from(
             self._solution_all, blocks=self.constant_mode_blocks, xp=self._xp
-        )[0]
+        )
 
     @property
     def _reconstruction_interior_point(self) -> np.ndarray:
-        exact, positive = constant_mode.non_negative_from(
-            self._solution_all, blocks=self.constant_mode_blocks, xp=self._xp
-        )
+        exact, positive = self._solution_exact
 
         if self._xp is np and positive:
             return exact
