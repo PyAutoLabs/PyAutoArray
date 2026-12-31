@@ -789,6 +789,76 @@ class InversionJointGroupCoupled(InversionJointGroup):
         if self._xp is np and self._reconstruction_dual is not None:
             return self._reconstruction_dual
 
+        # Without analytic row sums there is no `_corrected_from`, and the solver of `_positive_only_group` is used.
+        if self.positive_only_solver_used == "certified" and self.constant_mode_blocks:
+            return self._reconstruction_certified
+
+        return self._reconstruction_interior_point
+
+    @property
+    def _reconstruction_certified(self) -> np.ndarray:
+        """
+        JAX only: the positive-only solution whose zeros are found by the certified active-set search
+        (`autoarray.util.jax_active_set`), or `_reconstruction_interior_point` if they are not found.
+
+        The search uses the matrix `F + H + C`, whose rounding error at large coefficients can only stop it from
+        certifying. The values are then solved for by `_corrected_from`, as those of the other solvers are, and only that
+        solve passes a gradient.
+        """
+        import copy
+
+        import jax
+        import jax.numpy as jnp
+
+        from autoarray.util.jax_active_set import solve_certified
+
+        ids = self.solve_ids_to_keep
+        total = int(self.total_params)
+
+        if ids is None:
+            ids = np.arange(total)
+
+        matrix = jax.lax.stop_gradient(self.curvature_reg_matrix)[ids][:, ids]
+        data_vector = jax.lax.stop_gradient(self.data_vector)[ids]
+        scale = 1.0 / jnp.sqrt(jnp.diagonal(matrix))
+
+        solution, certified, _ = solve_certified(
+            Q=matrix * scale[:, None] * scale[None, :],
+            q=data_vector * scale,
+            pass_budget=int(self.settings.certified_pass_budget),
+            tau_rel=float(self.settings.certified_tau_rel),
+            nested=self.positive_only_nested_from(ids_to_keep=ids),
+        )
+        solution = jnp.zeros(total).at[ids].set(solution * scale)
+
+        def interior_point():
+            # A new group, because nothing it caches in a branch of `lax.cond` may be used outside of it.
+            settings = copy.copy(self.settings)
+            settings._positive_only_solver = "pdip"
+
+            return InversionJointGroupCoupled(
+                curvature_matrix=jax.lax.stop_gradient(self.curvature_matrix),
+                data_vector=jax.lax.stop_gradient(self.data_vector),
+                regularization_matrix=jax.lax.stop_gradient(
+                    self._regularization_matrix
+                ),
+                linear_obj_list=self.linear_obj_list,
+                coupling_list=self.coupling_list,
+                settings=settings,
+                xp=self._xp,
+            )._reconstruction_interior_point
+
+        if self.settings.certified_fallback == "pdip":
+            if isinstance(certified, jax.core.Tracer):
+                solution = jax.lax.cond(certified, lambda: solution, interior_point)
+            elif not certified:
+                # An eager call knows the flag.
+                solution = interior_point()
+
+        return self._corrected_from(jax.lax.stop_gradient(solution))
+
+    @property
+    def _reconstruction_interior_point(self) -> np.ndarray:
         ids_to_keep = self.solve_ids_to_keep
         solution = self._solution_from(ids_to_keep=ids_to_keep)
 

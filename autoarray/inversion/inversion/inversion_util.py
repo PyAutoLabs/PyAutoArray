@@ -1,6 +1,6 @@
 import numpy as np
 
-from typing import List, Optional, Type
+from typing import List, Optional, Tuple, Type
 
 from autonerves import is_test_mode
 
@@ -125,9 +125,9 @@ def curvature_matrix_with_added_to_diag_from(
         return curvature_matrix.at[
             no_regularization_index_list, no_regularization_index_list
         ].add(value)
-    curvature_matrix[
-        no_regularization_index_list, no_regularization_index_list
-    ] += value
+    curvature_matrix[no_regularization_index_list, no_regularization_index_list] += (
+        value
+    )
     return curvature_matrix
 
 
@@ -304,7 +304,7 @@ def reconstruction_positive_negative_from(
 
 
 def _certified_positive_only_from(
-    Q, q, settings, target_kappa, solver_tol, max_iter, stats=None
+    Q, q, settings, target_kappa, solver_tol, max_iter, stats=None, nested=()
 ):
     """
     The JAX certified active-set positive-only solve of ``(Q, q)`` with the PDIP solve as its fallback.
@@ -317,7 +317,7 @@ def _certified_positive_only_from(
 
     settings = settings or Settings()
 
-    def pdip_fn():
+    def pdip_fn(Q, q):
         return solve_nnls_primal(
             Q,
             q,
@@ -333,6 +333,7 @@ def _certified_positive_only_from(
         fallback=settings.certified_fallback == "pdip",
         pass_budget=int(settings.certified_pass_budget),
         tau_rel=float(settings.certified_tau_rel),
+        nested=nested,
     )
 
     if stats is not None:
@@ -353,6 +354,7 @@ def reconstruction_positive_only_from(
     solver: str = "pdip",
     stats: Optional[dict] = None,
     preconditioning: str = "jacobi",
+    nested: Tuple[int, ...] = (),
 ):
     """
     Solve the linear system Eq.(2) (in terms of minimizing the quadratic value) of
@@ -407,8 +409,9 @@ def reconstruction_positive_only_from(
         active-set solve of :mod:`autoarray.util.jax_active_set`, applied to the same Jacobi-scaled system, with
         the PDIP solve as its fallback when ``settings.certified_fallback == "pdip"`` and the pass budget
         ``settings.certified_pass_budget`` is exhausted). The caller (`AbstractInversion.reconstruction`) passes
-        ``"certified"`` only for mapper-only inversions on the JAX backend -- see
-        `AbstractInversion.positive_only_solver_used`. The NumPy path ignores it and always runs fnnls.
+        ``"certified"`` only for inversions with a mapper on the JAX backend -- see
+        `AbstractInversion.positive_only_solver_used`. The NumPy path ignores it and always runs
+        `autoarray.util.nnls_dual` or fnnls.
     stats
         Optional out-dict for solver observability on the JAX path. With ``solver="certified"`` it receives
         ``certified`` (whether the active-set search certified within budget; ``False`` means the fallback or an
@@ -432,6 +435,9 @@ def reconstruction_positive_only_from(
         ``no_regularization_diag_value_from`` floor, degenerate coordinates on which the PDIP dual
         diverges; the caller (`AbstractInversion.reconstruction`) therefore passes ``"raw"`` for inversions with
         no `Mapper` -- see `AbstractInversion.positive_only_preconditioning_used`. Ignored on the NumPy path.
+    nested
+        The indices of the parameters which every pass of ``solver="certified"`` solves exactly: those of linear light
+        profiles (see "Light profiles" in :mod:`autoarray.util.jax_active_set`). Not used otherwise.
 
     Notes
     -----
@@ -472,7 +478,6 @@ def reconstruction_positive_only_from(
         )
 
     if xp.__name__.startswith("jax"):
-
         from autonerves import conf
 
         from autoarray.util.jax_nnls import (
@@ -560,6 +565,7 @@ def reconstruction_positive_only_from(
                         solver_tol=solver_tol,
                         max_iter=max_iter,
                         stats=stats,
+                        nested=nested,
                     )
                     * D
                 )
@@ -583,6 +589,7 @@ def reconstruction_positive_only_from(
                 solver_tol=solver_tol,
                 max_iter=max_iter,
                 stats=stats,
+                nested=nested,
             )
 
         x, converged, iterations = solve_nnls_primal_with_status(
@@ -596,9 +603,9 @@ def reconstruction_positive_only_from(
         return x
 
     # `solver` is deliberately ignored on the NumPy path: a NumPy port of the certified active-set scheme
-    # measured 3-7 % slower than fnnls and lost to its warm-start memo (PyAutoArray#566), so fnnls stays.
+    # measured 3-7 % slower than fnnls and lost to its warm-start memo (PyAutoArray#566). A solve the memo does not
+    # seed uses `nnls_dual`, and one it does uses fnnls, which then takes about as long.
     try:
-
         from autoarray.util.fnnls import fnnls_cholesky, initial_passive_set_from
         from autoarray.util.nnls_dual import positive_only_from_matrix
         from autoarray.inversion.inversion import nnls_memo

@@ -278,7 +278,6 @@ class AbstractInversion:
         param_range_list = self.param_range_list_from(cls=Mapper)
 
         for param_range in param_range_list:
-
             mapper_indices += range(param_range[0], param_range[1])
 
         return np.array(mapper_indices, dtype=int)
@@ -654,10 +653,8 @@ class AbstractInversion:
         - the inversion runs on the JAX backend -- the NumPy path always runs fnnls (a NumPy certified
           scheme measured slower than fnnls with its warm-start memo);
         - its regularization is not that of a kernel covariance matrix (`kernel_covariance_used`);
-        - it contains a `Mapper` and **no** `AbstractLinearObjFuncList` (linear light profiles / MGE).
-          Dense MGE coefficient blocks make the active-set scheme converge poorly (a 60-MGE +
-          Delaunay-1500 system failed to certify in 40 passes where PDIP took 22 iterations), so those
-          inversions keep PDIP.
+        - it contains a `Mapper`, and more of its parameters than of linear light profiles / MGEs, whose
+          coefficients every pass solves exactly (`positive_only_nested_from`).
 
         On the NumPy backend the returned name has no effect (`reconstruction_positive_only_from` ignores
         it there); it is still ``"pdip"`` so the property reports the solver family that ran on JAX.
@@ -674,10 +671,26 @@ class AbstractInversion:
         if not self.has(cls=Mapper):
             return "pdip"
 
-        if self.has(cls=AbstractLinearObjFuncList):
+        if 2 * len(self.positive_only_nested_from()) >= self.total_params:
             return "pdip"
 
         return "certified"
+
+    def positive_only_nested_from(self, ids_to_keep=None) -> Tuple[int, ...]:
+        """
+        The indices, among the parameters `ids_to_keep` (`None` for all of them), of the coefficients of linear light
+        profiles, which the certified solver solves exactly in every pass.
+        """
+        ids = [
+            index
+            for param_range in self.param_range_list_from(cls=AbstractLinearObjFuncList)
+            for index in range(*param_range)
+        ]
+
+        if ids_to_keep is not None:
+            ids = np.flatnonzero(np.isin(ids_to_keep, ids))
+
+        return tuple(int(index) for index in ids)
 
     @property
     def positive_only_preconditioning_used(self) -> str:
@@ -691,8 +704,8 @@ class AbstractInversion:
           signal-free Gaussian columns, whose diagonal is only the no-regularization floor, into degenerate
           coordinates on which the PDIP dual diverges (14/48 near-truth SLaM `source_lp[1]` points hit the
           iteration cap with wrong log-likelihoods), while the raw solve converges on all of them.
-        - Whenever the certified solver is used the answer is ``"jacobi"`` (it only runs on mapper-only
-          inversions anyway).
+        - Whenever the certified solver is used the answer is ``"jacobi"`` (it only runs on inversions with a
+          mapper anyway).
 
         The NumPy path runs fnnls and ignores the value.
         """
@@ -1336,8 +1349,9 @@ class AbstractInversion:
             xp=self._xp,
             fingerprint=self._nnls_warm_start_fingerprint(ids_to_keep=ids_to_keep),
             factor=factor,
-            # "certified" only for mapper-only JAX inversions -- see `positive_only_solver_used`.
+            # "certified" only for JAX inversions with a mapper -- see `positive_only_solver_used`.
             solver=self.positive_only_solver_used,
+            nested=self.positive_only_nested_from(ids_to_keep=ids_to_keep),
             preconditioning=self.positive_only_preconditioning_used,
         )
 
@@ -1367,7 +1381,6 @@ class AbstractInversion:
             return self._kernel_covariance_solution[0]
 
         if self.settings.use_positive_only_solver:
-
             # `use_edge_zeroed_pixels` is deliberately nested here rather than checked alongside
             # `use_positive_only_solver`: edge-zeroing is scoped to the positive-only solver, and the
             # positive-negative branch below solves the full system regardless of its value. This is
@@ -1657,9 +1670,9 @@ class AbstractInversion:
 
             for linear_obj_other in self.linear_obj_list:
                 if linear_obj != linear_obj_other:
-                    data_subtracted_dict[
-                        linear_obj
-                    ] -= self.mapped_reconstructed_operated_data_dict[linear_obj_other]
+                    data_subtracted_dict[linear_obj] -= (
+                        self.mapped_reconstructed_operated_data_dict[linear_obj_other]
+                    )
 
         return data_subtracted_dict
 

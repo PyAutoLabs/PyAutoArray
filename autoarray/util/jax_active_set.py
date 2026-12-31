@@ -55,10 +55,19 @@ caps the worst case. Measured passes to certification on source-only HST
 inversions (autolens_profiling fixed-lens-light campaign, PyAutoArray#566):
 rectangular <= 11, Delaunay <= 7, and a fiducial Euclid rectangular system
 reaches 11. The default budget of 16 covers every measured draw with margin;
-because the loop exits early the unused budget costs nothing. Inversions that
-include dense linear light-profile / MGE coefficients converge far worse
-(60-MGE + Delaunay-1500 failed to certify in 40 passes) and are therefore
-never dispatched here — see ``AbstractInversion.positive_only_solver_used``.
+because the loop exits early the unused budget costs nothing.
+
+Light profiles
+--------------
+The passes converge badly if the coefficients of linear light profiles (e.g. an
+MGE) are among the parameters which are moved (60-MGE + Delaunay-1500 failed to
+certify in 40 passes): neighboring Gaussians are nearly degenerate, so fixing
+one changes the sign of another. They are few, so they are passed as ``nested``
+and every pass solves them exactly instead: with the source pixels of ``Z`` at
+zero and the rest eliminated, their values are a small positive-only problem
+(the Schur complement, :func:`nested_solve`). Only source pixels are then moved
+between passes. Euclid Delaunay-1250 systems with 40 to 120 Gaussians certify in
+3 to 12 passes.
 
 Fallback
 --------
@@ -71,7 +80,9 @@ fixed set but not proven optimal.
 **vmap caveat:** under ``jax.vmap`` a ``lax.cond`` with a batched predicate
 is lowered to a ``select`` that executes *both* branches for every lane, so
 the fallback PDIP solve runs for the whole batch even when every lane
-certified (measured 44.6 vs 31.1 ms/lane at B=16 on an A100). Likewise the
+certified (measured 44.6 vs 31.1 ms/lane at B=16 on an A100). Certified lanes
+therefore give the PDIP a trivial system, so it stops after a few iterations if
+every lane certified; the A100 figures are from before that. Likewise the
 ``while_loop`` runs until the slowest lane certifies. The batched policy
 (fallback ``"pdip"`` vs ``"none"`` under ``jit(vmap)``) and the production
 default are phase B of the ``certified-positive-solver`` epic
@@ -195,6 +206,118 @@ def certify(Q, q, x, fixed, permanent, tau_rel):
     return certified, primal_violations, dual_violations
 
 
+NESTED_PASS_BUDGET = 10
+"""
+The largest number of passes which make the zeros of the small problem of :func:`nested_solve` exact.
+"""
+
+
+def nested_solve(Q, q, fixed, nested, tau_rel):
+    """
+    Solve ``Q x = q`` with ``x`` zero on ``fixed`` and the parameters ``nested`` positive-only.
+
+    The parameters which are not nested are eliminated with one Cholesky
+    factorisation. What remains is a positive-only problem of the size of
+    ``nested``, whose matrix is the Schur complement. The PDIP solves it, and
+    :func:`_active_set_loop` starts from its zeros to make them exact.
+
+    Parameters
+    ----------
+    Q, q
+        The quadratic program.
+    fixed
+        Boolean ``(n,)`` mask of the indices held at zero. Its values for the
+        parameters ``nested`` are not used.
+    nested
+        The indices of the nested parameters (a static NumPy array).
+    tau_rel
+        Relative certification tolerance (see :func:`certify`).
+
+    Returns
+    -------
+    ``(x, fixed)``: the solution, and ``fixed`` with the zeros of the nested
+    parameters.
+    """
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.scipy.linalg import cho_solve
+
+    from autoarray.util.jax_nnls import solve_nnls
+
+    others = np.setdiff1d(np.arange(q.shape[-1]), nested)
+
+    keep = ~fixed[others]
+    A = jnp.where(keep[:, None] & keep[None, :], Q[np.ix_(others, others)], 0.0)
+    A = A + jnp.diag(jnp.where(keep, 0.0, 1.0))
+    B = jnp.where(keep[:, None], Q[np.ix_(others, nested)], 0.0)
+
+    columns = cho_solve(
+        (jnp.linalg.cholesky(A), True),
+        jnp.column_stack([jnp.where(keep, q[others], 0.0), B]),
+    )
+
+    S = Q[np.ix_(nested, nested)] - B.T @ columns[:, 1:]
+    b = q[nested] - B.T @ columns[:, 0]
+
+    scale = 1.0 / jnp.sqrt(jnp.diag(S))
+    S = 0.5 * (S + S.T) * scale[:, None] * scale[None, :]
+    b = b * scale
+
+    _, slack, dual, _, _ = solve_nnls(S, b)
+
+    fixed_nested, _, _ = _active_set_loop(
+        Q=S,
+        q=b,
+        permanent=jnp.zeros(len(nested), dtype=bool),
+        fixed=dual > slack,
+        certified=jnp.asarray(False),
+        passes=jnp.asarray(0, dtype=jnp.int32),
+        pass_budget=NESTED_PASS_BUDGET,
+        tau_rel=tau_rel,
+    )
+    x_nested = masked_solve(S, b, fixed_nested) * scale
+
+    x = jnp.zeros_like(q)
+    x = x.at[others].set(columns[:, 0] - columns[:, 1:] @ x_nested)
+    x = x.at[nested].set(x_nested)
+
+    return x, fixed.at[nested].set(fixed_nested)
+
+
+@lazy_jit(static_argnames=("nested",))
+def _active_set_loop_nested(Q, q, permanent, nested, pass_budget, tau_rel):
+    """
+    The passes of :func:`active_set_search` with nested parameters (a static tuple of their indices).
+
+    The first pass holds only ``permanent`` at zero.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    index = np.asarray(nested, dtype=int)
+
+    def cond_fun(carry):
+        _, certified, passes = carry
+        return (~certified) & (passes < pass_budget)
+
+    def body_fun(carry):
+        fixed, _, passes = carry
+        x, fixed = nested_solve(Q, q, fixed, index, tau_rel)
+        certified, primal_violations, dual_violations = certify(
+            Q, q, x, fixed, permanent, tau_rel
+        )
+        fixed_new = (fixed | primal_violations) & ~dual_violations
+        fixed_next = jnp.where(certified, fixed, fixed_new)
+        return fixed_next, certified, passes + 1
+
+    return jax.lax.while_loop(
+        cond_fun,
+        body_fun,
+        (permanent, jnp.asarray(False), jnp.asarray(0, dtype=jnp.int32)),
+    )
+
+
 @lazy_jit()
 def _active_set_loop(Q, q, permanent, fixed, certified, passes, pass_budget, tau_rel):
     """
@@ -224,7 +347,7 @@ def _active_set_loop(Q, q, permanent, fixed, certified, passes, pass_budget, tau
     return jax.lax.while_loop(cond_fun, body_fun, (fixed, certified, passes))
 
 
-def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
+def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9, nested=()):
     """
     Find the certified fixed (active) set of the NNLS problem.
 
@@ -243,13 +366,17 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
         Maximum number of restricted passes after pass 0 (static Python int).
     tau_rel
         Relative certification tolerance (see :func:`certify`).
+    nested
+        The indices of the parameters every pass solves exactly (static; see
+        "Light profiles" in the module docstring). They cannot be permanent.
 
     Returns
     -------
     ``(fixed, certified, passes)``: the final boolean fixed set (the certified
     one if ``certified``, otherwise the set the next pass would have solved),
     the certification flag, and the number of restricted passes run (``0``
-    when the unconstrained solve was already non-negative).
+    when the unconstrained solve was already non-negative; at least ``1`` with
+    nested parameters, which have no pass 0).
     """
     import jax
     import jax.numpy as jnp
@@ -264,6 +391,16 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
         permanent = jnp.zeros(n, dtype=bool)
     else:
         permanent = jnp.asarray(permanent, dtype=bool)
+
+    if len(nested) > 0:
+        return _active_set_loop_nested(
+            Q=Q,
+            q=q,
+            permanent=permanent,
+            nested=tuple(int(index) for index in nested),
+            pass_budget=pass_budget,
+            tau_rel=tau_rel,
+        )
 
     x0 = masked_solve(Q, q, permanent)
     negative0 = x0 < 0.0
@@ -286,7 +423,7 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
     )
 
 
-def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
+def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9, nested=()):
     """
     Solve the NNLS problem with the certified active-set scheme.
 
@@ -305,6 +442,9 @@ def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
         Maximum number of restricted passes after pass 0 (static Python int).
     tau_rel
         Relative certification tolerance.
+    nested
+        The indices of the parameters every pass solves exactly (see
+        :func:`active_set_search`).
 
     Returns
     -------
@@ -315,7 +455,12 @@ def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9):
     Q, q = _as_float64(Q, q)
 
     fixed, certified, passes = active_set_search(
-        Q, q, permanent=permanent, pass_budget=pass_budget, tau_rel=tau_rel
+        Q,
+        q,
+        permanent=permanent,
+        pass_budget=pass_budget,
+        tau_rel=tau_rel,
+        nested=nested,
     )
 
     x = masked_solve(Q, q, fixed)
@@ -331,6 +476,7 @@ def solve_certified_with_fallback(
     pass_budget=16,
     tau_rel=1.0e-9,
     permanent=None,
+    nested=(),
 ):
     """
     Certified active-set solve with a fallback for an exhausted budget.
@@ -340,9 +486,10 @@ def solve_certified_with_fallback(
     Q, q
         The quadratic program (``Q`` symmetric positive-definite).
     pdip_fn
-        A zero-argument callable returning the fallback solution of the same
-        problem (the library's PDIP solve), with the same shape and dtype as
-        ``q``.
+        A callable of ``(Q, q)`` returning the fallback solution (the library's
+        PDIP solve), with the same shape and dtype as ``q``. If the search
+        certified it is given the identity and ones, on which the PDIP stops
+        after a few iterations: under ``vmap`` it runs for every lane.
     fallback
         If ``True``, an uncertified iterate is discarded and ``pdip_fn()`` is
         returned instead via ``lax.cond``. Under ``vmap`` that ``cond``
@@ -354,6 +501,9 @@ def solve_certified_with_fallback(
         Relative certification tolerance.
     permanent
         Optional boolean mask of indices held at zero and never released.
+    nested
+        The indices of the parameters every pass solves exactly (see
+        :func:`active_set_search`).
 
     Returns
     -------
@@ -361,17 +511,25 @@ def solve_certified_with_fallback(
     ``fallback=True`` a ``False`` means ``x`` came from ``pdip_fn``.
     """
     import jax
+    import jax.numpy as jnp
 
     x, certified, passes = solve_certified(
-        Q, q, permanent=permanent, pass_budget=pass_budget, tau_rel=tau_rel
+        Q,
+        q,
+        permanent=permanent,
+        pass_budget=pass_budget,
+        tau_rel=tau_rel,
+        nested=nested,
     )
 
     if fallback:
         if isinstance(certified, jax.core.Tracer):
-            x = jax.lax.cond(certified, lambda: x, pdip_fn)
+            Q_pdip = jnp.where(certified, jnp.eye(q.shape[-1], dtype=Q.dtype), Q)
+            q_pdip = jnp.where(certified, 1.0, q)
+            x = jax.lax.cond(certified, lambda: x, lambda: pdip_fn(Q_pdip, q_pdip))
         elif not certified:
             # An eager call knows the flag. `lax.cond` would compile both branches on every call, because `pdip_fn`
             # is a new function each time.
-            x = pdip_fn()
+            x = pdip_fn(Q, q)
 
     return x, certified, passes

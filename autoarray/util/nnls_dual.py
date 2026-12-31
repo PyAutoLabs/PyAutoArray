@@ -219,8 +219,9 @@ def positive_only_from_factor(
         if info != 0:
             return None
 
-        correction -= columns_active @ (
-            lapack.dpotrs(factor, columns_active.T @ correction, lower=1)[0]
+        correction -= (
+            columns_active
+            @ (lapack.dpotrs(factor, columns_active.T @ correction, lower=1)[0])
         )
 
     solution = solution + np.where(fixed, 0.0, solution_from(correction))

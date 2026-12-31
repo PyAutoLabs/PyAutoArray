@@ -138,26 +138,55 @@ def test__positive_only_solver_used__mapper_only_jax_is_certified_and_matches_pd
 
 
 @requires_jax
-def test__positive_only_solver_used__linear_func_list_present_keeps_pdip():
+def test__positive_only_solver_used__linear_func_list_is_nested():
     data_vector, curvature_reg_matrix = _system(17)
 
     func_list = aa.m.MockLinearObjFuncList(parameters=1)
 
-    certified_setting = _inversion(
-        [func_list, _mapper()], data_vector, curvature_reg_matrix, use_jax=True
+    certified = _inversion(
+        [_mapper(), func_list],
+        data_vector,
+        curvature_reg_matrix,
+        use_jax=True,
+        use_edge_zeroed_pixels=True,
     )
     pdip = _inversion(
-        [func_list, _mapper()],
+        [_mapper(), func_list],
         data_vector,
         curvature_reg_matrix,
         use_jax=True,
         positive_only_solver="pdip",
+        use_edge_zeroed_pixels=True,
     )
 
-    assert certified_setting.positive_only_solver_used == "pdip"
-    assert np.array_equal(
-        np.asarray(certified_setting.reconstruction), np.asarray(pdip.reconstruction)
+    assert certified.positive_only_solver_used == "certified"
+    assert certified.positive_only_nested_from() == (16,)
+    # The 4 interior pixels are solved for, and then the linear function.
+    assert certified.positive_only_nested_from(
+        ids_to_keep=certified.solve_ids_to_keep
+    ) == (4,)
+
+    x_certified = np.asarray(certified.reconstruction)
+
+    assert x_certified == pytest.approx(
+        np.asarray(pdip.reconstruction),
+        rel=1.0e-8,
+        abs=1.0e-8 * np.max(np.abs(x_certified)),
     )
+
+
+@requires_jax
+def test__positive_only_solver_used__mostly_linear_functions_keeps_pdip():
+    data_vector, curvature_reg_matrix = _system(32)
+
+    inversion = _inversion(
+        [aa.m.MockLinearObjFuncList(parameters=16), _mapper()],
+        data_vector,
+        curvature_reg_matrix,
+        use_jax=True,
+    )
+
+    assert inversion.positive_only_solver_used == "pdip"
 
 
 @requires_jax
