@@ -1,3 +1,4 @@
+import logging
 import os
 from pathlib import Path
 import pytest
@@ -23,6 +24,35 @@ def make_plot_patch(monkeypatch):
 
     monkeypatch.setattr(Figure, "savefig", plot_patch)
     return plot_patch
+
+
+@pytest.fixture(name="catch_log_warnings")
+def make_catch_log_warnings():
+    """
+    A function which takes a module's logger and returns the list its warning records are added to, instead of being logged.
+
+    For tests which trigger a warning on purpose and check it: unlike `caplog`, it is not output to the test log too.
+    Records of other levels are logged as usual.
+    """
+    caught = []
+
+    def catch(logger):
+        records = []
+
+        def keep_from_log(record):
+            if record.levelno != logging.WARNING:
+                return True
+            records.append(record)
+            return False
+
+        logger.addFilter(keep_from_log)
+        caught.append((logger, keep_from_log))
+        return records
+
+    yield catch
+
+    for logger, keep_from_log in caught:
+        logger.removeFilter(keep_from_log)
 
 
 directory = Path(__file__).resolve().parent

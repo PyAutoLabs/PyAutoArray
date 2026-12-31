@@ -1,6 +1,7 @@
 import autoarray.plot as aplt
 from autoarray import exc
 from autoarray.inversion.mappers.abstract import Mapper
+from autoarray.inversion.plot import inversion_plots
 from autoarray.inversion.plot.inversion_plots import save_reconstruction_csv
 
 import csv
@@ -134,6 +135,7 @@ def test__save_reconstruction_csv__singular_curvature_reg_matrix(
     rectangular_inversion_7x7_3x3,
     tmp_path,
     monkeypatch,
+    catch_log_warnings,
 ):
     inversion = rectangular_inversion_7x7_3x3
 
@@ -148,7 +150,15 @@ def test__save_reconstruction_csv__singular_curvature_reg_matrix(
     with pytest.raises(np.linalg.LinAlgError):
         inversion.reconstruction_noise_map_dict
 
+    records = catch_log_warnings(inversion_plots.logger)
+
     save_reconstruction_csv(inversion=inversion, output_path=tmp_path)
+
+    # The user is told why the column is nan.
+
+    assert len(records) == 1
+    assert "LinAlgError" in records[0].getMessage()
+    assert "source_plane_reconstruction_0.csv as nan" in records[0].getMessage()
 
     csv_path = tmp_path / "source_plane_reconstruction_0.csv"
 

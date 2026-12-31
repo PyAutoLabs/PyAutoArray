@@ -384,15 +384,23 @@ def test__dense_attributes__raise(name):
         getattr(inversion, name)
 
 
-def test__save_reconstruction_csv__writes_nan_noise_map(tmp_path):
+def test__save_reconstruction_csv__writes_nan_noise_map(tmp_path, catch_log_warnings):
     import autoarray.plot  # noqa: F401  (initialises the plot package before its submodule)
-    from autoarray.inversion.plot.inversion_plots import save_reconstruction_csv
+    from autoarray.inversion.plot import inversion_plots
 
     _, dataset_sparse, mapper = _matern_case_from()
 
     inversion, _ = _inversion_pair_from(dataset_sparse=dataset_sparse, mapper=mapper)
 
-    save_reconstruction_csv(inversion=inversion, output_path=tmp_path)
+    records = catch_log_warnings(inversion_plots.logger)
+
+    inversion_plots.save_reconstruction_csv(inversion=inversion, output_path=tmp_path)
+
+    # The user is told why the column is nan.
+
+    assert len(records) == 1
+    assert "InversionException" in records[0].getMessage()
+    assert "source_plane_reconstruction_0.csv as nan" in records[0].getMessage()
 
     lines = (tmp_path / "source_plane_reconstruction_0.csv").read_text().splitlines()
 
