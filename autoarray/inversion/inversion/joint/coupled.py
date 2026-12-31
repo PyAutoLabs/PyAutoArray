@@ -223,6 +223,25 @@ class CoupledSystem:
         """
         Returns `T_1^T A T_1` for a symmetric matrix `A`.
         """
+        if self._xp is np:
+            # As below, in place: a copy of the matrix takes as long as the sums.
+            matrix = np.array(matrix)
+
+            for view in (matrix, matrix.T):
+                for coupling in self.coupling_list:
+                    total = None
+
+                    for b in reversed(range(coupling.total)):
+                        rows = view[self._slice_from(coupling.index_list[b])]
+                        rows *= coupling.flux_scales[b]
+
+                        if total is not None:
+                            rows += total
+
+                        total = rows
+
+            return matrix
+
         return self.transpose_from(self.transpose_from(matrix).T)
 
     def _combined_columns_from(self, columns: np.ndarray, position) -> np.ndarray:
@@ -539,9 +558,12 @@ class InversionJointGroupCoupled(InversionJointGroup):
         matrix = self._system.matrix
 
         if not np.array_equal(ids, np.arange(ids.size)):
-            matrix = matrix[ids][:, ids]
+            matrix = matrix.take(ids, axis=0).take(ids, axis=1)
 
-        factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0)
+            # The copy is factorized in place.
+            factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0, overwrite_a=1)
+        else:
+            factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0)
 
         return factor if info == 0 else None
 
