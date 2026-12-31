@@ -29,7 +29,11 @@ from test_autoarray.inversion.inversion.joint.test_joint import (
 FLUX_SCALES = (1.0, 1.7, 0.4)
 KEYS = [["g"], ["r"], ["i"]]
 
-CERTIFIED = aa.Settings(use_positive_only_solver=True, positive_only_solver="certified")
+CERTIFIED = aa.Settings(
+    use_positive_only_solver=True,
+    use_edge_zeroed_pixels=True,
+    positive_only_solver="certified",
+)
 
 # `Constant` leaves the level of the source free, `ConstantZeroth` does not and the row sums of a kernel are not known.
 SCHEMES = {
@@ -591,6 +595,24 @@ def test__positive_only__is_the_optimum(backend, smoothing, colour):
     curvature = np.diag(np.asarray(group.curvature_reg_matrix))
     improvement = np.maximum(gradient, 0.0) ** 2 / curvature
     assert np.all(improvement[fixed & ~zeroed] < 1.0e-6)
+
+
+@pytest.mark.parametrize("colour", [1.0e3, 1.0e16, 1.0e20])
+def test__jax__certified__without_zeros_is_exact_at_any_coefficient(colour):
+    # The source is so smooth that every value which is not held at zero is positive.
+    expected, solution = (
+        np.asarray(
+            _joint("null_mode", 1.0e4, colour, settings=settings, xp=xp)
+            .group_inversion_list[0]
+            .reconstruction
+        )
+        for settings, xp in ((POSITIVE_ONLY, np), (CERTIFIED, _jnp()))
+    )
+
+    kept = _joint("null_mode").group_inversion_list[0].zeroed_ids_to_keep
+    assert np.all(expected[kept] > 0.0)
+
+    assert solution == pytest.approx(expected, rel=1.0e-9)
 
 
 def test__positive_only__matrix_which_is_not_positive_definite_raises():
