@@ -5,6 +5,9 @@ class MockInterpolator(AbstractInterpolator):
 
     def __init__(self, mappings=None, sizes=None, weights=None):
 
+        # Every interpolator has a mesh, which `Mapper.pixel_signals_from` asks for its options.
+        self.mesh = None
+
         self._mappings = mappings
         self._sizes = sizes
         self._weights = weights
