@@ -225,7 +225,9 @@ def normalized_residual_map_with_mask_from(
     mask
         The mask applied to the residual-map, where `False` entries are included in the calculation.
     """
-    return xp.where(mask == 0, xp.divide(residual_map, noise_map), 0)
+    included = mask == 0
+    safe_noise_map = xp.where(included, noise_map, 1.0)
+    return xp.where(included, xp.divide(residual_map, safe_noise_map), 0)
 
 
 @to_new_array
