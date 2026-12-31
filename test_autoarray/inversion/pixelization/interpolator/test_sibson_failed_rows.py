@@ -351,33 +351,39 @@ def test__jax__gradient_through_failed_rows_is_finite_and_non_zero():
     points = jnp.asarray(_ring_mesh())
     query = jnp.asarray(_ring_queries())
 
-    outputs = sibson.jax_delaunay_nn(points, query, query_chunk=64)
-    failed = np.asarray(outputs[10]) | np.asarray(outputs[11])
-    split_failed = np.asarray(outputs[13]) | np.asarray(outputs[14])
-    assert failed.any() and split_failed.any()
-
     values = jnp.sin(jnp.arange(points.shape[0], dtype=jnp.float64))
 
     def interpolated(mappings, weights, rows):
         return jnp.sum(
-            jnp.where(mappings >= 0, weights * values[mappings.clip(min=0)], 0.0)[rows]
+            jnp.where(
+                (mappings >= 0) & rows[:, None],
+                weights * values[mappings.clip(min=0)],
+                0.0,
+            )
         )
 
-    def objective(points):
+    def objective(points, factors):
         outputs = sibson.jax_delaunay_nn(points, query, query_chunk=64)
-        return interpolated(outputs[2], outputs[4], failed) + interpolated(
+        failed = outputs[10] | outputs[11]
+        split_failed = outputs[13] | outputs[14]
+
+        failed_rows = interpolated(outputs[2], outputs[4], failed) + interpolated(
             outputs[6], outputs[8], split_failed
         )
+        all_rows = jnp.sum(outputs[4]) + jnp.sum(outputs[8] ** 2)
 
-    gradient = np.asarray(jax.jit(jax.grad(objective))(points))
+        return factors[0] * failed_rows + factors[1] * all_rows, (failed, split_failed)
+
+    # One compiled function for both sums, as nearly all of the time is its compile.
+    gradient_from = jax.jit(jax.grad(objective, has_aux=True))
+
+    gradient, (failed, split_failed) = gradient_from(points, jnp.array([1.0, 0.0]))
+    assert failed.any() and split_failed.any()
     assert np.isfinite(gradient).all()
     assert np.abs(gradient).max() > 0.0
 
-    def all_rows(points):
-        outputs = sibson.jax_delaunay_nn(points, query, query_chunk=64)
-        return jnp.sum(outputs[4]) + jnp.sum(outputs[8] ** 2)
-
-    assert np.isfinite(np.asarray(jax.jit(jax.grad(all_rows))(points))).all()
+    gradient_all_rows, _ = gradient_from(points, jnp.array([0.0, 1.0]))
+    assert np.isfinite(gradient_all_rows).all()
 
 
 # ---------------------------------------------------------------------------------------------------------------
