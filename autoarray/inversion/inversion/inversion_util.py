@@ -600,6 +600,7 @@ def reconstruction_positive_only_from(
     try:
 
         from autoarray.util.fnnls import fnnls_cholesky, initial_passive_set_from
+        from autoarray.util.nnls_dual import positive_only_from_matrix
         from autoarray.inversion.inversion import nnls_memo
 
         use_memo = (
@@ -636,6 +637,21 @@ def reconstruction_positive_only_from(
         stats["warm_start_backoff"] = backoff
 
         def solve_from(guess):
+            if guess is None:
+                # One factorization instead of several, unless many parameters are zero (see `nnls_dual`).
+                dual = positive_only_from_matrix(
+                    matrix=curvature_reg_matrix,
+                    data_vector=data_vector,
+                    factor=factor,
+                )
+
+                if dual is not None:
+                    stats["passive_set"] = np.flatnonzero(~dual.fixed)
+                    stats["warm_start_errors"] = int(
+                        np.count_nonzero(dual.fixed_start != dual.fixed)
+                    )
+                    return dual.solution
+
             start = initial_passive_set_from(
                 curvature_reg_matrix, data_vector, guess=guess
             )

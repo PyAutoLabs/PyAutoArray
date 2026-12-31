@@ -9,6 +9,7 @@ from autoarray.inversion.inversion.joint.group import group_inversion_summed_fro
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
 from autoarray.inversion.mappers.abstract import Mapper
 from autoarray.settings import Settings
+from autoarray.util import nnls_dual
 
 
 class Coupling(NamedTuple):
@@ -175,6 +176,10 @@ class CoupledSystem:
         offset = self.offset_list[index]
         return np.arange(offset, offset + self.params_list[index])
 
+    def _slice_from(self, index: int) -> slice:
+        offset = self.offset_list[index]
+        return slice(offset, offset + self.params_list[index])
+
     def _inside_from(self, index: int) -> np.ndarray:
         inside = np.zeros(sum(self.params_list), dtype=bool)
         inside[self._ids_from(index)] = True
@@ -208,7 +213,7 @@ class CoupledSystem:
             total = 0.0
 
             for b in reversed(range(coupling.total)):
-                ids = self._ids_from(coupling.index_list[b])
+                ids = self._slice_from(coupling.index_list[b])
                 total = total + coupling.flux_scales[b] * array[ids]
                 array = self._set(array, ids, total)
 
@@ -359,7 +364,7 @@ class CoupledSystem:
             total = 0.0
 
             for b, index in enumerate(coupling.index_list):
-                ids = self._ids_from(index)
+                ids = self._slice_from(index)
                 total = total + variables[ids]
                 reconstruction = self._set(
                     reconstruction, ids, coupling.flux_scales[b] * total
@@ -504,6 +509,95 @@ class InversionJointGroupCoupled(InversionJointGroup):
     @cached_property
     def _cho_factor(self):
         return self._cho_factor_from(matrix=self._system.matrix)
+
+    @cached_property
+    def _ids_regularized_first(self) -> np.ndarray:
+        """
+        The indices of every parameter, those of the regularized linear objects first.
+        """
+        regularized = np.asarray(self.regularized_indices, dtype=int)
+
+        return np.concatenate(
+            [
+                regularized,
+                np.setdiff1d(np.arange(int(self.total_params)), regularized),
+            ]
+        )
+
+    @cached_property
+    def _factor_regularized_first(self) -> Optional[np.ndarray]:
+        """
+        NumPy only: the lower Cholesky factor of the matrix of `_system` in the order of `_ids_regularized_first`, or
+        `None` if it is not positive-definite.
+
+        Its leading block is the factor of the regularized parameters alone, whose determinant enters the evidence, and
+        the whole is that of the system the reconstruction solves. One factorization therefore gives both.
+        """
+        from scipy.linalg import lapack
+
+        ids = self._ids_regularized_first
+        matrix = self._system.matrix
+
+        if not np.array_equal(ids, np.arange(ids.size)):
+            matrix = matrix[ids][:, ids]
+
+        factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0)
+
+        return factor if info == 0 else None
+
+    @cached_property
+    def _reconstruction_dual(self) -> Optional[np.ndarray]:
+        """
+        NumPy only: the positive-only solution from `_factor_regularized_first` (see `autoarray.util.nnls_dual`), or `None`
+        if it was not found.
+
+        Its residual is computed without the rounding error of the coupling and of `H`, so it is exact at any coefficient.
+        """
+        factor = self._factor_regularized_first
+
+        if factor is None:
+            return None
+
+        system = self._system
+        ids = self._ids_regularized_first
+        keep = self.solve_ids_to_keep
+
+        def from_variables(variables):
+            full = np.empty_like(variables)
+            full[ids] = variables
+            return system.reconstruction_from(full)
+
+        diagonal = np.diagonal(self.curvature_matrix_levels_held) + np.diagonal(
+            self._regularization_matrix
+        )
+
+        for coupling in self.coupling_list:
+            bands = np.diagonal(coupling.matrix_from(basis=np.eye(coupling.total)))
+
+            for b, index in enumerate(coupling.index_list):
+                diagonal[system._slice_from(index)] += (
+                    bands[b] / coupling.flux_scales[b] ** 2.0
+                )
+
+        try:
+            result = nnls_dual.positive_only_from_factor(
+                lower=factor,
+                data_vector=np.asarray(self.data_vector, dtype=float),
+                diagonal=diagonal,
+                residual_from=self._residual_from,
+                held=(
+                    None
+                    if keep is None
+                    else np.setdiff1d(np.arange(int(self.total_params)), keep)
+                ),
+                to_variables=lambda vector: system.data_vector_from(vector)[ids],
+                from_variables=from_variables,
+                fraction_max=1.0,
+            )
+        except (RuntimeError, np.linalg.LinAlgError, ValueError):
+            return None
+
+        return None if result is None else result.solution
 
     def _solution_from(self, ids_to_keep=None) -> np.ndarray:
         """
@@ -670,6 +764,9 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
     @property
     def _reconstruction_positive_only(self) -> np.ndarray:
+        if self._xp is np and self._reconstruction_dual is not None:
+            return self._reconstruction_dual
+
         ids_to_keep = self.solve_ids_to_keep
         solution = self._solution_from(ids_to_keep=ids_to_keep)
 
@@ -732,6 +829,16 @@ class InversionJointGroupCoupled(InversionJointGroup):
         """
         The log determinant of `F + H + C` for the regularized parameters.
         """
+        if (
+            self._xp is np
+            and self.settings.log_det_method == "cholesky"
+            and self._factor_regularized_first is not None
+        ):
+            diagonal = np.diagonal(self._factor_regularized_first)
+            diagonal = diagonal[: len(self.regularized_indices)]
+
+            return 2.0 * np.sum(np.log(diagonal)) - self._system.log_det_shift
+
         if self.all_linear_obj_have_regularization:
             if self.settings.log_det_method == "cholesky":
                 try:
