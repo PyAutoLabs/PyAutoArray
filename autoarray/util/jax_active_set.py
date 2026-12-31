@@ -192,7 +192,8 @@ def certify(Q, q, x, fixed, permanent, tau_rel):
     Returns
     -------
     ``(certified, primal_violations, dual_violations)``: a scalar boolean and
-    two boolean ``(n,)`` masks.
+    two boolean ``(n,)`` masks. An iterate which is not finite, because its
+    matrix could not be factorised, is not certified.
     """
     import jax.numpy as jnp
 
@@ -204,7 +205,9 @@ def certify(Q, q, x, fixed, permanent, tau_rel):
     freeable = fixed & ~permanent
     primal_violations = free & (x < -tau_x)
     dual_violations = freeable & (g < -tau_g)
-    certified = ~(jnp.any(primal_violations) | jnp.any(dual_violations))
+    certified = jnp.all(jnp.isfinite(x)) & ~(
+        jnp.any(primal_violations) | jnp.any(dual_violations)
+    )
 
     return certified, primal_violations, dual_violations
 
@@ -312,7 +315,9 @@ def _active_set_loop_nested(Q, q, permanent, nested, pass_budget, tau_rel):
         )
         fixed_new = (fixed | primal_violations) & ~dual_violations
         fixed_next = jnp.where(certified, fixed, fixed_new)
-        return fixed_next, certified, passes + 1
+        # No pass follows one which is not finite.
+        finite = jnp.all(jnp.isfinite(x))
+        return fixed_next, certified, jnp.where(finite, passes + 1, pass_budget)
 
     return jax.lax.while_loop(
         cond_fun,
@@ -345,7 +350,9 @@ def _active_set_loop(Q, q, permanent, fixed, certified, passes, pass_budget, tau
         )
         fixed_new = (fixed | primal_violations) & ~dual_violations
         fixed_next = jnp.where(certified, fixed, fixed_new)
-        return fixed_next, certified, passes + 1
+        # No pass follows one which is not finite.
+        finite = jnp.all(jnp.isfinite(x))
+        return fixed_next, certified, jnp.where(finite, passes + 1, pass_budget)
 
     return jax.lax.while_loop(cond_fun, body_fun, (fixed, certified, passes))
 
@@ -377,7 +384,8 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9, nest
     -------
     ``(fixed, certified, passes)``: the final boolean fixed set (the certified
     one if ``certified``, otherwise the set the next pass would have solved),
-    the certification flag, and the number of restricted passes run (``0``
+    the certification flag, and the number of restricted passes run (the budget
+    if one was not finite, ``0``
     when the unconstrained solve was already non-negative; at least ``1`` with
     nested parameters, which have no pass 0).
     """
@@ -412,7 +420,7 @@ def active_set_search(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9, nest
     # With no negative entry the pass-0 solve is the restricted solve of
     # `fixed0 == permanent`, it has no releasable fixed index and no primal
     # violation, so it is already certified and no restricted pass is needed.
-    certified0 = ~jnp.any(negative0)
+    certified0 = jnp.all(jnp.isfinite(x0)) & ~jnp.any(negative0)
 
     return _active_set_loop(
         Q=Q,
@@ -498,6 +506,10 @@ def run_unless(done, function, value, inputs):
     import jax
     import jax.numpy as jnp
 
+    if not isinstance(done, jax.core.Tracer):
+        # An eager call knows the flag, and a loop would be compiled on every call.
+        return value if done else function(*inputs)
+
     def body_fun(state):
         _, done = state
         inputs_state, _ = jax.lax.optimization_barrier((inputs, done))
@@ -576,15 +588,21 @@ def solve_certified_with_fallback(
         # units of the diagonal of `Q`.
         return x, Q @ x - q > x * jnp.diag(Q)
 
+    # A system which is not finite has no solution, and the fallback would only slow down the rest of its batch.
+    finite = jnp.all(jnp.isfinite(Q)) & jnp.all(jnp.isfinite(q))
+
     x_fallback, fixed = run_unless(
-        done=certified,
+        done=certified | ~finite,
         function=fallback_from,
-        value=(jnp.zeros_like(q), fixed),
+        value=(jnp.full_like(q, jnp.nan), fixed),
         inputs=(jax.lax.stop_gradient(Q), jax.lax.stop_gradient(q)),
     )
 
     x = masked_solve(Q, q, fixed)
-    # The values are those of the fallback and the derivatives those of the solve above.
-    x = jnp.where(certified, x, x + jax.lax.stop_gradient(x_fallback - x))
+    # The values are those of the fallback and the derivatives those of the solve above, which may not be finite if the
+    # matrix is singular.
+    change = x - jax.lax.stop_gradient(x)
+    change = jnp.where(jnp.isfinite(change), change, 0.0)
+    x = jnp.where(certified, x, x_fallback + change)
 
     return x, certified, passes

@@ -104,6 +104,8 @@ class BackoffState(NamedTuple):
 
 _nnls_backoff: Dict[str, BackoffState] = {}
 
+_nnls_zeros_fraction: Dict[str, float] = {}
+
 
 def memo_enabled() -> bool:
     """
@@ -164,6 +166,28 @@ def passive_set_put(
     )
 
 
+def zeros_fraction_get(key: str) -> float:
+    """
+    The fraction of the parameters which were zero in the last solution of `key`, or 0.0 if there is none.
+
+    It decides which solver runs first (see `autoarray.util.nnls_dual`), not where one starts, so `memo_drop` keeps it.
+    """
+    return _nnls_zeros_fraction.get(key, 0.0)
+
+
+def zeros_fraction_put(key: str, fraction: float) -> None:
+    """
+    Store the fraction of the parameters which are zero in the solution of `key`.
+    """
+    if (
+        key not in _nnls_zeros_fraction
+        and len(_nnls_zeros_fraction) >= _NNLS_PASSIVE_SET_MEMO_MAX_ENTRIES
+    ):
+        _nnls_zeros_fraction.pop(next(iter(_nnls_zeros_fraction)))
+
+    _nnls_zeros_fraction[key] = float(fraction)
+
+
 def memo_drop(key: str) -> None:
     """
     Forget `key`, so the next solve for it restarts from the dense-sign guess
@@ -174,13 +198,14 @@ def memo_drop(key: str) -> None:
 
 def memo_clear() -> None:
     """
-    Forget every memo entry AND every back-off state, returning the process to
+    Forget every memo entry, back-off state and fraction of zeros, returning the process to
     a cold start. Harnesses that compare memo arms must use this rather than
     clearing `_nnls_passive_set_memo` alone: back-off state left by one arm
     (e.g. an iid stream) would otherwise carry into the next.
     """
     _nnls_passive_set_memo.clear()
     _nnls_backoff.clear()
+    _nnls_zeros_fraction.clear()
 
 
 def backoff_should_skip(key: str) -> bool:

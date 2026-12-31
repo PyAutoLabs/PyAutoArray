@@ -204,3 +204,107 @@ def test__reconstruction_positive_only_from__previous_solution_with_many_zeros_s
     assert len(calls) == 1
 
     nnls_memo.memo_clear()
+
+
+@pytest.mark.parametrize("decades", [6, 9, 11, 13])
+def test__positive_only_from_matrix__a_parameter_in_much_smaller_units(decades):
+    """
+    The solution is accurate in the units of every parameter, or none is returned.
+    """
+    matrix, data_vector = _system()
+    expected = fnnls_cholesky(matrix, data_vector)
+    small, large = np.flatnonzero(expected > 0.5)[[3, 40]]
+
+    units = np.ones(400)
+    units[small] = 10.0**-decades
+    units[large] = 1.0e5
+
+    result = nnls_dual.positive_only_from_matrix(
+        matrix * units[:, None] * units[None, :], data_vector * units
+    )
+
+    if decades <= 6:
+        assert result is not None
+
+    if result is not None:
+        assert result.solution * units == pytest.approx(expected, abs=1.0e-7)
+
+
+def test__positive_only_from_matrix__log_det_without_light_profiles():
+    """
+    Gaussians of similar widths make the matrix nearly singular. The determinant of the other parameters is as accurate
+    as if there were none, because they are last in the factor.
+    """
+    pixels, functions = 400, 30
+    rng = np.random.default_rng(0)
+
+    mapping = rng.uniform(size=(1200, pixels)) * (
+        rng.uniform(size=(1200, pixels)) < 0.02
+    )
+    radii = np.hypot(*rng.uniform(-1.0, 1.0, size=(2, 1200)))
+    gaussians = np.exp(
+        -0.5 * (radii[:, None] / np.logspace(-2.0, 0.3, functions)) ** 2.0
+    )
+    operated = np.hstack([gaussians, mapping])
+    difference = np.eye(pixels) - np.eye(pixels, k=1)
+
+    matrix = operated.T @ operated
+    matrix[functions:, functions:] += 0.1 * difference.T @ difference
+    matrix[range(functions), range(functions)] += 1.0e-9 * np.max(np.diag(matrix))
+
+    data = mapping @ (1.0 + rng.normal(size=pixels)) + 3.0 * np.exp(-3.0 * radii)
+    data_vector = operated.T @ (data + 0.3 * rng.normal(size=1200))
+
+    factor = {}
+    result = nnls_dual.positive_only_from_matrix(
+        matrix, data_vector, factor=factor, last=range(functions)
+    )
+
+    assert result.solution == pytest.approx(
+        fnnls_cholesky(matrix, data_vector), abs=1.0e-6
+    )
+
+    log_det = inversion_util.log_det_subset_from_passive_cholesky_from(
+        matrix=matrix,
+        U_buffer=factor["U_buffer"],
+        k_active=factor["k_active"],
+        passive_set=factor["passive_set"],
+        ids=np.arange(functions, functions + pixels),
+    )
+
+    assert log_det == pytest.approx(
+        np.linalg.slogdet(matrix[functions:, functions:])[1], abs=1.0e-10
+    )
+
+
+def test__reconstruction_positive_only_from__mostly_zeros_are_remembered(monkeypatch):
+    """
+    After a solution most of whose values are zero this solver is not tried again, even if the seed is dropped.
+    """
+    monkeypatch.setenv("AUTOARRAY_NNLS_WARM_START", "1")
+    nnls_memo.memo_clear()
+
+    calls = []
+    solver = nnls_dual.positive_only_from_matrix
+    monkeypatch.setattr(
+        nnls_dual,
+        "positive_only_from_matrix",
+        lambda **kwargs: calls.append(1) or solver(**kwargs),
+    )
+
+    settings = Settings(nnls_warm_start_memo=True)
+    key = nnls_memo.memo_key(n=400, fingerprint="zeros")
+
+    for seed in range(3):
+        matrix, data_vector = _system(seed=seed, level=-0.3)
+        solution = inversion_util.reconstruction_positive_only_from(
+            data_vector=data_vector,
+            curvature_reg_matrix=matrix,
+            settings=settings,
+            fingerprint="zeros",
+        )
+        assert np.mean(solution == 0.0) > nnls_dual.DUAL_ZEROS_MAX
+        nnls_memo.memo_drop(key=key)
+
+    assert len(calls) == 1
+    nnls_memo.memo_clear()

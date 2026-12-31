@@ -23,7 +23,7 @@ they are not, or if its solution is not accurate, and the caller then uses its a
 `autoarray.inversion.inversion.constant_mode`). Its inverse is then `T (T^T M T)^-1 T^T`.
 """
 
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, NamedTuple, Optional, Sequence
 
 import numpy as np
 
@@ -55,7 +55,8 @@ active-set solver, seeded with that solution, without trying this one.
 
 DUAL_RESIDUAL_MAX = 1.0e-7
 """
-The largest residual of the solution which is accepted, relative to the largest value of the data vector.
+The largest residual of the solution which is accepted, relative to the largest value of the data vector. It is tested as it
+is, and with both in units of the square root of the matrix's diagonal, so that a parameter in small units is not missed.
 """
 
 ROUNDS_MAX = 60
@@ -165,8 +166,9 @@ def positive_only_from_factor(
     size = 0
 
     for i in range(ROUNDS_MAX):
-        rounding = 1.0e-13 * np.max(np.abs(solution))
-        negative = np.flatnonzero((solution < -rounding) & ~candidate)
+        natural = solution * scale
+        rounding = 1.0e-13 * np.max(np.abs(natural))
+        negative = np.flatnonzero((natural < -rounding) & ~candidate)
 
         if negative.size == 0:
             break
@@ -176,7 +178,7 @@ def positive_only_from_factor(
             return None
 
         if negative.size > DUAL_BATCH:
-            order = np.argpartition(solution[negative] * scale[negative], DUAL_BATCH)
+            order = np.argpartition(natural[negative], DUAL_BATCH)
             negative = negative[order[:DUAL_BATCH]]
 
         size_new = size + negative.size
@@ -236,9 +238,10 @@ def positive_only_from_factor(
 
     solution = solution + np.where(fixed, 0.0, solution_from(correction))
 
-    largest = np.max(np.abs(solution))
+    natural = solution * scale
+    largest = np.max(np.abs(natural))
 
-    if not np.isfinite(largest) or np.min(solution) < -1.0e-9 * largest:
+    if not np.isfinite(largest) or np.min(natural) < -1.0e-9 * largest:
         return None
 
     solution = np.where(solution < 0.0, 0.0, solution)
@@ -247,14 +250,20 @@ def positive_only_from_factor(
     residual[held] = 0.0
     residual = np.where(fixed, np.maximum(residual, 0.0), np.abs(residual))
 
-    if not np.max(residual) <= DUAL_RESIDUAL_MAX * np.max(np.abs(data_vector)):
-        return None
+    for units in (1.0, scale):
+        largest = np.max(np.abs(data_vector / units))
+
+        if not np.max(residual / units) <= DUAL_RESIDUAL_MAX * largest:
+            return None
 
     return DualSolution(solution=solution, fixed=fixed, fixed_start=fixed_start)
 
 
 def positive_only_from_matrix(
-    matrix: np.ndarray, data_vector: np.ndarray, factor: Optional[dict] = None
+    matrix: np.ndarray,
+    data_vector: np.ndarray,
+    factor: Optional[dict] = None,
+    last: Sequence[int] = (),
 ) -> Optional[DualSolution]:
     """
     Returns the positive-only solution of `matrix` and `data_vector` from one factorization of `matrix`, or `None` if it was
@@ -269,6 +278,9 @@ def positive_only_from_matrix(
     factor
         If a dict is passed it is filled with the factor of `matrix`, as `fnnls_cholesky` does with that of its passive
         set (here that of every parameter), for the log determinant of the evidence.
+    last
+        The indexes of parameters which are factorized last, those without regularization. The determinant of the others is
+        then that of the factor's leading block.
     """
     from scipy.linalg import lapack
 
@@ -279,11 +291,26 @@ def positive_only_from_matrix(
     if total < DUAL_PARAMS_MIN:
         return None
 
+    order = np.arange(total)
+
+    if len(last) > 0:
+        order = np.concatenate([np.setdiff1d(order, last), np.asarray(last, dtype=int)])
+        matrix_ordered = matrix.take(order, axis=0).take(order, axis=1)
+    else:
+        matrix_ordered = matrix
+
     # Transposed, a symmetric matrix in C order is in the order LAPACK works in.
-    lower, info = lapack.dpotrf(matrix.T, lower=1, clean=1)
+    lower, info = lapack.dpotrf(
+        matrix_ordered.T, lower=1, clean=1, overwrite_a=int(len(last) > 0)
+    )
 
     if info != 0:
         return None
+
+    def from_variables(variables):
+        solution = np.empty_like(variables)
+        solution[order] = variables
+        return solution
 
     try:
         result = positive_only_from_factor(
@@ -291,6 +318,8 @@ def positive_only_from_matrix(
             data_vector=data_vector,
             diagonal=np.diagonal(matrix),
             residual_from=lambda solution: data_vector - matrix @ solution,
+            to_variables=lambda vector: vector[order],
+            from_variables=from_variables,
         )
     except (RuntimeError, np.linalg.LinAlgError, ValueError):
         return None
@@ -301,7 +330,7 @@ def positive_only_from_matrix(
     if factor is not None:
         factor["U_buffer"] = lower.T
         factor["k_active"] = total
-        factor["passive_set"] = np.arange(total)
+        factor["passive_set"] = order
         factor["matrix_shape"] = (total, total)
 
     return result

@@ -437,7 +437,8 @@ def reconstruction_positive_only_from(
         no `Mapper` -- see `AbstractInversion.positive_only_preconditioning_used`. Ignored on the NumPy path.
     nested
         The indices of the parameters which every pass of ``solver="certified"`` solves exactly: those of linear light
-        profiles (see "Light profiles" in :mod:`autoarray.util.jax_active_set`). Not used otherwise.
+        profiles (see "Light profiles" in :mod:`autoarray.util.jax_active_set`). The NumPy path factorizes them last
+        (see `positive_only_from_matrix`). Not used otherwise.
 
     Notes
     -----
@@ -631,14 +632,18 @@ def reconstruction_positive_only_from(
         n = data_vector.shape[0]
 
         entry = nnls_memo.passive_set_get(key=key, n=n) if use_memo else None
+        zeros_fraction = nnls_memo.zeros_fraction_get(key=key) if use_memo else 0.0
 
         # One factorization instead of several, unless many parameters are zero (see `nnls_dual`), which the previous
         # solve tells. It is faster than a solve seeded by the memo even if the two models are similar.
         dual = None
 
-        if entry is None or n - entry.passive_set.size <= DUAL_ZEROS_MAX * n:
+        if zeros_fraction <= DUAL_ZEROS_MAX:
             dual = positive_only_from_matrix(
-                matrix=curvature_reg_matrix, data_vector=data_vector, factor=factor
+                matrix=curvature_reg_matrix,
+                data_vector=data_vector,
+                factor=factor,
+                last=nested,
             )
 
         if dual is not None:
@@ -648,6 +653,7 @@ def reconstruction_positive_only_from(
                     passive_set=np.flatnonzero(~dual.fixed),
                     dense_error_fraction=np.mean(dual.fixed_start != dual.fixed),
                 )
+                nnls_memo.zeros_fraction_put(key=key, fraction=np.mean(dual.fixed))
 
             return dual.solution
 
@@ -704,6 +710,10 @@ def reconstruction_positive_only_from(
 
         if use_memo:
             error_fraction = stats["warm_start_errors"] / max(n, 1)
+
+            nnls_memo.zeros_fraction_put(
+                key=key, fraction=1.0 - len(stats["passive_set"]) / max(n, 1)
+            )
 
             tolerance = settings.nnls_warm_start_error_tolerance
 
@@ -1017,6 +1027,14 @@ def log_det_subset_from_passive_cholesky_from(
     ids = np.asarray(ids)
 
     removed = np.flatnonzero(~np.isin(passive_set, ids))
+
+    if removed.size > 0 and removed[0] == k_active - removed.size:
+        # They are the last rows of the factor, whose leading block is the factor of the others. Removing them as below
+        # would lose accuracy if the matrix is nearly singular because of them, e.g. for Gaussians of similar widths.
+        k_active = removed[0]
+        passive_set = passive_set[:k_active]
+        removed = removed[:0]
+
     added = np.setdiff1d(ids, passive_set)
 
     if removed.size + added.size > SUBSET_LOG_DET_MAX_CHANGED_FRACTION * ids.size:

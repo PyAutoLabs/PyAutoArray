@@ -671,26 +671,38 @@ class AbstractInversion:
         if not self.has(cls=Mapper):
             return "pdip"
 
-        if 2 * len(self.positive_only_nested_from()) >= self.total_params:
+        if 2 * len(self.positive_only_nested_from(zeroed=False)) >= self.total_params:
             return "pdip"
 
         return "certified"
 
-    def positive_only_nested_from(self, ids_to_keep=None) -> Tuple[int, ...]:
+    def positive_only_nested_from(self, zeroed: bool) -> Tuple[int, ...]:
         """
-        The indices, among the parameters `ids_to_keep` (`None` for all of them), of the coefficients of linear light
-        profiles, which the certified solver solves exactly in every pass.
+        The indices of the coefficients of linear light profiles in the system of the positive-only solver. The certified
+        solver solves these exactly in every pass, and the NumPy solver factorizes them last.
+
+        They are Python integers. `zeroed_ids_to_keep` is traced under `jax.jit`, so they are not looked up in it but
+        moved by the number of zeroed pixels before them.
+
+        Parameters
+        ----------
+        zeroed
+            Whether that system is without the zeroed (edge) pixels, i.e. whether `solve_ids_to_keep` is not `None`.
         """
-        ids = [
-            index
-            for param_range in self.param_range_list_from(cls=AbstractLinearObjFuncList)
-            for index in range(*param_range)
-        ]
+        ids = []
+        offset = 0
 
-        if ids_to_keep is not None:
-            ids = np.flatnonzero(np.isin(ids_to_keep, ids))
+        for linear_obj in self.linear_obj_list:
+            params = int(linear_obj.params)
 
-        return tuple(int(index) for index in ids)
+            if isinstance(linear_obj, AbstractLinearObjFuncList):
+                ids.extend(range(offset, offset + params))
+            elif zeroed and isinstance(linear_obj, Mapper):
+                params -= len(linear_obj.zeroed_pixels)
+
+            offset += params
+
+        return tuple(ids)
 
     @property
     def positive_only_preconditioning_used(self) -> str:
@@ -1351,7 +1363,7 @@ class AbstractInversion:
             factor=factor,
             # "certified" only for JAX inversions with a mapper -- see `positive_only_solver_used`.
             solver=self.positive_only_solver_used,
-            nested=self.positive_only_nested_from(ids_to_keep=ids_to_keep),
+            nested=self.positive_only_nested_from(zeroed=ids_to_keep is not None),
             preconditioning=self.positive_only_preconditioning_used,
         )
 

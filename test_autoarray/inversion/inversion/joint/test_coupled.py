@@ -680,7 +680,7 @@ def test__jax__certified__with_light_profiles_equals_numpy(budget, fallback):
             xp=jnp,
         )
         assert group.positive_only_solver_used == "certified"
-        assert len(group.positive_only_nested_from()) > 0
+        assert len(group.positive_only_nested_from(zeroed=False)) > 0
 
         return group.reconstruction
 

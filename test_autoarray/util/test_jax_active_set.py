@@ -444,3 +444,43 @@ def test__solve_certified_with_fallback__batch_runs_the_fallback_only_if_a_lane_
     assert np.asarray(gradient_fallback) == pytest.approx(
         np.asarray(gradient), abs=1.0e-10
     )
+
+
+@pytest.mark.parametrize("nested", [(), (0, 1)])
+def test__solve_certified_with_fallback__matrix_which_cannot_be_factorized(nested):
+    """
+    An iterate which is not finite is not certified, so the fallback runs. Neither it nor a system with a NaN, which has
+    no solution, changes the others of the batch.
+    """
+    Q, q = _qp(12, 0)[2:]
+    expected = nnls(*_qp(12, 0)[:2])[0]
+
+    # The second system is indefinite, and the third has a NaN.
+    Q_list = np.stack([Q, Q - 2.0 * np.linalg.eigvalsh(Q)[0] * np.eye(12), Q])
+    Q_list[2, 3, 3] = np.nan
+    calls = []
+
+    def pdip_fn(Q, q):
+        jax.debug.callback(lambda: calls.append(1))
+        return jnp.arange(12.0)
+
+    def solve(Q, q):
+        return jax_active_set.solve_certified_with_fallback(
+            Q, q, pdip_fn=pdip_fn, nested=nested
+        )
+
+    function = jax.jit(jax.vmap(solve, in_axes=(0, None)))
+
+    x, certified, _ = function(jnp.asarray(Q_list), jnp.asarray(q))
+    jax.effects_barrier()
+
+    assert list(np.asarray(certified)) == [True, False, False]
+    assert np.asarray(x[0]) == pytest.approx(expected, abs=1.0e-10)
+    assert np.asarray(x[1]) == pytest.approx(np.arange(12.0), abs=1.0e-12)
+    assert not np.any(np.isfinite(x[2]))
+    assert len(calls) > 0
+
+    calls.clear()
+    function(jnp.asarray(Q_list[[0, 0, 2]]), jnp.asarray(q))
+    jax.effects_barrier()
+    assert calls == []

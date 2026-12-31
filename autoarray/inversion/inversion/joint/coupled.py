@@ -801,9 +801,9 @@ class InversionJointGroupCoupled(InversionJointGroup):
         JAX only: the positive-only solution whose zeros are found by the certified active-set search
         (`autoarray.util.jax_active_set`), or `_reconstruction_interior_point` if they are not found.
 
-        The search uses the matrix `F + H + C`, whose rounding error at large coefficients can only stop it from
-        certifying. The values are then solved for by `_corrected_from`, as those of the other solvers are, and only that
-        solve passes a gradient.
+        The search uses the matrix `F + H + C`, whose rounding error at large coefficients can stop it from certifying or,
+        if no parameter is zero, make its solution inexact, which is then replaced by the exact one. The values are then
+        solved for by `_corrected_from`, as those of the other solvers are, and only that solve passes a gradient.
         """
         import copy
 
@@ -827,11 +827,13 @@ class InversionJointGroupCoupled(InversionJointGroup):
             q=data_vector * scale,
             pass_budget=int(self.settings.certified_pass_budget),
             tau_rel=float(self.settings.certified_tau_rel),
-            nested=self.positive_only_nested_from(ids_to_keep=ids),
+            nested=self.positive_only_nested_from(
+                zeroed=self.solve_ids_to_keep is not None
+            ),
         )
         solution = jnp.zeros(total).at[ids].set(solution * scale)
 
-        def interior_point_from(curvature_matrix, data_vector, regularization_matrix):
+        def group_from(curvature_matrix, data_vector, regularization_matrix):
             # A new group, because nothing it caches inside of `run_unless` may be used outside of it.
             settings = copy.copy(self.settings)
             settings._positive_only_solver = "pdip"
@@ -850,43 +852,69 @@ class InversionJointGroupCoupled(InversionJointGroup):
                 ],
                 settings=settings,
                 xp=self._xp,
-            )._reconstruction_interior_point
-
-        if self.settings.certified_fallback == "pdip":
-            inputs = jax.lax.stop_gradient(
-                (self.curvature_matrix, self.data_vector, self._regularization_matrix)
             )
 
-            if isinstance(certified, jax.core.Tracer):
-                solution = run_unless(
-                    done=certified,
-                    function=interior_point_from,
-                    value=solution,
-                    inputs=inputs,
-                )
-            elif not certified:
-                # An eager call knows the flag.
-                solution = interior_point_from(*inputs)
+        def interior_point_from(*inputs):
+            return group_from(*inputs)._reconstruction_interior_point
+
+        def exact_from(*inputs):
+            return group_from(*inputs)._solution_exact
+
+        inputs = jax.lax.stop_gradient(
+            (self.curvature_matrix, self.data_vector, self._regularization_matrix)
+        )
+
+        solution = run_unless(
+            done=~(certified & jnp.all(solution[ids] > 0.0)),
+            function=exact_from,
+            value=solution,
+            inputs=inputs,
+        )
+
+        if self.settings.certified_fallback == "pdip":
+            # A system which is not finite has no solution, and the fallback would only slow down the rest of its batch.
+            finite = jnp.all(jnp.isfinite(matrix)) & jnp.all(jnp.isfinite(data_vector))
+
+            solution = run_unless(
+                done=certified | ~finite,
+                function=interior_point_from,
+                value=solution,
+                inputs=inputs,
+            )
 
         return self._corrected_from(jax.lax.stop_gradient(solution))
 
     @property
-    def _reconstruction_interior_point(self) -> np.ndarray:
+    def _solution_all(self) -> np.ndarray:
+        """
+        The solution which allows negative values, with the zeroed (edge) pixels as zeros.
+        """
         ids_to_keep = self.solve_ids_to_keep
         solution = self._solution_from(ids_to_keep=ids_to_keep)
 
-        if ids_to_keep is not None:
-            if self._xp is np:
-                full = np.zeros(int(self.total_params))
-                full[ids_to_keep] = solution
-            else:
-                full = (
-                    self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
-                )
-            solution = full
+        if ids_to_keep is None:
+            return solution
 
+        if self._xp is np:
+            full = np.zeros(int(self.total_params))
+            full[ids_to_keep] = solution
+            return full
+
+        return self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
+
+    @property
+    def _solution_exact(self) -> np.ndarray:
+        """
+        The positive-only solution if the one which allows negative values has none, exact at any coefficient.
+        """
+        return constant_mode.non_negative_from(
+            self._solution_all, blocks=self.constant_mode_blocks, xp=self._xp
+        )[0]
+
+    @property
+    def _reconstruction_interior_point(self) -> np.ndarray:
         exact, positive = constant_mode.non_negative_from(
-            solution, blocks=self.constant_mode_blocks, xp=self._xp
+            self._solution_all, blocks=self.constant_mode_blocks, xp=self._xp
         )
 
         if self._xp is np and positive:
@@ -937,6 +965,11 @@ class InversionJointGroupCoupled(InversionJointGroup):
         if (
             self._xp is np
             and self.settings.log_det_method == "cholesky"
+            # Otherwise the solution uses `_cho_factor`, read below.
+            and (
+                self.settings.use_positive_only_solver
+                or not self.all_linear_obj_have_regularization
+            )
             and self._factor_regularized_first is not None
         ):
             diagonal = np.diagonal(self._factor_regularized_first)
