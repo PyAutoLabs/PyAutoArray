@@ -254,8 +254,8 @@ class Settings:
             Delaunay with 40 to 120 Gaussians <= 12; the loop exits at certification, so unused budget costs nothing.
         certified_fallback
             What the ``"certified"`` solver returns when it exhausts its budget uncertified. `None` (default)
-            reads the packaged value ``"pdip"`` (run the PDIP solve instead, via ``lax.cond``; under ``vmap`` that
-            ``cond`` executes both solvers for every lane). ``"none"`` returns the last, uncertified iterate.
+            reads the packaged value ``"pdip"`` (run the PDIP solve instead; under ``vmap`` it runs for the
+            batch if one model needs it). ``"none"`` returns the last, uncertified iterate.
         certified_tau_rel
             Relative KKT tolerance of the ``"certified"`` solver's certificate: primal violations are
             ``x < -tau_rel * max|x|``, dual violations ``g < -tau_rel * max|q|``. `None` (default) reads the

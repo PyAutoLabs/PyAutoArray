@@ -406,26 +406,41 @@ def test__solve_certified__nested__permanent_and_vmap():
         assert np.asarray(x)[i, :67] == pytest.approx(np.asarray(x_i), abs=1.0e-8)
 
 
-def test__solve_certified_with_fallback__certified_lanes_give_the_fallback_a_trivial_system():
+def test__solve_certified_with_fallback__batch_runs_the_fallback_only_if_a_lane_needs_it():
     systems = [_qp(12, seed)[2:] for seed in range(2)]
     Q = jnp.asarray(np.stack([system[0] for system in systems]))
     q = jnp.asarray(np.stack([system[1] for system in systems]))
+    expected = np.stack([nnls(*_qp(12, seed)[:2])[0] for seed in range(2)])
+    calls = []
 
-    # The fallback returns a marker of the system it was given, for lanes which did and did not certify.
+    def pdip_fn(Q, q):
+        jax.debug.callback(lambda: calls.append(1))
+        return solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA)
+
     def solve(Q, q, pass_budget):
-        return jax_active_set.solve_certified_with_fallback(
-            Q,
-            q,
-            pdip_fn=lambda Q, q: jnp.full(12, jnp.sum(jnp.abs(Q - jnp.eye(12)))),
-            pass_budget=pass_budget,
+        x, certified, _ = jax_active_set.solve_certified_with_fallback(
+            Q, q, pdip_fn=pdip_fn, pass_budget=pass_budget
         )
+        return x[jnp.argmax(x)], (x, certified)
 
-    x, certified, _ = jax.jit(jax.vmap(solve, in_axes=(0, 0, None)))(Q, q, 16)
-    assert np.all(certified)
-    assert np.asarray(x) == pytest.approx(
-        np.stack([nnls(*_qp(12, seed)[:2])[0] for seed in range(2)]), abs=1.0e-10
+    function = jax.jit(
+        jax.vmap(
+            jax.value_and_grad(solve, argnums=1, has_aux=True), in_axes=(0, 0, None)
+        )
     )
 
-    x, certified, _ = jax.jit(jax.vmap(solve, in_axes=(0, 0, None)))(Q, q, 0)
+    (_, (x, certified)), gradient = function(Q, q, 16)
+    jax.effects_barrier()
+    assert np.all(certified)
+    assert calls == []
+    assert np.asarray(x) == pytest.approx(expected, abs=1.0e-10)
+
+    # The gradient is the same exact derivative if the zeros are those of the fallback.
+    (_, (x, certified)), gradient_fallback = function(Q, q, 0)
+    jax.effects_barrier()
     assert not np.any(certified)
-    assert np.all(np.asarray(x) > 1.0)
+    assert len(calls) > 0
+    assert np.asarray(x) == pytest.approx(expected, abs=1.0e-8)
+    assert np.asarray(gradient_fallback) == pytest.approx(
+        np.asarray(gradient), abs=1.0e-10
+    )

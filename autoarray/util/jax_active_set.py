@@ -73,17 +73,18 @@ Fallback
 --------
 :func:`solve_certified_with_fallback` returns the certified iterate when the
 search certified within budget and otherwise the result of ``pdip_fn`` (the
-library's PDIP solve), via ``lax.cond``. With ``fallback=False`` the last
-iterate is returned with ``certified=False`` flagged — it is feasible on the
-fixed set but not proven optimal.
+library's PDIP solve). With ``fallback=False`` the last iterate is returned
+with ``certified=False`` flagged — it is feasible on the fixed set but not
+proven optimal.
 
-**vmap caveat:** under ``jax.vmap`` a ``lax.cond`` with a batched predicate
-is lowered to a ``select`` that executes *both* branches for every lane, so
-the fallback PDIP solve runs for the whole batch even when every lane
-certified (measured 44.6 vs 31.1 ms/lane at B=16 on an A100). Certified lanes
-therefore give the PDIP a trivial system, so it stops after a few iterations if
-every lane certified; the A100 figures are from before that. Likewise the
-``while_loop`` runs until the slowest lane certifies. The batched policy
+Compiled, the fallback is the body of a ``lax.while_loop`` which runs at most
+once (:func:`run_unless`). A ``lax.cond`` would do the same for one system, but ``jax.vmap`` lowers
+it to a ``select`` which executes *both* branches, so the PDIP solve would run
+for the whole batch even when every lane certified (measured 44.6 vs 31.1
+ms/lane at B=16 on an A100 before this was a loop). The loop runs the fallback
+if at least one lane needs it.
+
+**vmap caveat:** the search runs until the slowest lane certifies. The batched policy
 (fallback ``"pdip"`` vs ``"none"`` under ``jit(vmap)``) and the production
 default are phase B of the ``certified-positive-solver`` epic
 (``PyAutoMind/draft/research/autolens_profiling/certified_solver_production_default.md``);
@@ -100,6 +101,8 @@ autodiff through that single Cholesky solve yields the exact implicit
 derivative of the NNLS solution on its (locally constant) active set:
 ``dx_F = Q[F,F]^-1 (dq_F - dQ[F,:] x)`` and ``dx_Z = 0``. This is the true
 derivative wherever the active set is locally stable (strict complementarity).
+An uncertified lane returns the values of the fallback, and the derivative of
+this same solve on the fallback's zeros.
 The PDIP path's ``custom_vjp`` instead differentiates a relaxed central-path
 KKT system (``target_kappa``) and is an approximation to the same quantity, so
 the two gradients agree closely but not bit-for-bit. The final solve costs one
@@ -468,6 +471,41 @@ def solve_certified(Q, q, permanent=None, pass_budget=16, tau_rel=1.0e-9, nested
     return x, certified, passes
 
 
+def run_unless(done, function, value, inputs):
+    """
+    Returns ``value`` if the boolean ``done`` is ``True`` and ``function(*inputs)`` otherwise, for a function which takes
+    much longer than the rest of a batch.
+
+    ``jax.vmap`` turns ``lax.cond`` into a ``select``, which runs the function for every batch. Here it is the body of a
+    loop of at most one pass, which runs only if one element of the batch is not done. No reverse-mode gradient may pass
+    through it.
+
+    The barrier makes the inputs depend on the state of the loop. Without it nothing in the body does, so XLA moves the
+    body out of the loop and always runs it.
+
+    Parameters
+    ----------
+    done
+        Whether ``value`` is returned.
+    function
+        The function, which must not use a traced value other than its inputs. It returns the same structure as
+        ``value``.
+    value
+        The value returned if ``done``.
+    inputs
+        The arrays the function is called with.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    def body_fun(state):
+        _, done = state
+        inputs_state, _ = jax.lax.optimization_barrier((inputs, done))
+        return function(*inputs_state), jnp.ones_like(done)
+
+    return jax.lax.while_loop(lambda state: ~state[1], body_fun, (value, done))[0]
+
+
 def solve_certified_with_fallback(
     Q,
     q,
@@ -487,14 +525,13 @@ def solve_certified_with_fallback(
         The quadratic program (``Q`` symmetric positive-definite).
     pdip_fn
         A callable of ``(Q, q)`` returning the fallback solution (the library's
-        PDIP solve), with the same shape and dtype as ``q``. If the search
-        certified it is given the identity and ones, on which the PDIP stops
-        after a few iterations: under ``vmap`` it runs for every lane.
+        PDIP solve), with the same shape and dtype as ``q``. No gradient passes
+        through it when compiled, and it must not use a traced value other than
+        its inputs.
     fallback
-        If ``True``, an uncertified iterate is discarded and ``pdip_fn()`` is
-        returned instead via ``lax.cond``. Under ``vmap`` that ``cond``
-        executes both branches for every lane (see the module docstring). If
-        ``False``, the last iterate is returned with ``certified=False``.
+        If ``True``, an uncertified iterate is discarded and the result of
+        ``pdip_fn`` is returned instead (see "Fallback" in the module
+        docstring). If ``False``, the last iterate is returned with ``certified=False``.
     pass_budget
         Maximum number of restricted passes after pass 0 (static Python int).
     tau_rel
@@ -513,7 +550,9 @@ def solve_certified_with_fallback(
     import jax
     import jax.numpy as jnp
 
-    x, certified, passes = solve_certified(
+    Q, q = _as_float64(Q, q)
+
+    fixed, certified, passes = active_set_search(
         Q,
         q,
         permanent=permanent,
@@ -522,14 +561,30 @@ def solve_certified_with_fallback(
         nested=nested,
     )
 
-    if fallback:
-        if isinstance(certified, jax.core.Tracer):
-            Q_pdip = jnp.where(certified, jnp.eye(q.shape[-1], dtype=Q.dtype), Q)
-            q_pdip = jnp.where(certified, 1.0, q)
-            x = jax.lax.cond(certified, lambda: x, lambda: pdip_fn(Q_pdip, q_pdip))
-        elif not certified:
-            # An eager call knows the flag. `lax.cond` would compile both branches on every call, because `pdip_fn`
-            # is a new function each time.
-            x = pdip_fn(Q, q)
+    if not fallback:
+        return masked_solve(Q, q, fixed), certified, passes
+
+    if not isinstance(certified, jax.core.Tracer):
+        # An eager call knows the flag, and a loop would be compiled on every call, because `pdip_fn` is a new function
+        # each time.
+        x = masked_solve(Q, q, fixed) if certified else pdip_fn(Q, q)
+        return x, certified, passes
+
+    def fallback_from(Q, q):
+        x = pdip_fn(Q, q)
+        # An interior-point solution has no exact zeros: a parameter is zero if its gradient exceeds its value, both in
+        # units of the diagonal of `Q`.
+        return x, Q @ x - q > x * jnp.diag(Q)
+
+    x_fallback, fixed = run_unless(
+        done=certified,
+        function=fallback_from,
+        value=(jnp.zeros_like(q), fixed),
+        inputs=(jax.lax.stop_gradient(Q), jax.lax.stop_gradient(q)),
+    )
+
+    x = masked_solve(Q, q, fixed)
+    # The values are those of the fallback and the derivatives those of the solve above.
+    x = jnp.where(certified, x, x + jax.lax.stop_gradient(x_fallback - x))
 
     return x, certified, passes

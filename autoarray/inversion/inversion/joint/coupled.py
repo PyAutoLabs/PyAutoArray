@@ -810,7 +810,7 @@ class InversionJointGroupCoupled(InversionJointGroup):
         import jax
         import jax.numpy as jnp
 
-        from autoarray.util.jax_active_set import solve_certified
+        from autoarray.util.jax_active_set import run_unless, solve_certified
 
         ids = self.solve_ids_to_keep
         total = int(self.total_params)
@@ -831,29 +831,42 @@ class InversionJointGroupCoupled(InversionJointGroup):
         )
         solution = jnp.zeros(total).at[ids].set(solution * scale)
 
-        def interior_point():
-            # A new group, because nothing it caches in a branch of `lax.cond` may be used outside of it.
+        def interior_point_from(curvature_matrix, data_vector, regularization_matrix):
+            # A new group, because nothing it caches inside of `run_unless` may be used outside of it.
             settings = copy.copy(self.settings)
             settings._positive_only_solver = "pdip"
 
             return InversionJointGroupCoupled(
-                curvature_matrix=jax.lax.stop_gradient(self.curvature_matrix),
-                data_vector=jax.lax.stop_gradient(self.data_vector),
-                regularization_matrix=jax.lax.stop_gradient(
-                    self._regularization_matrix
-                ),
+                curvature_matrix=curvature_matrix,
+                data_vector=data_vector,
+                regularization_matrix=regularization_matrix,
                 linear_obj_list=self.linear_obj_list,
-                coupling_list=self.coupling_list,
+                coupling_list=[
+                    coupling._replace(
+                        coefficient=jax.lax.stop_gradient(coupling.coefficient),
+                        flux_scales=jax.lax.stop_gradient(coupling.flux_scales),
+                    )
+                    for coupling in self.coupling_list
+                ],
                 settings=settings,
                 xp=self._xp,
             )._reconstruction_interior_point
 
         if self.settings.certified_fallback == "pdip":
+            inputs = jax.lax.stop_gradient(
+                (self.curvature_matrix, self.data_vector, self._regularization_matrix)
+            )
+
             if isinstance(certified, jax.core.Tracer):
-                solution = jax.lax.cond(certified, lambda: solution, interior_point)
+                solution = run_unless(
+                    done=certified,
+                    function=interior_point_from,
+                    value=solution,
+                    inputs=inputs,
+                )
             elif not certified:
                 # An eager call knows the flag.
-                solution = interior_point()
+                solution = interior_point_from(*inputs)
 
         return self._corrected_from(jax.lax.stop_gradient(solution))
 
