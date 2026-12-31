@@ -11,6 +11,9 @@ from autoarray.inversion.mesh.interpolator.sibson import (
 )
 from autoarray.inversion.mesh.mesh.delaunay import Delaunay
 
+# Where the signal of a mesh pixel comes from (see `pixel_signals` of `DelaunayNN`). The first is the default.
+PIXEL_SIGNALS = ("rays", "image")
+
 
 class DelaunayNN(Delaunay):
     """An irregular source mesh with Sibson natural-neighbour interpolation.
@@ -57,9 +60,16 @@ class DelaunayNN(Delaunay):
         How a point outside the hull of the mesh is interpolated. ``"vertex"`` (default) gives it the value of the
         nearest mesh vertex, which jumps when a point crosses the hull. ``"edge"`` gives it the value at the nearest
         point of the hull, which does not.
+    pixel_signals
+        Where the adaptive regularizations (e.g. ``AdaptSplit``) take the signal of a mesh pixel from. ``"rays"``
+        (default) averages the adapt image over the data points which map to the pixel in the source plane, so it
+        changes with the lens model, and drops to zero when the last data point leaves the pixel. ``"image"`` reads the
+        adapt image where the pixel was placed in the image plane, so it is the same for every lens model. It needs an
+        image mesh (e.g. ``HilbertSNR``). Use it with ``split_areas="distance", outside_hull="edge"``: in tests with
+        ``AdaptSplit`` it made gradient-based sampling better with these two, and worse without them.
 
-    Both options are off by default, change the evidence of a fit and are not free parameters of a model. Turn them on
-    with ``af.Model(al.mesh.DelaunayNN, split_areas="voronoi", outside_hull="edge")``.
+    These options are off by default, change the evidence of a fit and are not free parameters of a model. Turn them on
+    with ``af.Model(al.mesh.DelaunayNN, split_areas="distance", outside_hull="edge", pixel_signals="image")``.
     """
 
     max_cavity_triangles = SIBSON_MAX_CAVITY_TRIANGLES
@@ -74,6 +84,7 @@ class DelaunayNN(Delaunay):
         *,
         split_areas: str = "triangles",
         outside_hull: str = "vertex",
+        pixel_signals: str = "rays",
     ):
         super().__init__(
             pixels=pixels,
@@ -89,6 +100,8 @@ class DelaunayNN(Delaunay):
             used["split_areas"] = split_areas
         if outside_hull != OUTSIDE_HULL[0]:
             used["outside_hull"] = outside_hull
+        if pixel_signals != PIXEL_SIGNALS[0]:
+            used["pixel_signals"] = pixel_signals
         if used:
             for name, value in used.items():
                 setattr(self, name, value)
@@ -96,9 +109,10 @@ class DelaunayNN(Delaunay):
                 inspect.getfullargspec(type(self)).args[1:]
             ) + tuple(used)
 
-        # Raises an error if either is not one of its options.
+        # Raises an error if one of them is not one of its options.
         self._option_from("split_areas", SPLIT_AREAS)
         self._option_from("outside_hull", OUTSIDE_HULL)
+        self._option_from("pixel_signals", PIXEL_SIGNALS)
 
     def _option_from(self, name, options):
         """
@@ -117,6 +131,10 @@ class DelaunayNN(Delaunay):
     @property
     def outside_hull_used(self) -> str:
         return self._option_from("outside_hull", OUTSIDE_HULL)
+
+    @property
+    def pixel_signals_used(self) -> str:
+        return self._option_from("pixel_signals", PIXEL_SIGNALS)
 
     @property
     def interpolator_cls(self):

@@ -504,6 +504,10 @@ class Mapper(LinearObj):
 
         A full description of this is given in the function `mapper_util.adaptive_pixel_signals_from().
 
+        If the mesh has the option `pixel_signals="image"` (see `DelaunayNN`), the signal is instead the adapt data at
+        the position of each pixel in the image plane, which does not depend on the mappings (see
+        `mapper_util.image_plane_pixel_signals_from`), and `smooth_counts` is not used.
+
         Parameters
         ----------
         signal_scale
@@ -517,7 +521,8 @@ class Mapper(LinearObj):
         ------
         exc.InversionException
             If the `adapt_data` is not defined on the same mask as the data being fitted, which would otherwise
-            surface as a bare `IndexError` from the slim-index lookup inside `adaptive_pixel_signals_from`.
+            surface as a bare `IndexError` from the slim-index lookup inside `adaptive_pixel_signals_from`. Also if the
+            mesh has `pixel_signals="image"` and there is no image-plane position for every one of its pixels.
         """
         adapt_data = self.adapt_data.array
 
@@ -535,6 +540,27 @@ class Mapper(LinearObj):
                 "directory and its now-stale cache.\n\n"
                 "Delete the affected search's output directory (or the `galaxy_images_*.fits` files within it) "
                 "and re-run so the adapt images are recomputed on the current mask."
+            )
+
+        if getattr(self.mesh, "pixel_signals_used", "rays") == "image":
+            mesh_grid = self.image_plane_mesh_grid
+
+            if mesh_grid is None or mesh_grid.shape[0] != self.pixels:
+                raise exc.InversionException(
+                    'A mesh with `pixel_signals="image"` needs the position of each of its '
+                    f"{self.pixels} pixels in the image plane, but the mapper was given "
+                    f"{'none' if mesh_grid is None else mesh_grid.shape[0]}.\n\n"
+                    "Use an image mesh (e.g. `HilbertSNR`) and pass its grid to the fit via the "
+                    '`AdaptImages`, or use `pixel_signals="rays"`.'
+                )
+
+            return mapper_util.image_plane_pixel_signals_from(
+                image_plane_mesh_grid=mesh_grid.array,
+                image_plane_data_grid=self.mask.derive_grid.unmasked.array,
+                adapt_data=adapt_data,
+                zeroed_pixels=self.zeroed_pixels,
+                signal_scale=signal_scale,
+                xp=xp,
             )
 
         return mapper_util.adaptive_pixel_signals_from(
