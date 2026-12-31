@@ -689,6 +689,9 @@ class AbstractInversion:
         zeroed
             Whether that system is without the zeroed (edge) pixels, i.e. whether `solve_ids_to_keep` is not `None`.
         """
+        if not self.has(cls=AbstractLinearObjFuncList):
+            return ()
+
         ids = []
         offset = 0
 
