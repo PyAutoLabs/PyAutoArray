@@ -238,7 +238,7 @@ def test__no_pixel_held_at_zero__equals_high_precision(
     _assert_exact(group, "null_mode", fixed=fixed, abs_tol=1.0e-7)
 
 
-def test__another_regularized_source__is_not_a_chain():
+def test__another_source__uses_the_dense_system():
     dataset_list = [_imaging(seed=index) for index in range(3)]
     regularization = aa.reg.Constant(coefficient=1.0)
     mesh_grid = _mesh_grid()
@@ -249,12 +249,11 @@ def test__another_regularized_source__is_not_a_chain():
         for index, dataset in enumerate(dataset_list):
             linear_obj_list = [_mapper(dataset, mesh_grid, regularization)]
             if index == 0:
+                mapper = _mapper(dataset, _mesh_grid(seed=7), offset=(0.3, 0.1))
                 linear_obj_list.append(
-                    _mapper(
-                        dataset,
-                        _mesh_grid(seed=7),
-                        extra_regularization,
-                        offset=(0.3, 0.1),
+                    aa.Mapper(
+                        interpolator=mapper.interpolator,
+                        regularization=extra_regularization,
                     )
                 )
             inversion_list.append(
@@ -274,6 +273,12 @@ def test__another_regularized_source__is_not_a_chain():
     group = group_from(aa.reg.Constant(coefficient=3.0))
 
     assert not group._is_chain
+    assert group._chain is None
+
+    # Without regularization it is like a light profile, except that its edge pixels are held at zero.
+    group = group_from(None)
+
+    assert group._is_chain
     assert group._chain is None
 
 
@@ -729,3 +734,44 @@ def test__rounding__is_the_size_of_the_error(strength):
 
     assert error < 10.0 * chain.rounding
     assert chain.rounding < 1.0e-14 * total * strength
+
+
+@pytest.mark.parametrize("level_pixel", [3, 25, 40])
+@pytest.mark.parametrize("coefficient", [1.0, 1.0e8 / 3.0, 3.3e9])
+def test__log_det_regularization__common_level_of_two_bands(level_pixel, coefficient):
+    """
+    Only a weak zeroth-order term constrains the common level of two strongly coupled bands. The estimated error must see it,
+    whichever pixel is replaced by the level: with 8 random signs per variable pixel 25 had an estimate of zero.
+    """
+    pixels, zeroth = 49, 1.1e-6
+    strengths = np.linspace(1.0e4, 1.7e4, pixels - 1)
+    strengths[level_pixel - 1 : level_pixel + 1] = 2.3e4
+
+    with localcontext() as context:
+        context.prec = 60
+
+        values, exact = _laplacian_from(strengths)
+        h = np.kron(np.eye(2), values + zeroth * np.eye(pixels))
+        matrix = np.array([[Decimal(0)] * 2 * pixels] * 2 * pixels, dtype=object)
+        matrix[:pixels, :pixels] = exact
+        matrix[pixels:, pixels:] = exact
+
+        for j in range(pixels):
+            k = j + pixels
+            matrix[j, j] += Decimal(zeroth) + Decimal(coefficient)
+            matrix[k, k] += Decimal(zeroth) + Decimal(coefficient)
+            matrix[j, k] -= Decimal(coefficient)
+            matrix[k, j] -= Decimal(coefficient)
+
+        expected = float(_log_det_and_solution(matrix)[0])
+
+    log_det, rounding = log_det_regularization_from(
+        regularization_matrix=h,
+        ids_list=[np.arange(pixels), pixels + np.arange(pixels)],
+        flux_scales=np.ones(2),
+        coefficient=coefficient,
+        row_sums=np.full(2 * pixels, zeroth),
+    )
+
+    assert abs(log_det - expected) < max(10.0 * rounding, 1.0e-9)
+    assert abs(log_det - expected) < 1.0e-5

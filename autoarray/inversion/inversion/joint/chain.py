@@ -40,15 +40,16 @@ COUPLING_RATIO_MIN = 1.0e-3
 The ratio of a pixel's diagonal entry of `M` to the coupling coefficient below which it is in `A`.
 """
 
-PROBES = 8
+PROBES = 32
 """
-The number of random vectors the rounding error of a determinant is estimated with.
+The number of random vectors the rounding error of a determinant is estimated with. If one mode of the matrix has all of the
+error, the estimate is less than a quarter of it with a probability of about 5e-6.
 """
 
 ROUNDING_MAX = 1.0e-5
 """
-The largest estimated error of a log determinant which is accepted. In comparisons with 50-digit arithmetic the error was at most
-about four times the estimate.
+The largest estimated error of a log determinant which is accepted. Most errors are smaller than the estimate. In comparisons with
+arithmetic of more than 30 digits the largest was seven times it.
 """
 
 
@@ -96,13 +97,14 @@ def _probes_from(diagonal: np.ndarray) -> np.ndarray:
     Random vectors `D^1/2 z`, where `D` is the diagonal of a matrix `M`, as columns.
 
     The rounding errors of a factorization are those of a matrix whose entries differ by about `eps` of its diagonal ones, so
-    the error of `log det M` is about `eps tr(D M^-1)`. This trace is the mean of `|L^-1 D^1/2 z|^2` over vectors `z` of random
-    signs. The signs are always the same, so that a likelihood is repeatable.
+    the error of `log det M` is about `eps tr(D M^-1)`. This trace is the mean of `|L^-1 D^1/2 z|^2` over vectors `z` of normal
+    deviates. Random signs have a smaller variance, but for a mode of two variables, e.g. the levels of two bands, those of
+    every `z` can cancel. The deviates are always the same, so that a likelihood is repeatable.
     """
     rng = np.random.default_rng(seed=1)
-    signs = rng.integers(0, 2, size=(len(diagonal), PROBES)) * 2.0 - 1.0
+    deviates = rng.normal(size=(len(diagonal), PROBES))
 
-    return np.asfortranarray(np.sqrt(diagonal).reshape(-1, 1) * signs)
+    return np.asfortranarray(np.sqrt(diagonal).reshape(-1, 1) * deviates)
 
 
 def _slice_or_ids_from(ids: np.ndarray):
