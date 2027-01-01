@@ -135,7 +135,7 @@ def adaptive_pixel_signals_from(
 
     # 7) Normalize
     #
-    # Both divisions here use a *safe denominator* rather than a `where` around
+    # Both divisions, here and in `_scaled_signals_from`, use a *safe denominator* rather than a `where` around
     # the quotient. `xp.where(cond, a / b, a)` guards only the selection: the
     # division is still evaluated for every element, so a zero denominator
     # produces a NaN that NumPy discards along with the unselected branch but
@@ -146,6 +146,17 @@ def adaptive_pixel_signals_from(
     # `RuntimeWarning`, JAX returns NaN.
     pixel_counts = xp.where(pixel_counts > 0, pixel_counts, 1.0)
     pixel_signals = pixel_signals / pixel_counts
+
+    return _scaled_signals_from(
+        pixel_signals=pixel_signals, signal_scale=signal_scale, xp=xp
+    )
+
+
+def _scaled_signals_from(pixel_signals, signal_scale, xp=np):
+    """
+    Divides the signals by their maximum, so that they are between 0 and 1, and raises them to the power
+    `signal_scale` (steps 7 and 8 of `adaptive_pixel_signals_from`, which describes the safe denominator).
+    """
     max_sig = xp.max(pixel_signals)
     max_sig = xp.where(max_sig > 0, max_sig, 1.0)
     pixel_signals = pixel_signals / max_sig
@@ -167,6 +178,62 @@ def adaptive_pixel_signals_from(
     zero_signal = pixel_signals <= 0.0
     safe_signals = xp.where(zero_signal, 1.0, pixel_signals)
     return xp.where(zero_signal, 0.0, safe_signals**signal_scale)
+
+
+def image_plane_pixel_signals_from(
+    image_plane_mesh_grid: np.ndarray,
+    image_plane_data_grid: np.ndarray,
+    adapt_data: np.ndarray,
+    zeroed_pixels: np.ndarray,
+    signal_scale: float,
+    xp=np,
+) -> np.ndarray:
+    """
+    Returns the signal in each mesh pixel, given by the adapt data where the pixel was placed in the image plane.
+
+    `adaptive_pixel_signals_from` averages the adapt data over the data points which map to each mesh pixel in the
+    source plane, so its signals change with the lens model. The signal of a pixel drops to zero when its last data
+    point leaves it, which for a small `signal_scale` is a jump in the regularization, and so in the likelihood, even
+    with `smooth_counts`. The mesh pixels do not move in the image plane, so the signals of this function depend on
+    `signal_scale` alone.
+
+    Parameters
+    ----------
+    image_plane_mesh_grid
+        The (y,x) position in the image plane of every mesh pixel, of shape [pixels, 2].
+    image_plane_data_grid
+        The (y,x) centre of every unmasked data pixel, of shape [data_pixels, 2].
+    adapt_data
+        The image of the galaxy which the regularization adapts to, with one value for every unmasked data pixel.
+    zeroed_pixels
+        The indexes of the mesh pixels which are fixed to zero (e.g. the ring around the mask), whose signal is zero.
+    signal_scale
+        A factor which controls how rapidly the smoothness of regularization varies from high signal regions to
+        low signal regions.
+    xp
+        The array module, `numpy` or `jax.numpy`.
+
+    Returns
+    -------
+    np.ndarray
+        The signal of every mesh pixel, between 0 and 1. A pixel outside the mask has that of the nearest data pixel.
+    """
+    # Imported here because it is slow, and `test_import_cost.py` keeps it out of `import autoarray`.
+    from scipy.spatial import cKDTree
+
+    # The positions do not depend on the lens model, so they are never traced by JAX.
+    _, slim_indexes = cKDTree(np.asarray(image_plane_data_grid)).query(
+        np.asarray(image_plane_mesh_grid)
+    )
+
+    has_signal = np.ones(len(slim_indexes), dtype=bool)
+    has_signal[np.asarray(zeroed_pixels, dtype=int)] = False
+
+    pixel_signals = xp.where(has_signal, xp.asarray(adapt_data)[slim_indexes], 0.0)
+
+    return _scaled_signals_from(
+        pixel_signals=pixel_signals, signal_scale=signal_scale, xp=xp
+    )
 
 
 def _use_numba() -> bool:

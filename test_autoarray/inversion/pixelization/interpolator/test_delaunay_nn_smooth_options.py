@@ -1,6 +1,7 @@
 """
 The options of `DelaunayNN` which remove the jumps of its likelihood: `split_areas`, the area which sets the size of the
-cross of split points, and `outside_hull`, the interpolation of points outside the hull of the mesh.
+cross of split points, `outside_hull`, the interpolation of points outside the hull of the mesh, and `pixel_signals`,
+where the signals which an adaptive regularization uses come from.
 """
 
 import importlib.util
@@ -12,6 +13,8 @@ import pytest
 from scipy.spatial import ConvexHull, Delaunay, Voronoi
 
 import autoarray as aa
+from autoarray import exc
+from autoarray.inversion.mappers import mapper_util
 from autoarray.inversion.mesh.interpolator import sibson
 from autoarray.inversion.mesh.interpolator.delaunay import walk_tables_from
 
@@ -210,17 +213,22 @@ def test__mesh__an_option_is_in_the_identifier_of_a_search_only_if_it_is_used():
     mesh_cls = aa.mesh.DelaunayNN
     arguments = inspect.getfullargspec(mesh_cls)
     assert arguments.args[1:] == ["pixels", "zeroed_pixels", "areas_factor"]
-    assert arguments.kwonlyargs == ["split_areas", "outside_hull"]
+    assert arguments.kwonlyargs == ["split_areas", "outside_hull", "pixel_signals"]
 
     off = mesh_cls(pixels=10)
     assert not hasattr(off, "__identifier_fields__")
     assert not hasattr(off, "split_areas")
     assert not hasattr(off, "outside_hull")
+    assert not hasattr(off, "pixel_signals")
 
     on = pickle.loads(pickle.dumps(mesh_cls(pixels=10, split_areas="voronoi")))
     assert on.__identifier_fields__[-1] == "split_areas"
     assert all(hasattr(on, name) for name in on.__identifier_fields__)
     assert (on.split_areas_used, on.outside_hull_used) == ("voronoi", "vertex")
+    assert on.pixel_signals_used == "rays"
+
+    on = mesh_cls(pixels=10, outside_hull="edge", pixel_signals="image")
+    assert on.__identifier_fields__[-2:] == ("outside_hull", "pixel_signals")
 
 
 def test__mesh__an_option_can_be_set_after_the_constructor_and_is_checked():
@@ -233,3 +241,123 @@ def test__mesh__an_option_can_be_set_after_the_constructor_and_is_checked():
         aa.mesh.DelaunayNN(pixels=10, split_areas="voronoy")
     with pytest.raises(ValueError):
         aa.mesh.DelaunayNN(pixels=10, outside_hull="none")
+    with pytest.raises(ValueError):
+        aa.mesh.DelaunayNN(pixels=10, pixel_signals="images")
+
+
+def _mapper(shift=0.0, image_mesh_grid=None, total=30, zeroed_pixels=4, **options):
+    """A mapper whose source-plane mesh moves with `shift`, as it does when the lens model changes."""
+    mask = aa.Mask2D.circular(shape_native=(11, 11), pixel_scales=0.2, radius=0.9)
+    data_grid = aa.Grid2D.from_mask(mask=mask, over_sample_size=1)
+    adapt_data = aa.Array2D(
+        values=np.exp(-8.0 * ((np.asarray(data_grid.array) - 0.1) ** 2).sum(axis=1)),
+        mask=mask,
+    )
+    points = 0.4 * _points(total=total)
+    mesh = aa.mesh.DelaunayNN(
+        pixels=total - zeroed_pixels, zeroed_pixels=zeroed_pixels, **options
+    )
+    interpolator = mesh.interpolator_from(
+        source_plane_data_grid=data_grid,
+        source_plane_mesh_grid=aa.Grid2DIrregular(
+            values=points + shift * _points(total=total, seed=5)
+        ),
+        adapt_data=adapt_data,
+    )
+    if image_mesh_grid is None:
+        image_mesh_grid = aa.Grid2DIrregular(values=points)
+    return aa.Mapper(
+        interpolator=interpolator,
+        image_plane_mesh_grid=image_mesh_grid,
+        regularization=aa.reg.AdaptSplit(
+            inner_coefficient=0.5, outer_coefficient=2.0, signal_scale=0.3
+        ),
+    )
+
+
+def test__image_signals__are_the_adapt_data_at_the_nearest_data_pixel():
+    mapper = _mapper(pixel_signals="image")
+    signals = mapper.pixel_signals_from(signal_scale=0.3)
+
+    data_grid = np.asarray(mapper.mask.derive_grid.unmasked.array)
+    points = np.asarray(mapper.image_plane_mesh_grid.array)
+    expected = np.array(
+        [
+            mapper.adapt_data.array[((data_grid - point) ** 2).sum(axis=1).argmin()]
+            for point in points
+        ]
+    )
+    expected[-4:] = 0.0
+    np.testing.assert_allclose(
+        signals, (expected / expected.max()) ** 0.3, rtol=1.0e-12
+    )
+    assert (signals[-4:] == 0.0).all()
+
+
+def test__image_signals__do_not_change_when_the_source_plane_mesh_moves():
+    def signals_from(shift, pixel_signals):
+        mapper = _mapper(shift=shift, pixel_signals=pixel_signals)
+        return mapper.pixel_signals_from(signal_scale=0.3, smooth_counts=True)
+
+    np.testing.assert_array_equal(
+        signals_from(0.0, "image"), signals_from(0.1, "image")
+    )
+    assert np.abs(signals_from(0.0, "rays") - signals_from(0.1, "rays")).max() > 0.1
+
+
+def test__image_signals__reach_the_regularization_only_if_the_option_is_used():
+    default = _mapper().regularization_matrix
+    np.testing.assert_array_equal(
+        default, _mapper(pixel_signals="rays").regularization_matrix
+    )
+
+    matrix = _mapper(pixel_signals="image").regularization_matrix
+    assert np.abs(matrix - default).max() > 1.0e-3
+    assert np.linalg.eigvalsh(matrix).min() > -1.0e-8
+
+
+@pytest.mark.parametrize("adapt_value", [0.0, -1.0])
+def test__image_signals__are_zero_without_a_positive_adapt_image(adapt_value):
+    signals = mapper_util.image_plane_pixel_signals_from(
+        image_plane_mesh_grid=_points(total=5),
+        image_plane_data_grid=_points(total=9, seed=1),
+        adapt_data=np.full(9, adapt_value),
+        zeroed_pixels=np.array([], dtype=int),
+        signal_scale=0.3,
+    )
+    np.testing.assert_array_equal(signals, 0.0)
+
+
+@requires_jax
+def test__image_signals__jax_matches_numpy_and_has_a_finite_gradient():
+    import jax
+    import jax.numpy as jnp
+
+    mapper = _mapper(pixel_signals="image")
+
+    def signals_from(signal_scale):
+        return mapper.pixel_signals_from(signal_scale=signal_scale, xp=jnp)
+
+    expected = mapper.pixel_signals_from(signal_scale=0.3)
+    np.testing.assert_allclose(jax.jit(signals_from)(0.3), expected, rtol=1.0e-12)
+
+    gradient = jax.jit(jax.jacfwd(signals_from))(0.3)
+    step = 1.0e-6
+    difference = (
+        mapper.pixel_signals_from(signal_scale=0.3 + step)
+        - mapper.pixel_signals_from(signal_scale=0.3 - step)
+    ) / (2.0 * step)
+    np.testing.assert_allclose(gradient, difference, atol=1.0e-7)
+
+
+def test__image_signals__need_the_position_of_every_mesh_pixel_in_the_image_plane():
+    mapper = _mapper(
+        pixel_signals="image",
+        image_mesh_grid=aa.Grid2DIrregular(values=_points(total=12)),
+    )
+    with pytest.raises(exc.InversionException, match="was given 12"):
+        mapper.pixel_signals_from(signal_scale=0.3)
+
+    mapper.image_plane_mesh_grid = None
+    with pytest.raises(exc.InversionException, match="was given none"):
+        mapper.pixel_signals_from(signal_scale=0.3)
