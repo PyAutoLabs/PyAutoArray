@@ -193,7 +193,7 @@ def _hard_system():
 def test__solve_certified_with_fallback__exhausted_budget_returns_pdip_bit_exactly():
     Q, q = _hard_system()
 
-    def pdip_fn():
+    def pdip_fn(Q, q):
         return solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA)
 
     x, certified, passes = jax_active_set.solve_certified_with_fallback(
@@ -202,13 +202,13 @@ def test__solve_certified_with_fallback__exhausted_budget_returns_pdip_bit_exact
 
     assert not bool(certified)
     assert int(passes) == 1
-    assert np.array_equal(np.asarray(x), np.asarray(pdip_fn()))
+    assert np.array_equal(np.asarray(x), np.asarray(pdip_fn(Q, q)))
 
 
 def test__solve_certified_with_fallback__no_fallback_flags_the_uncertified_iterate():
     Q, q = _hard_system()
 
-    def pdip_fn():  # pragma: no cover - must not be called
+    def pdip_fn(Q, q):  # pragma: no cover - must not be called
         raise AssertionError("the fallback must not run with fallback=False")
 
     x, certified, passes = jax_active_set.solve_certified_with_fallback(
@@ -223,7 +223,7 @@ def test__solve_certified_with_fallback__no_fallback_flags_the_uncertified_itera
 def test__solve_certified_with_fallback__certified_returns_the_active_set_solution():
     Q, q = _hard_system()
 
-    def pdip_fn():
+    def pdip_fn(Q, q):
         return solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA)
 
     x, certified, _ = jax_active_set.solve_certified_with_fallback(
@@ -271,7 +271,7 @@ def test__solve_certified_with_fallback__vmap():
         return jax_active_set.solve_certified_with_fallback(
             Q,
             q,
-            pdip_fn=lambda: solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA),
+            pdip_fn=lambda Q, q: solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA),
             fallback=True,
         )[0]
 
@@ -336,3 +336,151 @@ def test__solve_certified__gradient_wrt_matrix_matches_finite_differences():
     fd = (float(objective(h)) - float(objective(-h))) / (2.0 * h)
 
     assert derivative == pytest.approx(fd, rel=1.0e-6)
+
+
+def _qp_nested(seed, pixels=60, functions=12):
+    """
+    Pixels, and functions of widths so similar that their coefficients are nearly degenerate, as those of an MGE are.
+    """
+    rng = np.random.default_rng(seed)
+    x = np.linspace(-1.0, 1.0, 3 * pixels)
+    widths = np.logspace(-1.0, 0.3, functions)
+
+    A = np.hstack(
+        [
+            np.exp(-0.5 * (x[:, None] / widths[None, :]) ** 2.0),
+            rng.normal(size=(3 * pixels, pixels)),
+        ]
+    )
+    b = 2.0 * np.exp(-3.0 * np.abs(x)) + 0.3 * rng.normal(size=3 * pixels)
+
+    return A, b, A.T @ A + 1.0e-10 * np.eye(pixels + functions), A.T @ b
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test__solve_certified__nested(seed):
+    A, b, Q, q = _qp_nested(seed)
+    nested = np.arange(12)
+
+    x, certified, passes = jax_active_set.solve_certified(
+        jnp.asarray(Q), jnp.asarray(q), nested=nested
+    )
+    x = np.asarray(x)
+
+    expected, _ = nnls(
+        np.vstack([A, 1.0e-5 * np.eye(72)]), np.concatenate([b, np.zeros(72)])
+    )
+
+    assert bool(certified)
+    assert 1 <= int(passes) <= 8
+    assert 0 < np.sum(x[nested] == 0.0) < 12
+    assert np.array_equal(x == 0.0, expected == 0.0)
+    assert x[12:] == pytest.approx(expected[12:], abs=1.0e-8)
+    assert A @ x == pytest.approx(A @ expected, abs=1.0e-8)
+
+
+def test__solve_certified__nested__permanent_and_vmap():
+    systems = [_qp_nested(seed)[2:] for seed in range(3)]
+    Q = jnp.asarray(np.stack([system[0] for system in systems]))
+    q = jnp.asarray(np.stack([system[1] for system in systems]))
+    permanent = np.zeros(72, dtype=bool)
+    permanent[-5:] = True
+
+    def solve(Q, q):
+        return jax_active_set.solve_certified(
+            Q, q, permanent=permanent, nested=np.arange(12)
+        )
+
+    x, certified, _ = jax.jit(jax.vmap(solve))(Q, q)
+
+    assert np.all(certified)
+    assert np.all(np.asarray(x)[:, -5:] == 0.0)
+
+    for i, (Q_i, q_i) in enumerate(systems):
+        keep = np.arange(67)
+        x_i, _, _ = jax_active_set.solve_certified(
+            jnp.asarray(Q_i[np.ix_(keep, keep)]),
+            jnp.asarray(q_i[keep]),
+            nested=np.arange(12),
+        )
+        assert np.asarray(x)[i, :67] == pytest.approx(np.asarray(x_i), abs=1.0e-8)
+
+
+def test__solve_certified_with_fallback__batch_runs_the_fallback_only_if_a_lane_needs_it():
+    systems = [_qp(12, seed)[2:] for seed in range(2)]
+    Q = jnp.asarray(np.stack([system[0] for system in systems]))
+    q = jnp.asarray(np.stack([system[1] for system in systems]))
+    expected = np.stack([nnls(*_qp(12, seed)[:2])[0] for seed in range(2)])
+    calls = []
+
+    def pdip_fn(Q, q):
+        jax.debug.callback(lambda: calls.append(1))
+        return solve_nnls_primal(Q, q, target_kappa=TARGET_KAPPA)
+
+    def solve(Q, q, pass_budget):
+        x, certified, _ = jax_active_set.solve_certified_with_fallback(
+            Q, q, pdip_fn=pdip_fn, pass_budget=pass_budget
+        )
+        return x[jnp.argmax(x)], (x, certified)
+
+    function = jax.jit(
+        jax.vmap(
+            jax.value_and_grad(solve, argnums=1, has_aux=True), in_axes=(0, 0, None)
+        )
+    )
+
+    (_, (x, certified)), gradient = function(Q, q, 16)
+    jax.effects_barrier()
+    assert np.all(certified)
+    assert calls == []
+    assert np.asarray(x) == pytest.approx(expected, abs=1.0e-10)
+
+    # The gradient is the same exact derivative if the zeros are those of the fallback.
+    (_, (x, certified)), gradient_fallback = function(Q, q, 0)
+    jax.effects_barrier()
+    assert not np.any(certified)
+    assert len(calls) > 0
+    assert np.asarray(x) == pytest.approx(expected, abs=1.0e-8)
+    assert np.asarray(gradient_fallback) == pytest.approx(
+        np.asarray(gradient), abs=1.0e-10
+    )
+
+
+@pytest.mark.parametrize("nested", [(), (0, 1)])
+def test__solve_certified_with_fallback__matrix_which_cannot_be_factorized(nested):
+    """
+    An iterate which is not finite is not certified, so the fallback runs. Neither it nor a system with a NaN, which has
+    no solution, changes the others of the batch.
+    """
+    Q, q = _qp(12, 0)[2:]
+    expected = nnls(*_qp(12, 0)[:2])[0]
+
+    # The second system is indefinite, and the third has a NaN.
+    Q_list = np.stack([Q, Q - 2.0 * np.linalg.eigvalsh(Q)[0] * np.eye(12), Q])
+    Q_list[2, 3, 3] = np.nan
+    calls = []
+
+    def pdip_fn(Q, q):
+        jax.debug.callback(lambda: calls.append(1))
+        return jnp.arange(12.0)
+
+    def solve(Q, q):
+        return jax_active_set.solve_certified_with_fallback(
+            Q, q, pdip_fn=pdip_fn, nested=nested
+        )
+
+    function = jax.jit(jax.vmap(solve, in_axes=(0, None)))
+
+    x, certified, _ = function(jnp.asarray(Q_list), jnp.asarray(q))
+    jax.effects_barrier()
+
+    assert list(np.asarray(certified)) == [True, False, False]
+    assert np.asarray(x[0]) == pytest.approx(expected, abs=1.0e-10)
+    assert np.asarray(x[1]) == pytest.approx(np.arange(12.0), abs=1.0e-12)
+    assert not np.any(np.isfinite(x[2]))
+    assert len(calls) > 0
+
+    calls.clear()
+    function(jnp.asarray(Q_list[[0, 0, 2]]), jnp.asarray(q))
+    jax.effects_barrier()
+    assert calls == []

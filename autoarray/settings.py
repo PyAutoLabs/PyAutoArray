@@ -243,19 +243,19 @@ class Settings:
               Its gradient is the exact implicit active-set derivative. Measured 1.2-2.6x faster than PDIP on
               source-only inversions returning the same constrained optimum (PyAutoArray#566).
 
-            ``"certified"`` is applied **only** on the JAX backend to **mapper-only** inversions (no linear
-            light-profile / MGE coefficients, which converge poorly under the active-set scheme); every other
-            inversion, and the whole NumPy path, keeps its existing solver
+            ``"certified"`` is applied **only** on the JAX backend, to inversions with a mapper. The coefficients of
+            linear light profiles / MGEs, which converge poorly under the active-set scheme, are solved for exactly
+            in every pass. Every other inversion, and the whole NumPy path, keeps its existing solver
             (`AbstractInversion.positive_only_solver_used` records the decision). Opt-in until the batched
             (``vmap``) policy is measured.
         certified_pass_budget
             Maximum number of restricted active-set passes of the ``"certified"`` solver. `None` (default) reads
-            the packaged value (`16`). Measured passes to certification: rectangular <= 11, Delaunay <= 7; the
-            loop exits at certification, so unused budget costs nothing.
+            the packaged value (`16`). Measured passes to certification: rectangular <= 11, Delaunay <= 7, and
+            Delaunay with 40 to 120 Gaussians <= 12; the loop exits at certification, so unused budget costs nothing.
         certified_fallback
             What the ``"certified"`` solver returns when it exhausts its budget uncertified. `None` (default)
-            reads the packaged value ``"pdip"`` (run the PDIP solve instead, via ``lax.cond``; under ``vmap`` that
-            ``cond`` executes both solvers for every lane). ``"none"`` returns the last, uncertified iterate.
+            reads the packaged value ``"pdip"`` (run the PDIP solve instead; under ``vmap`` it runs for the
+            batch if one model needs it). ``"none"`` returns the last, uncertified iterate.
         certified_tau_rel
             Relative KKT tolerance of the ``"certified"`` solver's certificate: primal violations are
             ``x < -tau_rel * max|x|``, dual violations ``g < -tau_rel * max|q|``. `None` (default) reads the

@@ -138,26 +138,100 @@ def test__positive_only_solver_used__mapper_only_jax_is_certified_and_matches_pd
 
 
 @requires_jax
-def test__positive_only_solver_used__linear_func_list_present_keeps_pdip():
+def test__positive_only_solver_used__linear_func_list_is_nested():
     data_vector, curvature_reg_matrix = _system(17)
 
     func_list = aa.m.MockLinearObjFuncList(parameters=1)
 
-    certified_setting = _inversion(
-        [func_list, _mapper()], data_vector, curvature_reg_matrix, use_jax=True
+    certified = _inversion(
+        [_mapper(), func_list],
+        data_vector,
+        curvature_reg_matrix,
+        use_jax=True,
+        use_edge_zeroed_pixels=True,
     )
     pdip = _inversion(
-        [func_list, _mapper()],
+        [_mapper(), func_list],
         data_vector,
         curvature_reg_matrix,
         use_jax=True,
         positive_only_solver="pdip",
+        use_edge_zeroed_pixels=True,
     )
 
-    assert certified_setting.positive_only_solver_used == "pdip"
-    assert np.array_equal(
-        np.asarray(certified_setting.reconstruction), np.asarray(pdip.reconstruction)
+    assert certified.positive_only_solver_used == "certified"
+    assert certified.positive_only_nested_from(zeroed=False) == (16,)
+    # The 4 interior pixels are solved for, and then the linear function.
+    assert certified.positive_only_nested_from(zeroed=True) == (4,)
+
+    x_certified = np.asarray(certified.reconstruction)
+
+    assert x_certified == pytest.approx(
+        np.asarray(pdip.reconstruction),
+        rel=1.0e-8,
+        abs=1.0e-8 * np.max(np.abs(x_certified)),
     )
+
+
+@requires_jax
+@pytest.mark.parametrize("functions_first", [True, False])
+@pytest.mark.parametrize("solver", ["pdip", "certified"])
+def test__zeroed_pixels__compiled_with_its_gradient(solver, functions_first):
+    """
+    Under `jax.jit` the indices of the pixels which are not zeroed are traced, so nothing may need their values.
+    """
+    import jax
+
+    data_vector, curvature_reg_matrix = _system(17)
+
+    linear_obj_list = [_mapper(), aa.m.MockLinearObjFuncList(parameters=1)]
+
+    if functions_first:
+        linear_obj_list = linear_obj_list[::-1]
+
+    def largest_from(data_vector):
+        reconstruction = _inversion(
+            linear_obj_list,
+            data_vector,
+            curvature_reg_matrix,
+            use_jax=True,
+            positive_only_solver=solver,
+            use_edge_zeroed_pixels=True,
+        ).reconstruction
+
+        return reconstruction.max(), reconstruction
+
+    (_, reconstruction), gradient = jax.jit(
+        jax.value_and_grad(largest_from, has_aux=True)
+    )(data_vector)
+
+    expected = _inversion(
+        linear_obj_list,
+        data_vector,
+        curvature_reg_matrix,
+        use_jax=False,
+        use_edge_zeroed_pixels=True,
+    ).reconstruction
+
+    assert np.count_nonzero(expected) > 0
+    assert np.asarray(reconstruction) == pytest.approx(
+        expected, abs=1.0e-8 * np.max(expected)
+    )
+    assert np.all(np.isfinite(gradient)) and np.any(gradient != 0.0)
+
+
+@requires_jax
+def test__positive_only_solver_used__mostly_linear_functions_keeps_pdip():
+    data_vector, curvature_reg_matrix = _system(32)
+
+    inversion = _inversion(
+        [aa.m.MockLinearObjFuncList(parameters=16), _mapper()],
+        data_vector,
+        curvature_reg_matrix,
+        use_jax=True,
+    )
+
+    assert inversion.positive_only_solver_used == "pdip"
 
 
 @requires_jax

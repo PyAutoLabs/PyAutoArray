@@ -136,7 +136,7 @@ def test__certified_fallback__second_eager_solve_compiles_nothing(compiles):
         A = rng.normal(size=(24, 8))
         Q, q = jnp.asarray(A.T @ A), jnp.asarray(A.T @ rng.normal(size=24))
         x, certified, _ = solve_certified_with_fallback(
-            Q, q, pdip_fn=lambda: solve_nnls_primal(Q, q), pass_budget=0
+            Q, q, pdip_fn=lambda Q, q: solve_nnls_primal(Q, q), pass_budget=0
         )
         assert not certified
         np.testing.assert_array_equal(x, solve_nnls_primal(Q, q))
@@ -239,7 +239,11 @@ def test__sparse_operator__second_eager_curvature_matrix_compiles_nothing(
     kwargs = {"xp": jnp} if name == "interferometer" else {}
 
     def triplets(rng, columns):
-        return rng.integers(0, 20, 60), rng.integers(0, columns, 60), rng.uniform(size=60)
+        return (
+            rng.integers(0, 20, 60),
+            rng.integers(0, columns, 60),
+            rng.uniform(size=60),
+        )
 
     def dense(rows, cols, vals, columns):
         matrix = np.zeros((20, columns))
@@ -296,15 +300,15 @@ def test__transformer_nufft_in_chunks__second_eager_call_compiles_nothing(
     stub = types.SimpleNamespace(nufft2d1=nufft2d1, nufft2d2=nufft2d2)
     monkeypatch.setattr(transformer_module, "_nufftax", stub)
     monkeypatch.setattr(transformer_module, "_nufftax_loaded", True)
-    monkeypatch.setattr(
-        transformer_module.nufft_cpu, "backend_available", lambda: True
-    )
+    monkeypatch.setattr(transformer_module.nufft_cpu, "backend_available", lambda: True)
 
     mask = aa.Mask2D.all_false(shape_native=(6, 5), pixel_scales=0.1)
 
     def check(seed):
         rng = np.random.default_rng(seed)
-        kwargs = dict(uv_wavelengths=rng.normal(0.0, 1.0e5, (10, 2)), real_space_mask=mask)
+        kwargs = dict(
+            uv_wavelengths=rng.normal(0.0, 1.0e5, (10, 2)), real_space_mask=mask
+        )
 
         nufft = aa.TransformerNUFFT(chunk_size=4, **kwargs)
         dft = aa.TransformerDFT(**kwargs)
@@ -315,7 +319,9 @@ def test__transformer_nufft_in_chunks__second_eager_call_compiles_nothing(
         np.testing.assert_allclose(
             np.asarray(visibilities.array),
             np.asarray(
-                dft.visibilities_from(image=aa.Array2D(np.asarray(image.array), mask)).array
+                dft.visibilities_from(
+                    image=aa.Array2D(np.asarray(image.array), mask)
+                ).array
             ),
             rtol=1.0e-9,
         )

@@ -29,6 +29,12 @@ from test_autoarray.inversion.inversion.joint.test_joint import (
 FLUX_SCALES = (1.0, 1.7, 0.4)
 KEYS = [["g"], ["r"], ["i"]]
 
+CERTIFIED = aa.Settings(
+    use_positive_only_solver=True,
+    use_edge_zeroed_pixels=True,
+    positive_only_solver="certified",
+)
+
 # `Constant` leaves the level of the source free, `ConstantZeroth` does not and the row sums of a kernel are not known.
 SCHEMES = {
     "null_mode": lambda coefficient: aa.reg.Constant(coefficient),
@@ -557,7 +563,7 @@ def test__pixels_without_neighbors__do_not_change_the_evidence(monkeypatch):
 # ===================================================================
 
 
-@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("backend", ["numpy", "jax", "jax_certified"])
 @pytest.mark.parametrize(
     "smoothing, colour",
     [(1.0e-2, 1.0e-2), (1.0e-2, 1.0e3), (1.0, 1.0e6), (1.0e-2, 1.0e12)],
@@ -566,7 +572,12 @@ def test__positive_only__is_the_optimum(backend, smoothing, colour):
     xp = np if backend == "numpy" else _jnp()
 
     joint = _joint(
-        "null_mode", smoothing, colour, settings=POSITIVE_ONLY, xp=xp, negative=True
+        "null_mode",
+        smoothing,
+        colour,
+        settings=CERTIFIED if backend == "jax_certified" else POSITIVE_ONLY,
+        xp=xp,
+        negative=True,
     )
     (group,) = joint.group_inversion_list
 
@@ -584,6 +595,24 @@ def test__positive_only__is_the_optimum(backend, smoothing, colour):
     curvature = np.diag(np.asarray(group.curvature_reg_matrix))
     improvement = np.maximum(gradient, 0.0) ** 2 / curvature
     assert np.all(improvement[fixed & ~zeroed] < 1.0e-6)
+
+
+@pytest.mark.parametrize("colour", [1.0e3, 1.0e16, 1.0e20])
+def test__jax__certified__without_zeros_is_exact_at_any_coefficient(colour):
+    # The source is so smooth that every value which is not held at zero is positive.
+    expected, solution = (
+        np.asarray(
+            _joint("null_mode", 1.0e4, colour, settings=settings, xp=xp)
+            .group_inversion_list[0]
+            .reconstruction
+        )
+        for settings, xp in ((POSITIVE_ONLY, np), (CERTIFIED, _jnp()))
+    )
+
+    kept = _joint("null_mode").group_inversion_list[0].zeroed_ids_to_keep
+    assert np.all(expected[kept] > 0.0)
+
+    assert solution == pytest.approx(expected, rel=1.0e-9)
 
 
 def test__positive_only__matrix_which_is_not_positive_definite_raises():
@@ -623,7 +652,73 @@ def test__positive_only__covariance_excludes_the_zeroed_pixels():
 # ===================================================================
 
 
-@pytest.mark.parametrize("settings", [POSITIVE_ONLY, POSITIVE_NEGATIVE])
+@pytest.mark.parametrize("budget, fallback", [(16, "pdip"), (16, "none"), (1, "pdip")])
+def test__jax__certified__with_light_profiles_equals_numpy(budget, fallback):
+    """
+    Whether the search certifies or falls back, compiled and as a batch.
+    """
+    jax = pytest.importorskip("jax")
+    jnp = _jnp()
+
+    group_list = []
+
+    for scale in (1.0, 0.8):
+        _, inversion_list = _inversions(
+            [SCHEMES["null_mode"](0.1)] * 3,
+            settings=POSITIVE_ONLY,
+            with_func_list=True,
+            negative=True,
+        )
+        (group,) = aa.JointInversion(
+            inversion_list=inversion_list,
+            plan=_plan(key_list_list=[["a", "g"], ["b", "r"], ["c", "i"]]),
+            flux_scale_list=[1.0, scale, 0.4],
+            cross_regularization_list=[aa.reg.ColourDifference(0.3)],
+            settings=POSITIVE_ONLY,
+        ).group_inversion_list
+        group_list.append(group)
+
+    expected = np.stack([group.reconstruction for group in group_list])
+    kept = group_list[0].solve_ids_to_keep
+
+    assert np.any(expected[:, kept] == 0.0)
+
+    settings = aa.Settings(
+        use_positive_only_solver=True,
+        use_edge_zeroed_pixels=True,
+        positive_only_solver="certified",
+        certified_pass_budget=budget,
+        certified_fallback=fallback,
+    )
+
+    def reconstruction_from(curvature_matrix, data_vector):
+        group = InversionJointGroupCoupled(
+            curvature_matrix=curvature_matrix,
+            data_vector=data_vector,
+            regularization_matrix=jnp.asarray(group_list[0]._regularization_matrix),
+            linear_obj_list=group_list[0].linear_obj_list,
+            coupling_list=group_list[0].coupling_list,
+            settings=settings,
+            xp=jnp,
+        )
+        assert group.positive_only_solver_used == "certified"
+        assert len(group.positive_only_nested_from(zeroed=False)) > 0
+
+        return group.reconstruction
+
+    inputs = [
+        jnp.asarray(np.stack([group.curvature_matrix for group in group_list])),
+        jnp.asarray(np.stack([group.data_vector for group in group_list])),
+    ]
+
+    batch = jax.jit(jax.vmap(reconstruction_from))(*inputs)
+    single = jax.jit(reconstruction_from)(*[values[0] for values in inputs])
+
+    assert np.asarray(batch) == pytest.approx(expected, rel=1.0e-6, abs=1.0e-8)
+    assert np.asarray(single) == pytest.approx(expected[0], rel=1.0e-6, abs=1.0e-8)
+
+
+@pytest.mark.parametrize("settings", [POSITIVE_ONLY, POSITIVE_NEGATIVE, CERTIFIED])
 def test__jax__gradient_and_no_retrace(settings):
     """
     The coefficients and flux scales are traced, so their values never change the route or recompile it.

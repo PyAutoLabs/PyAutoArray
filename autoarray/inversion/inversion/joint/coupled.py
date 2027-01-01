@@ -9,6 +9,7 @@ from autoarray.inversion.inversion.joint.group import group_inversion_summed_fro
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
 from autoarray.inversion.mappers.abstract import Mapper
 from autoarray.settings import Settings
+from autoarray.util import nnls_dual
 
 
 class Coupling(NamedTuple):
@@ -175,6 +176,10 @@ class CoupledSystem:
         offset = self.offset_list[index]
         return np.arange(offset, offset + self.params_list[index])
 
+    def _slice_from(self, index: int) -> slice:
+        offset = self.offset_list[index]
+        return slice(offset, offset + self.params_list[index])
+
     def _inside_from(self, index: int) -> np.ndarray:
         inside = np.zeros(sum(self.params_list), dtype=bool)
         inside[self._ids_from(index)] = True
@@ -208,7 +213,7 @@ class CoupledSystem:
             total = 0.0
 
             for b in reversed(range(coupling.total)):
-                ids = self._ids_from(coupling.index_list[b])
+                ids = self._slice_from(coupling.index_list[b])
                 total = total + coupling.flux_scales[b] * array[ids]
                 array = self._set(array, ids, total)
 
@@ -218,6 +223,25 @@ class CoupledSystem:
         """
         Returns `T_1^T A T_1` for a symmetric matrix `A`.
         """
+        if self._xp is np:
+            # As below, in place: a copy of the matrix takes as long as the sums.
+            matrix = np.array(matrix)
+
+            for view in (matrix, matrix.T):
+                for coupling in self.coupling_list:
+                    total = None
+
+                    for b in reversed(range(coupling.total)):
+                        rows = view[self._slice_from(coupling.index_list[b])]
+                        rows *= coupling.flux_scales[b]
+
+                        if total is not None:
+                            rows += total
+
+                        total = rows
+
+            return matrix
+
         return self.transpose_from(self.transpose_from(matrix).T)
 
     def _combined_columns_from(self, columns: np.ndarray, position) -> np.ndarray:
@@ -359,7 +383,7 @@ class CoupledSystem:
             total = 0.0
 
             for b, index in enumerate(coupling.index_list):
-                ids = self._ids_from(index)
+                ids = self._slice_from(index)
                 total = total + variables[ids]
                 reconstruction = self._set(
                     reconstruction, ids, coupling.flux_scales[b] * total
@@ -504,6 +528,98 @@ class InversionJointGroupCoupled(InversionJointGroup):
     @cached_property
     def _cho_factor(self):
         return self._cho_factor_from(matrix=self._system.matrix)
+
+    @cached_property
+    def _ids_regularized_first(self) -> np.ndarray:
+        """
+        The indices of every parameter, those of the regularized linear objects first.
+        """
+        regularized = np.asarray(self.regularized_indices, dtype=int)
+
+        return np.concatenate(
+            [
+                regularized,
+                np.setdiff1d(np.arange(int(self.total_params)), regularized),
+            ]
+        )
+
+    @cached_property
+    def _factor_regularized_first(self) -> Optional[np.ndarray]:
+        """
+        NumPy only: the lower Cholesky factor of the matrix of `_system` in the order of `_ids_regularized_first`, or
+        `None` if it is not positive-definite.
+
+        Its leading block is the factor of the regularized parameters alone, whose determinant enters the evidence, and
+        the whole is that of the system the reconstruction solves. One factorization therefore gives both.
+        """
+        from scipy.linalg import lapack
+
+        ids = self._ids_regularized_first
+        matrix = self._system.matrix
+
+        if not np.array_equal(ids, np.arange(ids.size)):
+            matrix = matrix.take(ids, axis=0).take(ids, axis=1)
+
+            # The copy is factorized in place.
+            factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0, overwrite_a=1)
+        else:
+            factor, info = lapack.dpotrf(matrix.T, lower=1, clean=0)
+
+        return factor if info == 0 else None
+
+    @cached_property
+    def _reconstruction_dual(self) -> Optional[np.ndarray]:
+        """
+        NumPy only: the positive-only solution from `_factor_regularized_first` (see `autoarray.util.nnls_dual`), or `None`
+        if it was not found.
+
+        Its residual is computed without the rounding error of the coupling and of `H`, so it is exact at any coefficient.
+        """
+        factor = self._factor_regularized_first
+
+        if factor is None:
+            return None
+
+        system = self._system
+        ids = self._ids_regularized_first
+        keep = self.solve_ids_to_keep
+
+        def from_variables(variables):
+            full = np.empty_like(variables)
+            full[ids] = variables
+            return system.reconstruction_from(full)
+
+        diagonal = np.diagonal(self.curvature_matrix_levels_held) + np.diagonal(
+            self._regularization_matrix
+        )
+
+        for coupling in self.coupling_list:
+            bands = np.diagonal(coupling.matrix_from(basis=np.eye(coupling.total)))
+
+            for b, index in enumerate(coupling.index_list):
+                diagonal[system._slice_from(index)] += (
+                    bands[b] / coupling.flux_scales[b] ** 2.0
+                )
+
+        try:
+            result = nnls_dual.positive_only_from_factor(
+                lower=factor,
+                data_vector=np.asarray(self.data_vector, dtype=float),
+                diagonal=diagonal,
+                residual_from=self._residual_from,
+                held=(
+                    None
+                    if keep is None
+                    else np.setdiff1d(np.arange(int(self.total_params)), keep)
+                ),
+                to_variables=lambda vector: system.data_vector_from(vector)[ids],
+                from_variables=from_variables,
+                fraction_max=1.0,
+            )
+        except (RuntimeError, np.linalg.LinAlgError, ValueError):
+            return None
+
+        return None if result is None else result.solution
 
     def _solution_from(self, ids_to_keep=None) -> np.ndarray:
         """
@@ -670,22 +786,151 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
     @property
     def _reconstruction_positive_only(self) -> np.ndarray:
+        if self._xp is np and self._reconstruction_dual is not None:
+            return self._reconstruction_dual
+
+        # Without analytic row sums there is no `_corrected_from`, and the solver of `_positive_only_group` is used.
+        if self.positive_only_solver_used == "certified" and self.constant_mode_blocks:
+            return self._reconstruction_certified
+
+        return self._reconstruction_interior_point
+
+    @property
+    def _reconstruction_certified(self) -> np.ndarray:
+        """
+        JAX only: the positive-only solution whose zeros are found by the certified active-set search
+        (`autoarray.util.jax_active_set`), or `_reconstruction_interior_point` if they are not found.
+
+        The search uses the matrix `F + H + C`, whose rounding error at large coefficients can stop it from certifying or,
+        if no parameter is zero, make its solution inexact, which is then replaced by the exact one. The values are then
+        solved for by `_corrected_from`, as those of the other solvers are, and only that solve passes a gradient. Without zeros
+        the relative error of the gradient is 1e-11 at a colour coefficient of 1e8, up to 1e-5 at 1e12 and up to 5% at 1e16,
+        where that of `"pdip"` is exact.
+        """
+        import copy
+
+        import jax
+        import jax.numpy as jnp
+
+        from autoarray.util.jax_active_set import run_unless, solve_certified
+
+        ids = self.solve_ids_to_keep
+        total = int(self.total_params)
+
+        if ids is None:
+            ids = np.arange(total)
+
+        matrix = jax.lax.stop_gradient(self.curvature_reg_matrix)[ids][:, ids]
+        data_vector = jax.lax.stop_gradient(self.data_vector)[ids]
+        scale = 1.0 / jnp.sqrt(jnp.diagonal(matrix))
+
+        solution, certified, _ = solve_certified(
+            Q=matrix * scale[:, None] * scale[None, :],
+            q=data_vector * scale,
+            pass_budget=int(self.settings.certified_pass_budget),
+            tau_rel=float(self.settings.certified_tau_rel),
+            nested=self.positive_only_nested_from(
+                zeroed=self.solve_ids_to_keep is not None
+            ),
+        )
+        solution = jnp.zeros(total).at[ids].set(solution * scale)
+
+        def group_from(curvature_matrix, data_vector, regularization_matrix):
+            # A new group, because nothing it caches inside of `run_unless` may be used outside of it.
+            settings = copy.copy(self.settings)
+            settings._positive_only_solver = "pdip"
+
+            return InversionJointGroupCoupled(
+                curvature_matrix=curvature_matrix,
+                data_vector=data_vector,
+                regularization_matrix=regularization_matrix,
+                linear_obj_list=self.linear_obj_list,
+                coupling_list=[
+                    coupling._replace(
+                        coefficient=jax.lax.stop_gradient(coupling.coefficient),
+                        flux_scales=jax.lax.stop_gradient(coupling.flux_scales),
+                    )
+                    for coupling in self.coupling_list
+                ],
+                settings=settings,
+                xp=self._xp,
+            )
+
+        def interior_point_from(*inputs):
+            return group_from(*inputs)._reconstruction_interior_point
+
+        def exact_from(*inputs):
+            return group_from(*inputs)._solution_exact
+
+        inputs = jax.lax.stop_gradient(
+            (self.curvature_matrix, self.data_vector, self._regularization_matrix)
+        )
+
+        no_zeros = certified & jnp.all(solution[ids] > 0.0)
+
+        solution, exact = run_unless(
+            done=~no_zeros,
+            function=exact_from,
+            value=(solution, no_zeros),
+            inputs=inputs,
+        )
+
+        from_search = ~exact
+
+        if self.settings.certified_fallback == "pdip":
+            from_search = from_search & certified
+
+            # A system which is not finite has no solution, and the fallback would only slow down the rest of its batch.
+            finite = jnp.all(jnp.isfinite(matrix)) & jnp.all(jnp.isfinite(data_vector))
+
+            solution = run_unless(
+                done=certified | ~finite,
+                function=interior_point_from,
+                value=solution,
+                inputs=inputs,
+            )
+
+        solution = jax.lax.stop_gradient(solution)
+        corrected = self._corrected_from(solution)
+
+        # Only the values of the search are corrected: those of the other two are, and the matrix of `_corrected_from`
+        # contains the coupling.
+        change = corrected - jax.lax.stop_gradient(corrected)
+        change = jnp.where(jnp.isfinite(change), change, 0.0)
+
+        return jnp.where(from_search, corrected, solution + change)
+
+    @property
+    def _solution_all(self) -> np.ndarray:
+        """
+        The solution which allows negative values, with the zeroed (edge) pixels as zeros.
+        """
         ids_to_keep = self.solve_ids_to_keep
         solution = self._solution_from(ids_to_keep=ids_to_keep)
 
-        if ids_to_keep is not None:
-            if self._xp is np:
-                full = np.zeros(int(self.total_params))
-                full[ids_to_keep] = solution
-            else:
-                full = (
-                    self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
-                )
-            solution = full
+        if ids_to_keep is None:
+            return solution
 
-        exact, positive = constant_mode.non_negative_from(
-            solution, blocks=self.constant_mode_blocks, xp=self._xp
+        if self._xp is np:
+            full = np.zeros(int(self.total_params))
+            full[ids_to_keep] = solution
+            return full
+
+        return self._xp.zeros(int(self.total_params)).at[ids_to_keep].set(solution)
+
+    @property
+    def _solution_exact(self) -> Tuple[np.ndarray, bool]:
+        """
+        The solution which allows negative values with these set to zero, and whether it has none beyond rounding error. It
+        is then the positive-only solution, exact at any coefficient.
+        """
+        return constant_mode.non_negative_from(
+            self._solution_all, blocks=self.constant_mode_blocks, xp=self._xp
         )
+
+    @property
+    def _reconstruction_interior_point(self) -> np.ndarray:
+        exact, positive = self._solution_exact
 
         if self._xp is np and positive:
             return exact
@@ -732,6 +977,21 @@ class InversionJointGroupCoupled(InversionJointGroup):
         """
         The log determinant of `F + H + C` for the regularized parameters.
         """
+        if (
+            self._xp is np
+            and self.settings.log_det_method == "cholesky"
+            # Otherwise the solution uses `_cho_factor`, read below.
+            and (
+                self.settings.use_positive_only_solver
+                or not self.all_linear_obj_have_regularization
+            )
+            and self._factor_regularized_first is not None
+        ):
+            diagonal = np.diagonal(self._factor_regularized_first)
+            diagonal = diagonal[: len(self.regularized_indices)]
+
+            return 2.0 * np.sum(np.log(diagonal)) - self._system.log_det_shift
+
         if self.all_linear_obj_have_regularization:
             if self.settings.log_det_method == "cholesky":
                 try:
