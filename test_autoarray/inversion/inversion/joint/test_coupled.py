@@ -12,7 +12,11 @@ import pytest
 
 import autoarray as aa
 from autoarray import exc
-from autoarray.inversion.inversion.joint.coupled import InversionJointGroupCoupled
+from autoarray.inversion.inversion.joint.coupled import (
+    CoupledSystem,
+    Coupling,
+    InversionJointGroupCoupled,
+)
 
 from test_autoarray.inversion.inversion.joint.test_joint import (
     POSITIVE_NEGATIVE,
@@ -107,13 +111,14 @@ def _joint(
     xp=np,
     edge_list=None,
     flux_scales=FLUX_SCALES,
+    factor_list=(1.0, 0.7, 1.4),
     **kwargs,
 ):
     """
     `smoothing` and `colour` are the sizes of the entries of `H` and `C`: `Constant` squares its coefficient.
     """
     _, inversion_list = _inversions(
-        [SCHEMES[scheme](factor * xp.sqrt(smoothing)) for factor in (1.0, 0.7, 1.4)],
+        [SCHEMES[scheme](factor * xp.sqrt(smoothing)) for factor in factor_list],
         settings,
         xp=xp,
         **kwargs,
@@ -291,6 +296,106 @@ def test__terms_and_reconstruction__equal_high_precision(scheme, smoothing, colo
     (group,) = joint.group_inversion_list
 
     _assert_exact(group, scheme)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "jax"])
+@pytest.mark.parametrize("settings", [POSITIVE_NEGATIVE, POSITIVE_ONLY])
+@pytest.mark.parametrize(
+    "factor_list",
+    [
+        (1.0, 1.0e5, 1.0e9),
+        (1.0e9, 1.0, 1.0e5),
+        (1.0e5, 1.0e9, 1.0),
+        # The order of these is not its own inverse.
+        (1.0, 1.0e9, 1.0e5),
+        (1.0e5, 1.0, 1.0e9),
+    ],
+)
+def test__bands_of_very_different_strength__equal_high_precision(
+    factor_list, settings, backend
+):
+    """
+    The largest entries of `H` of the bands differ by a factor of 1e18, and the strongest band is first, second or last.
+    """
+    (group,) = _joint(
+        smoothing=1.0e-2,
+        colour=1.0e-2,
+        factor_list=factor_list,
+        settings=settings,
+        xp=np if backend == "numpy" else _jnp(),
+    ).group_inversion_list
+
+    fixed = None
+
+    if settings is POSITIVE_ONLY:
+        fixed = np.asarray(group.reconstruction) == 0.0
+
+    _assert_exact(group, "null_mode", fixed=fixed, abs_tol=1.0e-7)
+
+
+def test__band_order__strongest_first_at_the_worst_pixel():
+    """
+    The order is that of the pixel which would lose the most, not of the strongest band in most pixels.
+    """
+    pixels = 4
+    coupling = Coupling(
+        index_list=(0, 1),
+        edge_list=((0, 1),),
+        coefficient=None,
+        flux_scales=None,
+    )
+
+    def order_from(strong_0, strong_1, coefficient=1.0e-3, flux_scales=(1.0, 1.0)):
+        diagonal = np.concatenate([strong_0, strong_1])
+        system = CoupledSystem(
+            curvature_matrix=np.eye(2 * pixels),
+            regularization_matrix=np.diag(diagonal),
+            row_sums=None,
+            params_list=[pixels, pixels],
+            exact_list=[False, False],
+            coupling_list=[
+                coupling._replace(
+                    coefficient=coefficient, flux_scales=np.array(flux_scales)
+                )
+            ],
+        )
+        return list(system.band_order_list[0])
+
+    weak, strong = np.full(pixels, 1.0), np.full(pixels, 1.0e3)
+    one_pixel = np.array([1.0e9, 1.0, 1.0, 1.0])
+
+    assert order_from(strong, weak) == [0, 1]
+    assert order_from(weak, strong) == [1, 0]
+    assert order_from(one_pixel, strong) == [0, 1]
+    assert order_from(strong, one_pixel) == [1, 0]
+
+    # The strength includes the flux scale.
+    assert order_from(strong, weak, flux_scales=(1.0, 1.0e3)) == [1, 0]
+
+    # Infinite ratios do not repeat a band.
+    zero = np.zeros(pixels)
+    zero[0] = 9.0
+    assert sorted(order_from(zero, zero[::-1], coefficient=0.0)) == [0, 1]
+
+
+def test__jax__vmap_of_different_band_orders():
+    jax = pytest.importorskip("jax")
+
+    def terms_from(factors, xp):
+        joint = _joint(
+            "null_mode_split",
+            smoothing=1.0e-2,
+            colour=1.0e-2,
+            factor_list=[factors[index] for index in range(3)],
+            xp=xp,
+        )
+        return xp.stack([xp.asarray(getattr(joint, term)) for term in TERMS])
+
+    factors = np.array([[1.0, 1.0e6, 1.0e3], [1.0e3, 1.0, 1.0e6], [1.0, 1.0, 1.0]])
+    batch = jax.jit(jax.vmap(lambda values: terms_from(values, _jnp())))(factors)
+
+    for values, terms in zip(factors, np.asarray(batch)):
+        assert terms == pytest.approx(terms_from(values, np), rel=1.0e-8)
 
 
 def test__jax__equals_numpy():
