@@ -86,6 +86,10 @@ class CoupledSystem:
         1) Every coupled pixel's values in the bands, divided by the flux scales, are written as a common value plus the
            differences between consecutive bands: `s_b = a_b (z_0 + ... + z_b)`. The coupling then acts on the
            differences only. The determinant of `T_1` is the product of `a_b` over all bands and pixels.
+
+           The bands are taken in the order of `_band_order_from`, not that of the coupling. Every band acts on `z_0`, so a
+           strongly regularized one which is not first acts on both `z_0` and a difference, and its rounding errors
+           exceed what the weakly regularized ones say about `z_0`.
         2) Every block of the variables `z` is written as a level plus differences from it, as for uncoupled mappers
            (`autoarray.inversion.inversion.constant_mode`). The determinant of `T_2` is one, up to its sign.
 
@@ -132,10 +136,24 @@ class CoupledSystem:
             (self.offset_list[index], params_list[index]) for index in level_index_list
         )
 
+        self.band_order_list = [
+            self._band_order_from(
+                coupling=coupling, diagonal=xp.diagonal(regularization_matrix)
+            )
+            for coupling in coupling_list
+        ]
+        # The flux scale of every position of the order.
+        self.flux_scales_list = [
+            coupling.flux_scales[order]
+            for coupling, order in zip(coupling_list, self.band_order_list)
+        ]
+
         self.curvature_matrix = self._both_sides_from(curvature_matrix)
         self.regularization_matrix = self._both_sides_from(regularization_matrix)
 
         if self.blocks:
+            row_sums = row_sums[self._parameter_order]
+
             # Column `k` holds the row sums over block `k`.
             columns = xp.stack(
                 [
@@ -146,14 +164,17 @@ class CoupledSystem:
             )
             position = {index: k for k, index in enumerate(level_index_list)}
 
-            columns = self.transpose_from(columns)
+            columns = self._transpose_from(columns)
             columns = self._combined_columns_from(columns, position=position)
         else:
             position = {}
             columns = None
 
-        for coupling in coupling_list:
-            matrix = coupling.matrix_from(basis=coupling.cumulative)
+        for coupling, order in zip(coupling_list, self.band_order_list):
+            # The rows of `basis` are the bands in the order of the coupling.
+            matrix = coupling.matrix_from(
+                basis=xp.asarray(coupling.cumulative)[xp.argsort(order)]
+            )
 
             for e, index_e in enumerate(coupling.index_list):
                 for f, index_f in enumerate(coupling.index_list):
@@ -171,6 +192,71 @@ class CoupledSystem:
                         )
 
         self.row_sum_columns = columns
+
+    def _band_order_from(self, coupling: Coupling, diagonal: np.ndarray) -> np.ndarray:
+        """
+        The order in which the bands of a coupling enter `s_b = a_b (z_0 + ... + z_b)`, as positions in its `index_list`.
+
+        With a band `p` first, the others act on `z_0` with a strength `t`, the sum of their `a_b^2 H_b`, but once the
+        differences are solved for only `t c / (t + c)` of it is left, for a coupling of strength `c`. The rest cancels, and
+        its rounding error is compared to what is left, `a_p^2 H_p + t c / (t + c)`. The first band is the one for which the
+        largest of these ratios over all pixels is smallest, and so on for the bands which remain.
+
+        Parameters
+        ----------
+        coupling
+            The coupling.
+        diagonal
+            The diagonal of `H`.
+        """
+        xp = self._xp
+
+        strengths = xp.stack(
+            [
+                flux_scale**2.0 * diagonal[self._slice_from(index)]
+                for flux_scale, index in zip(coupling.flux_scales, coupling.index_list)
+            ]
+        )
+        coefficient = coupling.coefficient
+
+        if xp is not np:
+            from jax.lax import stop_gradient
+
+            strengths, coefficient = stop_gradient((strengths, coefficient))
+
+        tiny = np.finfo(float).tiny
+        remaining = xp.ones(coupling.total)
+        order = []
+
+        for _ in range(coupling.total):
+            others = xp.matmul(
+                (1.0 - np.eye(coupling.total)) * remaining[None, :], strengths
+            )
+            left = others * (coefficient / (others + coefficient + tiny))
+            ratios = xp.max(others / (strengths + left + tiny), axis=1, initial=0.0)
+
+            first = xp.argmin(xp.where(remaining > 0.0, ratios, np.inf))
+
+            order.append(first)
+            remaining = xp.where(np.arange(coupling.total) == first, 0.0, remaining)
+
+        return xp.stack(order)
+
+    @cached_property
+    def _parameter_order(self) -> np.ndarray:
+        """
+        The parameter which takes the place of every parameter when the bands are in the order of `band_order_list`.
+        """
+        parameters = self._xp.arange(sum(self.params_list))
+
+        for coupling, order in zip(self.coupling_list, self.band_order_list):
+            ids = np.stack([self._ids_from(index) for index in coupling.index_list])
+
+            parameters = self._set(
+                parameters, ids.ravel(), self._xp.asarray(ids)[order].ravel()
+            )
+
+        return parameters
 
     def _ids_from(self, index: int) -> np.ndarray:
         offset = self.offset_list[index]
@@ -203,18 +289,18 @@ class CoupledSystem:
 
         return array.at[index].set(values)
 
-    def transpose_from(self, array: np.ndarray) -> np.ndarray:
+    def _transpose_from(self, array: np.ndarray) -> np.ndarray:
         """
-        Returns `T_1^T` applied to the first axis of an array.
+        Returns `T_1^T` applied to the first axis of an array whose bands are in the order of `band_order_list`.
         """
         array = self._xp.array(array)
 
-        for coupling in self.coupling_list:
+        for coupling, flux_scales in zip(self.coupling_list, self.flux_scales_list):
             total = 0.0
 
             for b in reversed(range(coupling.total)):
                 ids = self._slice_from(coupling.index_list[b])
-                total = total + coupling.flux_scales[b] * array[ids]
+                total = total + flux_scales[b] * array[ids]
                 array = self._set(array, ids, total)
 
         return array
@@ -225,15 +311,17 @@ class CoupledSystem:
         """
         if self._xp is np:
             # As below, in place: a copy of the matrix takes as long as the sums.
-            matrix = np.array(matrix)
+            matrix = self._ordered_from(matrix)
 
             for view in (matrix, matrix.T):
-                for coupling in self.coupling_list:
+                for coupling, flux_scales in zip(
+                    self.coupling_list, self.flux_scales_list
+                ):
                     total = None
 
                     for b in reversed(range(coupling.total)):
                         rows = view[self._slice_from(coupling.index_list[b])]
-                        rows *= coupling.flux_scales[b]
+                        rows *= flux_scales[b]
 
                         if total is not None:
                             rows += total
@@ -242,14 +330,38 @@ class CoupledSystem:
 
             return matrix
 
-        return self.transpose_from(self.transpose_from(matrix).T)
+        matrix = matrix[self._parameter_order][:, self._parameter_order]
+
+        return self._transpose_from(self._transpose_from(matrix).T)
+
+    def _ordered_from(self, matrix: np.ndarray) -> np.ndarray:
+        """
+        NumPy only: a copy of a matrix with its parameters in the order of `_parameter_order`. Whole blocks are copied, which
+        takes as long as a copy without a change of order.
+        """
+        source_list = [
+            self._slice_from(index) for index in range(len(self.params_list))
+        ]
+        target_list = list(source_list)
+
+        for coupling, order in zip(self.coupling_list, self.band_order_list):
+            for index, position in zip(coupling.index_list, order):
+                source_list[index] = target_list[coupling.index_list[position]]
+
+        ordered = np.empty_like(matrix)
+
+        for target_0, source_0 in zip(target_list, source_list):
+            for target_1, source_1 in zip(target_list, source_list):
+                ordered[target_0, target_1] = matrix[source_0, source_1]
+
+        return ordered
 
     def _combined_columns_from(self, columns: np.ndarray, position) -> np.ndarray:
         """
         Returns the row sums over the blocks of `z` given those over the blocks of the bands: `T_1` acts on the columns
         of a matrix as it does on its rows.
         """
-        for coupling in self.coupling_list:
+        for coupling, flux_scales in zip(self.coupling_list, self.flux_scales_list):
             if coupling.index_list[0] not in position:
                 continue
 
@@ -257,7 +369,7 @@ class CoupledSystem:
 
             for b in reversed(range(coupling.total)):
                 k = position[coupling.index_list[b]]
-                total = total + coupling.flux_scales[b] * columns[:, k]
+                total = total + flux_scales[b] * columns[:, k]
                 columns = self._set(columns, (slice(None), k), total)
 
         return columns
@@ -356,7 +468,7 @@ class CoupledSystem:
         """
         Returns `T_2^T T_1^T D`.
         """
-        vector = self.transpose_from(data_vector)
+        vector = self._transpose_from(data_vector[self._parameter_order])
 
         if not self.blocks:
             return vector
@@ -379,17 +491,17 @@ class CoupledSystem:
 
         reconstruction = self._xp.array(variables)
 
-        for coupling in self.coupling_list:
+        for coupling, flux_scales in zip(self.coupling_list, self.flux_scales_list):
             total = 0.0
 
             for b, index in enumerate(coupling.index_list):
                 ids = self._slice_from(index)
                 total = total + variables[ids]
-                reconstruction = self._set(
-                    reconstruction, ids, coupling.flux_scales[b] * total
-                )
+                reconstruction = self._set(reconstruction, ids, flux_scales[b] * total)
 
-        return reconstruction
+        return self._set(
+            self._xp.empty_like(reconstruction), self._parameter_order, reconstruction
+        )
 
 
 class InversionJointGroupCoupled(InversionJointGroup):
