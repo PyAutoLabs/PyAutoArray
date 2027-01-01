@@ -123,39 +123,56 @@ def _covariance(inversion):
     return covariance
 
 
+def _integers(values):
+    """The integers `values * scale` and their `scale`, a power of two: every float is an integer divided by one."""
+    fractions = np.vectorize(lambda x: Fraction(float(x)), otypes=[object])(values)
+    scale = max(fraction.denominator for fraction in fractions.ravel())
+
+    return np.vectorize(int, otypes=[object])(fractions * scale), scale
+
+
 def _exact_from(inversion):
-    """`log det(I + F C)` and the solution `s = C (I + F C)^-1 D`, in exact arithmetic."""
-    n = inversion.curvature_matrix.shape[0]
-    f = [
-        [Fraction(float(x)) for x in row]
-        for row in np.array(inversion.curvature_matrix)
-    ]
-    c = [[Fraction(float(x)) for x in row] for row in _covariance(inversion)]
-    a = [
-        [
-            sum(f[i][k] * c[k][j] for k in range(n)) + Fraction(int(i == j))
-            for j in range(n)
-        ]
-        + [Fraction(float(inversion.data_vector[i]))]
-        for i in range(n)
-    ]
-    log_det = 0.0
+    """
+    `log det(I + F C)` and the solution `s = C (I + F C)^-1 D`, in exact arithmetic.
+
+    The elimination is the fraction-free one of Bareiss, whose divisions of integers have no remainder. It has the pivots
+    of the elimination with fractions, without the common divisors which are most of the time of that one.
+    """
+    f, f_scale = _integers(inversion.curvature_matrix)
+    c, c_scale = _integers(_covariance(inversion))
+    d, d_scale = _integers(inversion.data_vector)
+
+    n = len(d)
+    scale = f_scale * c_scale
+    a = np.concatenate(
+        [f.dot(c) + scale * np.eye(n, dtype=int).astype(object), d[:, None]], axis=1
+    )
+
+    log_det, previous = 0.0, 1
 
     for k in range(n):
-        log_det += float(np.log(float(a[k][k])))
-        for i in range(k + 1, n):
-            factor = a[i][k] / a[k][k]
-            a[i] = [x - factor * y for x, y in zip(a[i], a[k])]
+        log_det += float(np.log(a[k, k] / (previous * scale)))
+        a[k + 1 :, k + 1 :] = (
+            a[k + 1 :, k + 1 :] * a[k, k] - np.outer(a[k + 1 :, k], a[k, k + 1 :])
+        ) // previous
+        previous = a[k, k]
 
-    y = [Fraction(0)] * n
+    # The solution `y` of `(F C + I) y = D` times the determinant, which are integers too.
+    y = np.zeros(n, dtype=object)
     for i in reversed(range(n)):
-        rest = sum((a[i][j] * y[j] for j in range(i + 1, n)), Fraction(0))
-        y[i] = (a[i][n] - rest) / a[i][i]
+        rest = a[i, i + 1 : n].dot(y[i + 1 :]) if i + 1 < n else 0
+        y[i] = (a[i, n] * previous - rest) // a[i, i]
 
-    solution = [sum(c[i][k] * y[k] for k in range(n)) for i in range(n)]
-    term = float(sum(s * v for s, v in zip(solution, y)))
+    # The solution is therefore `y * scale / y_scale`, and `s = C y`.
+    y_scale = previous * d_scale
+    solution = c.dot(y) * scale
+    term = int(solution.dot(y)) * scale / (c_scale * y_scale**2)
 
-    return log_det, term, np.array([float(s) for s in solution])
+    return (
+        log_det,
+        term,
+        np.array([value / (c_scale * y_scale) for value in solution]),
+    )
 
 
 @pytest.mark.parametrize("backend", ["numpy", "jax"])

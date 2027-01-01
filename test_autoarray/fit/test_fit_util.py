@@ -102,6 +102,30 @@ def test__normalized_residual_map_with_mask_from__masked_pixels__zero_at_masked_
     )
 
 
+@pytest.mark.parametrize(
+    "mask", [np.array([False, False, True, True]), np.ones(4, dtype=bool)]
+)
+def test__normalized_residual_masked_zero_noise__safe_excluded_divisions(mask):
+    residual = np.array([2.0, -3.0, 0.0, 5.0])
+    noise = np.array([1.0, 2.0, 0.0, 0.0])
+    with np.errstate(divide="raise", invalid="raise"):
+        result = aa.util.fit.normalized_residual_map_with_mask_from(
+            residual_map=residual, noise_map=noise, mask=mask
+        )
+    np.testing.assert_array_equal(result, np.where(mask, 0.0, [2.0, -1.5, 0.0, 0.0]))
+
+
+def test__normalized_residual_included_zero_noise__remains_undefined():
+    with np.errstate(divide="ignore", invalid="ignore"):
+        result = aa.util.fit.normalized_residual_map_with_mask_from(
+            residual_map=np.array([2.0, 0.0]),
+            noise_map=np.array([0.0, 0.0]),
+            mask=np.array([False, False]),
+        )
+    assert np.isinf(result[0])
+    assert np.isnan(result[1])
+
+
 # ---------------------------------------------------------------------------
 # normalized_residual_map_complex_from
 # ---------------------------------------------------------------------------

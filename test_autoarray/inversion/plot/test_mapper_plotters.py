@@ -150,10 +150,8 @@ def test__plot_mapper__no_solution_vector_no_regions__shows_the_whole_mesh(
 
 
 def test__plot_mapper__failure_is_logged_as_a_warning(
-    rectangular_mapper_7x7_3x3, monkeypatch, caplog
+    rectangular_mapper_7x7_3x3, monkeypatch, catch_log_warnings
 ):
-    import logging
-
     from autoarray.inversion.plot import mapper_plots
 
     def _raise(**kwargs):
@@ -161,15 +159,12 @@ def test__plot_mapper__failure_is_logged_as_a_warning(
 
     monkeypatch.setattr(mapper_plots, "plot_inversion_reconstruction", _raise)
 
-    with caplog.at_level(logging.WARNING, logger=mapper_plots.logger.name):
-        aplt.plot_mapper(mapper=rectangular_mapper_7x7_3x3, output_path="unused")
+    records = catch_log_warnings(mapper_plots.logger)
 
-    records = [
-        record for record in caplog.records if "source panel broke" in record.getMessage()
-    ]
+    aplt.plot_mapper(mapper=rectangular_mapper_7x7_3x3, output_path="unused")
 
     assert len(records) == 1
-    assert records[0].levelno == logging.WARNING
+    assert "source panel broke" in records[0].getMessage()
     assert records[0].exc_info is not None
 
 
