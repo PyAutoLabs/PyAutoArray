@@ -202,6 +202,9 @@ class CoupledSystem:
         its rounding error is compared to what is left, `a_p^2 H_p + t c / (t + c)`. The first band is the one for which the
         largest of these ratios over all pixels is smallest, and so on for the bands which remain.
 
+        This is a choice of accuracy only, as every order gives the same result without rounding. It does not look at `F`,
+        and what is left of `t` is exact for two bands but an approximation for more.
+
         Parameters
         ----------
         coupling
@@ -235,6 +238,8 @@ class CoupledSystem:
             left = others * (coefficient / (others + coefficient + tiny))
             ratios = xp.max(others / (strengths + left + tiny), axis=1, initial=0.0)
 
+            # Finite, so that a band which was already taken is never chosen again.
+            ratios = xp.minimum(ratios, np.finfo(float).max)
             first = xp.argmin(xp.where(remaining > 0.0, ratios, np.inf))
 
             order.append(first)
@@ -330,7 +335,9 @@ class CoupledSystem:
 
             return matrix
 
-        matrix = matrix[self._parameter_order][:, self._parameter_order]
+        # One lookup of both indexes, which is faster than one for each.
+        order = self._parameter_order
+        matrix = matrix[order[:, None], order[None, :]]
 
         return self._transpose_from(self._transpose_from(matrix).T)
 

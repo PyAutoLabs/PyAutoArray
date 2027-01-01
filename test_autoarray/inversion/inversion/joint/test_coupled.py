@@ -302,7 +302,14 @@ def test__terms_and_reconstruction__equal_high_precision(scheme, smoothing, colo
 @pytest.mark.parametrize("settings", [POSITIVE_NEGATIVE, POSITIVE_ONLY])
 @pytest.mark.parametrize(
     "factor_list",
-    [(1.0, 1.0e5, 1.0e9), (1.0e9, 1.0, 1.0e5), (1.0e5, 1.0e9, 1.0)],
+    [
+        (1.0, 1.0e5, 1.0e9),
+        (1.0e9, 1.0, 1.0e5),
+        (1.0e5, 1.0e9, 1.0),
+        # The order of these is not its own inverse.
+        (1.0, 1.0e9, 1.0e5),
+        (1.0e5, 1.0, 1.0e9),
+    ],
 )
 def test__bands_of_very_different_strength__equal_high_precision(
     factor_list, settings, backend
@@ -334,11 +341,11 @@ def test__band_order__strongest_first_at_the_worst_pixel():
     coupling = Coupling(
         index_list=(0, 1),
         edge_list=((0, 1),),
-        coefficient=1.0e-3,
-        flux_scales=np.ones(2),
+        coefficient=None,
+        flux_scales=None,
     )
 
-    def order_from(strong_0, strong_1):
+    def order_from(strong_0, strong_1, coefficient=1.0e-3, flux_scales=(1.0, 1.0)):
         diagonal = np.concatenate([strong_0, strong_1])
         system = CoupledSystem(
             curvature_matrix=np.eye(2 * pixels),
@@ -346,7 +353,11 @@ def test__band_order__strongest_first_at_the_worst_pixel():
             row_sums=None,
             params_list=[pixels, pixels],
             exact_list=[False, False],
-            coupling_list=[coupling],
+            coupling_list=[
+                coupling._replace(
+                    coefficient=coefficient, flux_scales=np.array(flux_scales)
+                )
+            ],
         )
         return list(system.band_order_list[0])
 
@@ -357,6 +368,34 @@ def test__band_order__strongest_first_at_the_worst_pixel():
     assert order_from(weak, strong) == [1, 0]
     assert order_from(one_pixel, strong) == [0, 1]
     assert order_from(strong, one_pixel) == [1, 0]
+
+    # The strength includes the flux scale.
+    assert order_from(strong, weak, flux_scales=(1.0, 1.0e3)) == [1, 0]
+
+    # Infinite ratios do not repeat a band.
+    zero = np.zeros(pixels)
+    zero[0] = 9.0
+    assert sorted(order_from(zero, zero[::-1], coefficient=0.0)) == [0, 1]
+
+
+def test__jax__vmap_of_different_band_orders():
+    jax = pytest.importorskip("jax")
+
+    def terms_from(factors, xp):
+        joint = _joint(
+            "null_mode_split",
+            smoothing=1.0e-2,
+            colour=1.0e-2,
+            factor_list=[factors[index] for index in range(3)],
+            xp=xp,
+        )
+        return xp.stack([xp.asarray(getattr(joint, term)) for term in TERMS])
+
+    factors = np.array([[1.0, 1.0e6, 1.0e3], [1.0e3, 1.0, 1.0e6], [1.0, 1.0, 1.0]])
+    batch = jax.jit(jax.vmap(lambda values: terms_from(values, _jnp())))(factors)
+
+    for values, terms in zip(factors, np.asarray(batch)):
+        assert terms == pytest.approx(terms_from(values, np), rel=1.0e-8)
 
 
 def test__jax__equals_numpy():
