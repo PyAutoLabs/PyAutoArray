@@ -88,22 +88,13 @@ def positive_only_from_factor(
     fraction_max: float = DUAL_FRACTION_MAX,
 ) -> Optional[DualSolution]:
     """
-    Returns the positive-only solution of `M s = D` given the Cholesky factor of `M`, or `None` if it was not found.
-
-    The solution on the final set of zeros has one step of iterative refinement. It is returned only if its residual,
-    computed from `M` itself by `residual_from`, satisfies the conditions of the solution: zero for the parameters which are
-    not zero, and not positive for those which are.
+    Returns the positive-only solution of `M s = D` given the Cholesky factor of `M`, or `None` if it was not found (see
+    `positive_only_from_solves`).
 
     Parameters
     ----------
     lower
         The lower Cholesky factor of `T^T M T`, in Fortran order. Only its lower triangle is read.
-    data_vector
-        The vector `D`.
-    diagonal
-        The diagonal of `M`, which sets the natural size of every parameter.
-    residual_from
-        A function which returns `D - M s` for a solution `s`.
     held
         The indexes of parameters which are zero whatever their gradient, e.g. the edge pixels of a mesh.
     to_variables
@@ -111,13 +102,12 @@ def positive_only_from_factor(
         transformation.
     from_variables
         A function which returns `T u` for a vector `u`.
-    fraction_max
-        The size of `Z`, as a fraction of all parameters, above which `None` is returned.
+
+    The other parameters are those of `positive_only_from_solves`.
     """
-    from scipy.linalg import blas, lapack
+    from scipy.linalg import blas
 
     total = data_vector.shape[0]
-    capacity = int(fraction_max * total)
 
     def forward_from(vector):
         return blas.dtrsv(lower, to_variables(vector), lower=1)
@@ -143,10 +133,81 @@ def positive_only_from_factor(
             return values - basis @ (basis.T @ values)
 
     else:
-        held = np.zeros(0, dtype=int)
         without_held_from = _identity
 
-    vector = without_held_from(forward_from(data_vector))
+    return positive_only_from_solves(
+        forward_from=lambda vector: without_held_from(forward_from(vector)),
+        solution_from=solution_from,
+        columns_from=lambda ids: without_held_from(columns_from(ids)),
+        data_vector=data_vector,
+        diagonal=diagonal,
+        residual_from=residual_from,
+        held=held,
+        fraction_max=fraction_max,
+    )
+
+
+def _products_from(columns_0, columns_1, ids_0, ids_1) -> np.ndarray:
+    return columns_0.T @ columns_1
+
+
+def positive_only_from_solves(
+    forward_from: Callable,
+    solution_from: Callable,
+    columns_from: Callable,
+    data_vector: np.ndarray,
+    diagonal: np.ndarray,
+    residual_from: Callable,
+    held: Optional[np.ndarray] = None,
+    fraction_max: float = DUAL_FRACTION_MAX,
+    products_from: Callable = _products_from,
+    solves_without: Optional[Callable] = None,
+) -> Optional[DualSolution]:
+    """
+    Returns the positive-only solution of `M s = D` given functions which solve with a factorization `L L^T` of `T^T M T`, or
+    `None` if it was not found.
+
+    The solution on the final set of zeros has one step of iterative refinement. It is returned only if its residual,
+    computed from `M` itself by `residual_from`, satisfies the conditions of the solution: zero for the parameters which are
+    not zero, and not positive for those which are.
+
+    Parameters
+    ----------
+    forward_from
+        A function which returns `L^-1 T^T v` for a vector `v`.
+    solution_from
+        A function which returns `T L^-T y` for a vector `y`.
+    columns_from
+        A function which returns `L^-1 T^T e_j` for the parameters `j` of an array of indexes, as columns.
+    data_vector
+        The vector `D`.
+    diagonal
+        The diagonal of `M`, which sets the natural size of every parameter.
+    residual_from
+        A function which returns `D - M s` for a solution `s`.
+    held
+        The indexes of parameters which are zero whatever their gradient, e.g. the edge pixels of a mesh. The functions above
+        solve the system without them.
+    fraction_max
+        The size of `Z`, as a fraction of all parameters, above which `None` is returned.
+    products_from
+        A function which returns the products `A^T B` of two sets of columns, given these and the parameters they belong to. A
+        factorization whose columns are mostly zero can skip those values.
+    solves_without
+        A function which is given the parameters which are zero and returns an object whose methods `forward_from`,
+        `solution_from`, `columns_from` and `products_from` are those of the system without them, or without some of them,
+        which are its `removed_ids`. It is used if the first solution is not accurate, which happens if parameters are
+        degenerate, e.g. light profiles of the same shape. With all but one of them removed the system is not.
+    """
+    from scipy.linalg import lapack
+
+    total = data_vector.shape[0]
+    capacity = int(fraction_max * total)
+
+    if held is None:
+        held = np.zeros(0, dtype=int)
+
+    vector = forward_from(data_vector)
     solution = solution_from(vector)
 
     if not np.all(np.isfinite(solution)):
@@ -160,7 +221,7 @@ def positive_only_from_factor(
     candidate[held] = True
 
     ids = np.zeros(0, dtype=int)
-    columns = np.empty((total, capacity), order="F")
+    columns = np.empty((vector.shape[0], capacity), order="F")
     gram = np.empty((capacity, capacity))
     forces = np.zeros(0)
     size = 0
@@ -189,8 +250,10 @@ def positive_only_from_factor(
         candidate[negative] = True
         ids = np.concatenate([ids, negative])
 
-        columns[:, size:size_new] = without_held_from(columns_from(negative))
-        products = columns[:, :size_new].T @ columns[:, size:size_new]
+        columns[:, size:size_new] = columns_from(negative)
+        products = products_from(
+            columns[:, :size_new], columns[:, size:size_new], ids, negative
+        )
         gram[:size_new, size:size_new] = products
         gram[size:size_new, :size] = products[:size].T
         size = size_new
@@ -220,20 +283,88 @@ def positive_only_from_factor(
     fixed[held] = True
     fixed[ids[active]] = True
 
-    # One step of iterative refinement, on the final set of zeros.
-    solution = np.where(fixed, 0.0, solution)
-    correction = without_held_from(forward_from(residual_from(solution)))
+    refine_kwargs = {
+        "data_vector": data_vector,
+        "fixed": fixed,
+        "held": held,
+        "diagonal": diagonal,
+        "residual_from": residual_from,
+    }
 
-    if active.size > 0:
-        columns_active = columns[:, active]
-        factor, info = lapack.dpotrf(gram[np.ix_(active, active)], lower=1)
+    solution = _refined_from(
+        solution=solution,
+        forward_from=forward_from,
+        solution_from=solution_from,
+        columns=columns[:, active],
+        gram=gram[np.ix_(active, active)],
+        **refine_kwargs,
+    )
+
+    if solution is None and solves_without is not None and active.size > 0:
+        solves = solves_without(ids[active])
+        ids_left = np.setdiff1d(ids[active], solves.removed_ids)
+
+        if len(ids_left) < active.size:
+            columns = solves.columns_from(ids_left)
+
+            solution = _refined_from(
+                solution=np.zeros(total),
+                forward_from=solves.forward_from,
+                solution_from=solves.solution_from,
+                columns=columns,
+                gram=solves.products_from(columns, columns, ids_left, ids_left),
+                **refine_kwargs,
+            )
+
+    if solution is None:
+        return None
+
+    return DualSolution(solution=solution, fixed=fixed, fixed_start=fixed_start)
+
+
+def _refined_from(
+    solution: np.ndarray,
+    forward_from: Callable,
+    solution_from: Callable,
+    columns: np.ndarray,
+    gram: np.ndarray,
+    data_vector: np.ndarray,
+    fixed: np.ndarray,
+    held: np.ndarray,
+    diagonal: np.ndarray,
+    residual_from: Callable,
+) -> Optional[np.ndarray]:
+    """
+    Returns the solution with the parameters `fixed` at zero after one step of iterative refinement, or `None` if it does not
+    satisfy the conditions of the positive-only solution.
+
+    Parameters
+    ----------
+    solution
+        The solution to start from.
+    columns
+        `L^-1 T^T e_j` of the parameters `j` which are fixed by a force, i.e. are not already absent from `L`.
+    gram
+        The products of these columns with each other.
+
+    The other parameters are those of `positive_only_from_solves`.
+    """
+    from scipy.linalg import lapack
+
+    scale = np.sqrt(diagonal)
+    solution = np.where(fixed, 0.0, solution)
+
+    if columns.shape[1] > 0:
+        factor, info = lapack.dpotrf(gram, lower=1)
 
         if info != 0:
             return None
 
+    correction = forward_from(residual_from(solution))
+
+    if columns.shape[1] > 0:
         correction -= (
-            columns_active
-            @ (lapack.dpotrs(factor, columns_active.T @ correction, lower=1)[0])
+            columns @ (lapack.dpotrs(factor, columns.T @ correction, lower=1)[0])
         )
 
     solution = solution + np.where(fixed, 0.0, solution_from(correction))
@@ -256,7 +387,7 @@ def positive_only_from_factor(
         if not np.max(residual / units) <= DUAL_RESIDUAL_MAX * largest:
             return None
 
-    return DualSolution(solution=solution, fixed=fixed, fixed_start=fixed_start)
+    return solution
 
 
 def positive_only_from_matrix(

@@ -1,15 +1,26 @@
 import numpy as np
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Callable, List, NamedTuple, Optional, Tuple
 
 from autonerves import cached_property
 
 from autoarray.inversion.inversion import constant_mode
+from autoarray.inversion.inversion.joint.chain import (
+    ROUNDING_MAX,
+    ChainSystem,
+    log_det_regularization_from,
+)
 from autoarray.inversion.inversion.joint.group import InversionJointGroup
 from autoarray.inversion.inversion.joint.group import group_inversion_summed_from
 from autoarray.inversion.linear_obj.linear_obj import LinearObj
 from autoarray.inversion.mappers.abstract import Mapper
 from autoarray.settings import Settings
 from autoarray.util import nnls_dual
+
+
+CHAIN_PARAMS_MIN = 300
+"""
+The number of parameters below which a coupled system is solved as one dense matrix, which then takes a few milliseconds.
+"""
 
 
 class Coupling(NamedTuple):
@@ -44,6 +55,15 @@ class Coupling(NamedTuple):
         others are the differences between each band and the one before it.
         """
         return np.tril(np.ones((self.total, self.total)))
+
+    @property
+    def is_chain(self) -> bool:
+        """
+        Whether every band is compared with the next one and no other, the default.
+        """
+        edges = sorted(tuple(sorted(edge)) for edge in self.edge_list)
+
+        return edges == [(b, b + 1) for b in range(self.total - 1)]
 
     def matrix_from(self, basis: np.ndarray) -> np.ndarray:
         """
@@ -520,6 +540,7 @@ class InversionJointGroupCoupled(InversionJointGroup):
         linear_obj_list: List[LinearObj],
         coupling_list: List[Coupling],
         settings: Settings = None,
+        dataset_index_list: Optional[List[Tuple[int, ...]]] = None,
         xp=np,
     ):
         """
@@ -527,11 +548,12 @@ class InversionJointGroupCoupled(InversionJointGroup):
         several wavelengths whose reconstructions are drawn towards the same colour.
 
         The regularization matrix is `H + C`: the block diagonal `H` of every linear object's own matrix, plus the
-        coupling `C`, which has diagonal off-diagonal blocks. The system is dense in the coupled parameters, so its cost
-        grows with the cube of the number of bands.
+        coupling `C`, which has diagonal off-diagonal blocks.
 
-        The reconstruction and evidence terms are computed in the variables of a `CoupledSystem`, which are exact at any
-        coefficient.
+        On the NumPy path, bands of which each is compared with the next are solved one at a time (`_chain`), at a cost which
+        grows linearly with their number. Otherwise, and if that is not accurate enough, the system is dense in the
+        coupled parameters, so its cost grows with the cube of the number of bands. The reconstruction and evidence terms are
+        then computed in the variables of a `CoupledSystem`, which are exact at any coefficient.
 
         Parameters
         ----------
@@ -539,6 +561,9 @@ class InversionJointGroupCoupled(InversionJointGroup):
             The block diagonal `H`, without the coupling.
         coupling_list
             The couplings of the group.
+        dataset_index_list
+            For every dataset, the position in `linear_obj_list` of its linear objects, which tells which bands share no data.
+            The default, `None`, is that any may.
 
         The other parameters are those of `InversionJointGroup`.
         """
@@ -552,6 +577,7 @@ class InversionJointGroupCoupled(InversionJointGroup):
         )
 
         self.coupling_list = coupling_list
+        self.dataset_index_list = dataset_index_list
 
     @cached_property
     def coupling_matrix(self) -> np.ndarray:
@@ -644,6 +670,133 @@ class InversionJointGroupCoupled(InversionJointGroup):
     def _system(self) -> CoupledSystem:
         return self._system_from()
 
+    @property
+    def _ids_list(self) -> List[np.ndarray]:
+        """
+        The parameters of every linear object.
+        """
+        return [
+            np.arange(*param_range)
+            for param_range in self.param_range_list_from(cls=LinearObj)
+        ]
+
+    @cached_property
+    def _is_chain(self) -> bool:
+        """
+        Whether the group is one chain of bands, which share no data, and parameters without regularization.
+        """
+        if (
+            self._xp is not np
+            or len(self.coupling_list) != 1
+            or not self.coupling_list[0].is_chain
+            or not self.coupling_list[0].coefficient > 0.0
+            or self.settings.log_det_method != "cholesky"
+            or not self.settings.use_positive_only_solver
+            or self.dataset_index_list is None
+            or int(self.total_params) < CHAIN_PARAMS_MIN
+        ):
+            return False
+
+        index_list = self.coupling_list[0].index_list
+        ids_list = self._ids_list
+
+        coupled = np.concatenate([ids_list[index] for index in index_list])
+
+        if not np.isin(self.regularized_indices, coupled).all():
+            return False
+
+        # No dataset has two of the bands.
+        return all(
+            len(set(index_list).intersection(dataset_index)) <= 1
+            for dataset_index in self.dataset_index_list
+        )
+
+    @property
+    def _row_sums_coupled(self) -> Optional[np.ndarray]:
+        """
+        The `regularization_row_sums`, or `None` if they are not known for every coupled mapper, where they are zero.
+        """
+        offsets = {offset for offset, _ in self.constant_mode_blocks}
+
+        if all(
+            self._ids_list[index][0] in offsets
+            for index in self.coupling_list[0].index_list
+        ):
+            return self.regularization_row_sums
+
+        return None
+
+    @cached_property
+    def _chain(self) -> Optional[ChainSystem]:
+        """
+        NumPy only: the matrix `F + H + C` factorized one band at a time (`autoarray.inversion.inversion.joint.chain`), or
+        `None` if the bands are not a chain or its determinant would not be accurate.
+        """
+        if not self._is_chain:
+            return None
+
+        coupling = self.coupling_list[0]
+        ids_list = [self._ids_list[index] for index in coupling.index_list]
+
+        keep = np.ones(int(self.total_params), dtype=bool)
+
+        if self.solve_ids_to_keep is not None:
+            keep[:] = False
+            keep[self.solve_ids_to_keep] = True
+
+        free_ids = np.setdiff1d(
+            np.arange(int(self.total_params)), np.concatenate(ids_list)
+        )
+
+        # An uncoupled mapper may also have pixels which are held at zero.
+        if not np.all(keep[free_ids]):
+            return None
+
+        kept_list = [ids[keep[ids]] for ids in ids_list]
+        offset_list = [ids[0] for ids in ids_list]
+
+        # Coupled mappers share a mesh, and thus the pixels which are held at zero.
+        if len(kept_list[0]) == 0 or any(
+            not np.array_equal(kept - offset, kept_list[0] - offset_list[0])
+            for kept, offset in zip(kept_list, offset_list)
+        ):
+            return None
+
+        try:
+            chain = ChainSystem(
+                curvature_matrix=self.curvature_matrix_levels_held,
+                regularization_matrix=self._regularization_matrix,
+                ids_list=kept_list,
+                free_ids=free_ids,
+                held_ids_list=[ids[~keep[ids]] for ids in ids_list],
+                flux_scales=coupling.flux_scales,
+                coefficient=coupling.coefficient,
+                row_sums=self._row_sums_coupled,
+            )
+        except (np.linalg.LinAlgError, ValueError):
+            return None
+
+        return chain if chain.rounding <= ROUNDING_MAX else None
+
+    @cached_property
+    def _reconstruction_chain(self) -> Optional[np.ndarray]:
+        """
+        NumPy only: the positive-only solution from `_chain`, or `None` if it was not found.
+        """
+        chain = self._chain
+
+        if chain is None:
+            return None
+
+        return self._reconstruction_from_solves(
+            solve=nnls_dual.positive_only_from_solves,
+            forward_from=chain.forward_from,
+            solution_from=chain.solution_from,
+            columns_from=chain.columns_from,
+            products_from=chain.products_from,
+            solves_without=chain.without,
+        )
+
     @cached_property
     def _cho_factor(self):
         return self._cho_factor_from(matrix=self._system.matrix)
@@ -701,12 +854,26 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
         system = self._system
         ids = self._ids_regularized_first
-        keep = self.solve_ids_to_keep
 
         def from_variables(variables):
             full = np.empty_like(variables)
             full[ids] = variables
             return system.reconstruction_from(full)
+
+        return self._reconstruction_from_solves(
+            solve=nnls_dual.positive_only_from_factor,
+            lower=factor,
+            to_variables=lambda vector: system.data_vector_from(vector)[ids],
+            from_variables=from_variables,
+        )
+
+    def _reconstruction_from_solves(
+        self, solve: Callable, **kwargs
+    ) -> Optional[np.ndarray]:
+        """
+        NumPy only: the positive-only solution found by `solve`, a function of `autoarray.util.nnls_dual`, or `None`.
+        """
+        keep = self.solve_ids_to_keep
 
         diagonal = np.diagonal(self.curvature_matrix_levels_held) + np.diagonal(
             self._regularization_matrix
@@ -716,13 +883,12 @@ class InversionJointGroupCoupled(InversionJointGroup):
             bands = np.diagonal(coupling.matrix_from(basis=np.eye(coupling.total)))
 
             for b, index in enumerate(coupling.index_list):
-                diagonal[system._slice_from(index)] += (
+                diagonal[self._ids_list[index]] += (
                     bands[b] / coupling.flux_scales[b] ** 2.0
                 )
 
         try:
-            result = nnls_dual.positive_only_from_factor(
-                lower=factor,
+            result = solve(
                 data_vector=np.asarray(self.data_vector, dtype=float),
                 diagonal=diagonal,
                 residual_from=self._residual_from,
@@ -731,9 +897,8 @@ class InversionJointGroupCoupled(InversionJointGroup):
                     if keep is None
                     else np.setdiff1d(np.arange(int(self.total_params)), keep)
                 ),
-                to_variables=lambda vector: system.data_vector_from(vector)[ids],
-                from_variables=from_variables,
                 fraction_max=1.0,
+                **kwargs,
             )
         except (RuntimeError, np.linalg.LinAlgError, ValueError):
             return None
@@ -905,8 +1070,12 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
     @property
     def _reconstruction_positive_only(self) -> np.ndarray:
-        if self._xp is np and self._reconstruction_dual is not None:
-            return self._reconstruction_dual
+        if self._xp is np:
+            if self._reconstruction_chain is not None:
+                return self._reconstruction_chain
+
+            if self._reconstruction_dual is not None:
+                return self._reconstruction_dual
 
         # Without analytic row sums there is no `_corrected_from`, and the solver of `_positive_only_group` is used.
         if self.positive_only_solver_used == "certified" and self.constant_mode_blocks:
@@ -1096,6 +1265,9 @@ class InversionJointGroupCoupled(InversionJointGroup):
         """
         The log determinant of `F + H + C` for the regularized parameters.
         """
+        if self._chain is not None:
+            return self._chain.log_det
+
         if (
             self._xp is np
             and self.settings.log_det_method == "cholesky"
@@ -1144,6 +1316,12 @@ class InversionJointGroupCoupled(InversionJointGroup):
 
         In the variables of the `CoupledSystem` `v` is the level of the common block alone, so this is the one deleted.
         """
+        if self._is_chain:
+            term = self._log_det_regularization_chain
+
+            if term is not None:
+                return term
+
         term = self._log_det_uncoupled
 
         for coupling in self.coupling_list:
@@ -1157,24 +1335,10 @@ class InversionJointGroupCoupled(InversionJointGroup):
                 self._xp.log(coupling.flux_scales)
             )
 
-            if all(
-                getattr(
-                    self.linear_obj_list[index].regularization,
-                    "has_constant_null_mode",
-                    False,
-                )
-                for index in coupling.index_list
-            ):
+            if self._has_null_vector(coupling):
                 # The common block is first in `ids`.
                 offset = self._system.offset_list[coupling.index_list[0]]
 
-                # The bands share a mesh, so the same pixels have no neighbors in all of them.
-                size = self._xp.sum(
-                    constant_mode.null_vector_from(
-                        self.regularization_row_sums[offset : offset + params],
-                        xp=self._xp,
-                    )
-                )
                 level_index = self._system.level_indexes[
                     [block_offset for block_offset, _ in self._system.blocks].index(
                         offset
@@ -1183,11 +1347,73 @@ class InversionJointGroupCoupled(InversionJointGroup):
                 matrix = constant_mode.grounded_matrix_from(
                     matrix=matrix, indexes=(level_index - offset,), xp=self._xp
                 )
-                term = term + self._xp.log(
-                    size * self._xp.sum(coupling.flux_scales**2.0)
-                )
+                term = term + self._xp.log(self._null_vector_size_from(coupling))
 
             term = term + self._log_det_symmetric_from(matrix, sparse=self._xp is np)
+
+        return term
+
+    def _has_null_vector(self, coupling: Coupling) -> bool:
+        """
+        Whether `H + C` has the null vector of `log_det_regularization_matrix_term`.
+        """
+        return all(
+            getattr(
+                self.linear_obj_list[index].regularization,
+                "has_constant_null_mode",
+                False,
+            )
+            for index in coupling.index_list
+        )
+
+    def _null_vector_size_from(self, coupling: Coupling) -> float:
+        """
+        The squared norm `|v|^2` of that null vector: the bands share a mesh, so the same pixels have no neighbors in all.
+        """
+        ids = self._ids_list[coupling.index_list[0]]
+
+        size = self._xp.sum(
+            constant_mode.null_vector_from(
+                self.regularization_row_sums[ids], xp=self._xp
+            )
+        )
+
+        return size * self._xp.sum(coupling.flux_scales**2.0)
+
+    @property
+    def _log_det_regularization_chain(self) -> Optional[float]:
+        """
+        NumPy only: the log determinant of `H + C` as a sparse matrix, or `None` if it is not sparse or not accurate.
+        """
+        coupling = self.coupling_list[0]
+        grounded = self._has_null_vector(coupling)
+        null_vector = None
+
+        if grounded:
+            ids = self._ids_list[coupling.index_list[0]]
+            null_vector = constant_mode.null_vector_from(
+                self.regularization_row_sums[ids]
+            )
+
+        try:
+            result = log_det_regularization_from(
+                regularization_matrix=self._regularization_matrix,
+                ids_list=[self._ids_list[index] for index in coupling.index_list],
+                flux_scales=coupling.flux_scales,
+                coefficient=coupling.coefficient,
+                row_sums=self._row_sums_coupled,
+                null_vector=null_vector,
+            )
+        except np.linalg.LinAlgError:
+            return None
+
+        if result is None or not result[1] <= ROUNDING_MAX:
+            return None
+
+        term = result[0]
+
+        if grounded:
+            term = term + np.log(self._null_vector_size_from(coupling))
 
         return term
 
@@ -1347,5 +1573,6 @@ def group_inversion_coupled_from(
         linear_obj_list=group.linear_obj_list,
         coupling_list=coupling_list,
         settings=group.settings,
+        dataset_index_list=list(group_spec.key_index_list_list),
         xp=xp,
     )

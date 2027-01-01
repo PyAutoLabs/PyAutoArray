@@ -853,6 +853,33 @@ def param_range_list_from(cls: Type, linear_obj_list) -> List[List[int]]:
     return index_list
 
 
+SCIPY_CHOLESKY_MIN_PARAMS = 8000
+"""
+Matrices with at least this many rows are factorized by SciPy and not by `np.linalg.cholesky`.
+
+The OpenBLAS of some NumPy wheels (0.3.34, in NumPy 2.5.5) ends the process with a segmentation fault for matrices of more than
+about 10000 rows on one thread. SciPy's own OpenBLAS does not.
+"""
+
+
+def log_det_spd_via_scipy_from(matrix: np.ndarray) -> float:
+    """
+    NumPy only: the log determinant of a symmetric positive-definite matrix from SciPy's Cholesky factorization. It raises a
+    `LinAlgError` if the matrix is not positive-definite, like `np.linalg.cholesky`.
+    """
+    from scipy.linalg import lapack
+
+    factor, info = lapack.dpotrf(
+        np.array(matrix, order="F"), lower=1, clean=0, overwrite_a=1
+    )
+    diagonal = np.diagonal(factor)
+
+    if info != 0 or not np.all(np.isfinite(diagonal)):
+        raise np.linalg.LinAlgError("Matrix is not positive definite")
+
+    return 2.0 * float(np.sum(np.log(diagonal)))
+
+
 #: The mean non-zeros per row up to which :func:`log_det_sparse_spd_from` factorizes a matrix
 #: sparsely rather than returning `None` and leaving it to the dense Cholesky.
 #:
