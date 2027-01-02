@@ -12,6 +12,7 @@ from typing import Callable, Iterable, Optional, Tuple
 from autoarray import exc
 
 from autoarray.inversion.inversion.sparse_curvature_util import curvature_blocks_from
+from autoarray.operators import fft_jax
 from autoarray.operators import nufft_cpu
 from autoarray.operators import transformer_util
 from autoarray.operators.transformer import _load_nufftax, nufftax_exception
@@ -1289,9 +1290,9 @@ def _interferometer_operator_applied_from(
     B = Fbatch_flat.shape[1]
     F_img = Fbatch_flat.T.reshape((B, y_shape, x_shape))
     F_pad = jnp.pad(F_img, ((0, 0), (0, y_shape), (0, x_shape)))
-    Fhat = jnp.fft.rfft2(F_pad)
+    Fhat = fft_jax.rfft2(F_pad, s=(2 * y_shape, 2 * x_shape))
     Ghat = Fhat * Khat[None, :, :]
-    G_pad = jnp.fft.irfft2(Ghat, s=(2 * y_shape, 2 * x_shape))
+    G_pad = fft_jax.irfft2(Ghat, s=(2 * y_shape, 2 * x_shape))
     G = G_pad[:, :y_shape, :x_shape]
     return G.reshape((B, M)).T
 
