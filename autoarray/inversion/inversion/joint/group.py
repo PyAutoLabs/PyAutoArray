@@ -446,6 +446,8 @@ def group_inversion_summed_from(
 
     curvature_matrix = None
     data_vector = None
+    # Whether `curvature_matrix` is an array of this function, and not one cached by an inversion.
+    owned = False
 
     # The fixed values the sum below accumulates on each parameter, in units of the parameter's diagonal entry.
     floor_dict = {}
@@ -475,26 +477,34 @@ def group_inversion_summed_from(
             index = np.asarray(param_index)
 
             if xp is np:
-                curvature_matrix_full = np.zeros(
-                    (total_params, total_params), dtype=curvature_matrix_i.dtype
-                )
-                curvature_matrix_full[np.ix_(index, index)] = curvature_matrix_i
-
-                data_vector_full = np.zeros(total_params, dtype=data_vector_i.dtype)
-                data_vector_full[index] = data_vector_i
-            else:
-                curvature_matrix_full = (
-                    xp.zeros(
+                # In place, because a matrix of all parameters for every dataset would take longer than the sums.
+                if not owned:
+                    summed = np.zeros(
                         (total_params, total_params), dtype=curvature_matrix_i.dtype
                     )
-                    .at[np.ix_(index, index)]
-                    .set(curvature_matrix_i)
-                )
-                data_vector_full = (
-                    xp.zeros(total_params, dtype=data_vector_i.dtype)
-                    .at[index]
-                    .set(data_vector_i)
-                )
+                    if curvature_matrix is not None:
+                        summed += curvature_matrix
+                        data_vector = np.array(data_vector)
+                    else:
+                        data_vector = np.zeros(total_params, dtype=data_vector_i.dtype)
+                    curvature_matrix = summed
+                    owned = True
+
+                _add_block(curvature_matrix, index=index, block=curvature_matrix_i)
+                data_vector[index] += data_vector_i
+
+                continue
+
+            curvature_matrix_full = (
+                xp.zeros((total_params, total_params), dtype=curvature_matrix_i.dtype)
+                .at[np.ix_(index, index)]
+                .set(curvature_matrix_i)
+            )
+            data_vector_full = (
+                xp.zeros(total_params, dtype=data_vector_i.dtype)
+                .at[index]
+                .set(data_vector_i)
+            )
 
             curvature_matrix_i = curvature_matrix_full
             data_vector_i = data_vector_full
@@ -505,6 +515,7 @@ def group_inversion_summed_from(
         else:
             curvature_matrix = xp.add(curvature_matrix, curvature_matrix_i)
             data_vector = xp.add(data_vector, data_vector_i)
+            owned = True
 
     # By default the value is that of the datasets.
     floor = next(
@@ -535,8 +546,8 @@ def group_inversion_summed_from(
         excess = xp.asarray([floor - sum(values) for values in floor_dict.values()])
 
         if xp is np:
-            # Out of place: `curvature_matrix` may be an inversion's own cached array.
-            curvature_matrix = np.array(curvature_matrix)
+            if not owned:
+                curvature_matrix = np.array(curvature_matrix)
             curvature_matrix[index, index] += excess
         else:
             curvature_matrix = curvature_matrix.at[index, index].add(excess)
@@ -551,6 +562,26 @@ def group_inversion_summed_from(
         settings=settings,
         xp=xp,
     )
+
+
+def _add_block(matrix: np.ndarray, index: np.ndarray, block: np.ndarray):
+    """
+    NumPy only: add `block` to the rows and columns `index` of `matrix`, in place.
+
+    The indexes are consecutive for every linear object, and slices are faster to add to than arrays of indexes.
+    """
+    starts = np.concatenate(
+        [[0], np.flatnonzero(np.diff(index) != 1) + 1, [len(index)]]
+    )
+    runs = [
+        (slice(start, stop), slice(int(index[start]), int(index[start]) + stop - start))
+        for start, stop in zip(starts[:-1], starts[1:])
+        if stop > start
+    ]
+
+    for source_0, target_0 in runs:
+        for source_1, target_1 in runs:
+            matrix[target_0, target_1] += block[source_0, source_1]
 
 
 def _regularization_matrix_from(linear_obj_list: List[LinearObj], xp=np) -> np.ndarray:

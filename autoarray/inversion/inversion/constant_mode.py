@@ -234,6 +234,19 @@ def levels_from(
     )
 
 
+def has_level_contrast(curvature_matrix: np.ndarray, blocks: Blocks) -> bool:
+    """
+    NumPy only: whether `level_contrast_matrix_from` is not zero, i.e. any two blocks are mapped to the same data.
+    """
+    slices = [slice(offset, offset + params) for offset, params in blocks]
+
+    return any(
+        np.any(curvature_matrix[rows, columns])
+        for k, rows in enumerate(slices)
+        for columns in slices[k + 1 :]
+    )
+
+
 def level_contrast_matrix_from(
     curvature_matrix: np.ndarray, blocks: Blocks, xp=np
 ) -> np.ndarray:

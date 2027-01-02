@@ -216,7 +216,8 @@ class JointRouteIndependent(JointRouteSummed):
 class JointRouteCoupledDense(JointRoute):
     """
     A group with cross regularizations, e.g. wavelength bands whose sources are drawn towards the same colour: one dense
-    system of all of the group's parameters. Its cost grows with the cube of the number of bands.
+    system of all of the group's parameters. Its cost grows with the cube of the number of bands, except on the NumPy path if
+    each band is only coupled to the next (`InversionJointGroupCoupled`), where it is proportional to it.
     """
 
     name = "coupled_dense"

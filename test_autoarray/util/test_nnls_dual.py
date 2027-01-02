@@ -308,3 +308,33 @@ def test__reconstruction_positive_only_from__mostly_zeros_are_remembered(monkeyp
 
     assert len(calls) == 1
     nnls_memo.memo_clear()
+
+
+@pytest.mark.parametrize("error, accepted", [(1.0e-5, True), (1.0e-2, False)])
+def test__factor_of_another_matrix__is_refined_once_or_rejected(error, accepted):
+    """
+    The factor of a matrix which differs by `error` gives a solution of this error, and a refined one of its square.
+    """
+    matrix, data_vector = _system()
+
+    result = nnls_dual.positive_only_from_factor(
+        lower=np.linalg.cholesky(matrix * (1.0 + error)),
+        data_vector=data_vector,
+        diagonal=np.diagonal(matrix),
+        residual_from=lambda solution: data_vector - matrix @ solution,
+    )
+
+    assert (result is not None) == accepted
+
+    if accepted:
+        assert result.solution == pytest.approx(
+            fnnls_cholesky(matrix, data_vector), rel=1.0e-8, abs=1.0e-9
+        )
+
+
+def test__data_vector_of_zeros__has_the_solution_zero():
+    matrix, data_vector = _system()
+
+    result = nnls_dual.positive_only_from_matrix(matrix, 0.0 * data_vector)
+
+    assert np.all(result.solution == 0.0)

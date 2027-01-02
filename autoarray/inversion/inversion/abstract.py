@@ -448,6 +448,11 @@ class AbstractInversion:
         if len(blocks) < 2:
             return self.curvature_matrix
 
+        if self._xp is np and not constant_mode.has_level_contrast(
+            curvature_matrix=self.curvature_matrix, blocks=blocks
+        ):
+            return self.curvature_matrix
+
         return self.curvature_matrix + constant_mode.level_contrast_matrix_from(
             curvature_matrix=self.curvature_matrix, blocks=blocks, xp=self._xp
         )
@@ -1806,6 +1811,12 @@ class AbstractInversion:
 
                 if log_det is not None:
                     return log_det
+
+            if (
+                self._xp is np
+                and matrix.shape[0] >= inversion_util.SCIPY_CHOLESKY_MIN_PARAMS
+            ):
+                return inversion_util.log_det_spd_via_scipy_from(matrix=matrix)
 
             return 2.0 * self._xp.sum(
                 self._xp.log(self._xp.diag(self._xp.linalg.cholesky(matrix)))
